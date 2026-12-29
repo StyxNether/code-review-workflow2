@@ -1,7 +1,7 @@
 {
   "sourceRepo": "../code-review-agent2",
-  "sourceCommit": "8c33aeeea87802c51420c63c322dd37dc817c294",
-  "syncedAt": "2026-12-29T02:48:59.855Z",
+  "sourceCommit": "f8e071408e5a6d5607c4fce5fac45bf81797322e",
+  "syncedAt": "2026-12-29T03:23:54.298Z",
   "files": [
     {
       "path": "vendor/agent-core/package.json",
@@ -37,7 +37,7 @@
     },
     {
       "path": "vendor/agent-protocol/src/events.ts",
-      "sha256": "c0003816b00be5966bcfab79091a0b1c107182b72deda16ab591e6f7d836e3be"
+      "sha256": "3fa64890974cacb25a3edd9df14bde61bf208ea43e8921005e01a8448dab3cf3"
     },
     {
       "path": "vendor/agent-protocol/src/index.ts",
@@ -53,7 +53,7 @@
     },
     {
       "path": "vendor/agent-protocol/src/permissions.ts",
-      "sha256": "7e9e22e598affbc2aa6bdb2f9e92469a3ac65b0df8e8e78798ab8b944c186bcc"
+      "sha256": "723779e329ad966f7d3118c691a45c9bfe7a1255fc5c5ba8271a70567f6c640c"
     },
     {
       "path": "vendor/agent-protocol/src/review.ts",

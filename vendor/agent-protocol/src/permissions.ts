@@ -23,8 +23,8 @@ export const ApprovalPreviewSchema = z.strictObject({
 export type ApprovalPreview = z.infer<typeof ApprovalPreviewSchema>;
 
 export const ApprovalRiskSchema = z.strictObject({
-  level: z.enum(['medium', 'high']),
-  reasons: z.array(z.string().min(1)),
+  level: z.enum(['low', 'medium', 'high']),
+  reasons: z.array(z.string().min(1)).min(1),
 });
 export type ApprovalRisk = z.infer<typeof ApprovalRiskSchema>;
 

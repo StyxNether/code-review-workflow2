@@ -3,6 +3,8 @@ import { IsoDateTimeSchema } from './common.js';
 
 export const EVENT_TYPES = [
   'session.updated',
+  'session.model_changed',
+  'permission.mode_changed',
   'turn.started',
   'turn.undone',
   'run.started',

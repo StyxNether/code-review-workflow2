@@ -7,17 +7,20 @@
 ## 1. 概述与目标
 
 `code-review-workflow2` 是原 Python CLI 项目 `code-review-workflow` 的 **TypeScript + Web 重做版**：
-一个本地单用户、以浏览器为主要交互形态的 **多 Agent 代码审查工作流平台**。它把“编码 → 审查 → 修复”的闭环做成**可声明、可验证、可恢复、可审计**的工作流系统，同时复用 `code-review-agent2` 的核心能力（vendoring `packages/core`）。
+一个本地单用户、以浏览器为主要交互形态的 **多 Agent 代码审查工作流平台**。它把“编码 → 审查 → 修复”的闭环做成**可声明、可验证、可恢复、可审计**的工作流系统，同时通过 `CoreRuntimePort v1` 复用 `code-review-agent2` 的核心能力（vendoring `packages/core` 与 `packages/protocol`）。
 
 核心增强（相对旧版）：
 
 - 概念拆分：**角色（Role）与节点（Node）解耦**——**记忆按角色**，**上下文按节点**；同一角色可出现在多个节点，节点不共享上下文但可共享同一份角色记忆；
-- **节点工作日志**：每次节点执行产生不可变、可查账的工作日志（输入引用、提示词/前缀指纹、决策、输出、工具事件、用量与缓存命中、耗时、重试与失败原因）；
+- **节点上下文三层标识**：`contextKey`（持久逻辑上下文）/ `executionKey`（一次执行）/ `attemptKey`（一次尝试）；消息物理只追加并标注 `committed`/`abandoned`；前缀/规格/提示词/工具漂移或压缩开启新纪元（epoch）；
+- **节点工作日志**：每次节点尝试产生不可变、可查账的 `WorkLogRecord`（版本化信封：输入引用、前缀指纹、决策、输出、工具事件、审批、记忆、用量与缓存命中、预算变化、耗时、重试与失败原因）；
 - **声明式工作流规格（Workflow Spec）→ 编译为 LangGraph StateGraph**：支持分支、循环、并行、汇合、人类审批、子工作流与编排器节点；内置模板（编码审查修复循环、并行双视角审查、单审查、会话编排）；
-- **分层角色记忆**：候选提取 → 代码校验/对齐/提交；FTS5 + 作用域/时间/重要性召回；注入带来源与有效期并声明“参考非指令”；确定性压缩整理；
-- **上下文缓存友好**：角色前缀稳定、节点历史只追加、动态状态/记忆尾部注入、阈值压缩、逐调用缓存命中统计；
-- **Web 可视化运行**：工作流图实时状态、时间线、节点详情、findings/fixes/版本产物、会话与续跑、审批、记忆查看、规格查看；
-- **节点创建工具链**：注册节点类型 + 通过 Spec 增删节点（可校验/可回放/可回退），Agent/编排器只能提出 Spec 补丁或选择已注册节点，不能绕过校验执行任意代码。
+- **动态编排与 Spec 补丁**：`orchestrator` 无工具注册表，只输出 Zod 校验的计划；计划不修改运行中的图，由引擎物化为不可变计划子 Spec/有界子 run；`propose_spec_patch` 只能提案，经校验、diff、审批后生成新 Spec 版本并编译；
+- **持久化执行**：write-ahead 尝试记录、步骤日志与幂等键、审批恰好一次消费、staging 版本提交、崩溃重启重放与恢复；
+- **分层角色记忆**：canonical append-only 事件日志（`events.jsonl`）+ 可重建 SQLite FTS5 投影 + 只读 `MEMORY.md` 投影；候选提取 → 代码校验/对齐/提交；FTS5 中文 trigram + LIKE 回退；显式召回评分；确定性压缩整理与补偿回滚；
+- **上下文缓存友好**：角色前缀稳定、节点历史只追加（失败尝试标 `abandoned` 不进入提示词）、动态状态/记忆尾部注入、阈值压缩新纪元、逐调用缓存命中统计；
+- **Web 可视化运行**：工作流图实时状态、时间线、节点详情、findings/fixes/版本产物、会话与续跑、审批、记忆查看、规格/计划/补丁查看与审批；
+- **节点创建工具链**：注册节点类型 + 通过 Spec 补丁（可校验/可回放/可回退）增删节点；Agent/编排器只能提出计划或 Spec 补丁，不能绕过校验执行任意代码。
 
 本仓库同时是课程作业 2 的重做提交物；不引入多用户/远程部署/沙箱。
 
@@ -27,36 +30,54 @@
 
 | 领域 | 必须能力 |
 |------|----------|
-| 复用 | 源码 vendoring `code-review-agent2` 的 `packages/core`；`VENDOR.json` 记录来源 commit/sha256；同步脚本；核心能力（LLM/工具/权限/上下文/记忆基础/Agent 运行时）可用 |
-| 工作流 | 声明式 Spec（Zod 校验）编译为 LangGraph `StateGraph`；节点/边/条件/并行/汇合/循环上限；checkpoint（SqliteSaver）与中断续跑；图与 mermaid 导出 |
-| 节点类型 | `agent`、`tool`、`gate`、`merge`、`human_approval`、`subworkflow`、`orchestrator`（受约束的下一步/子流程选择）；可注册扩展 |
+| 复用 | 源码 vendoring `code-review-agent2` 的 `packages/core` 与 `packages/protocol`；`VENDOR.json` 记录来源 commit/逐文件 sha256/patches；同步与校验脚本；通过 `CoreRuntimePort v1`（§9.1）接入配置/LLM/工具/权限/上下文助手/任务运行时；API 兼容契约测试与 core 版本检查；H2 不重写工具/LLM/配置/运行时 |
+| 工作流 | 声明式 Spec（Zod 校验，含 `orchestration` 与按节点类型判别的节点配置）编译为 LangGraph `StateGraph`；节点/边/条件/并行/汇合/循环上限；SqliteSaver checkpoint 与中断续跑；持久化执行（write-ahead、步骤日志、幂等审批、staging 版本提交）；图与 mermaid 导出 |
+| 节点类型 | `agent`、`tool`、`gate`、`merge`、`human_approval`、`subworkflow`、`orchestrator`（受约束的路由/计划，无工具注册表）；可注册扩展；`propose_spec_patch` 仅提案 |
 | 角色 | `encoder` / `reviewer` / `fixer` / `orchestrator` 内置；角色含提示词模板、工具集、权限档案、记忆命名空间、默认模型/思考挡位 |
-| 节点上下文 | 每节点独立上下文（消息历史/前缀/状态栏/压缩策略），持久化到节点实例；同一节点多次执行（循环轮次）保持只追加历史以利缓存 |
-| 角色记忆 | 按角色独立存储；结构化条目（semantic/episodic/procedural）；scope/来源/有效期/状态；候选→校验→脱敏→对齐→提交；FTS5 检索；召回注入；确定性压缩；UI 查看/编辑 |
-| 工作日志 | 每个节点尝试一条不可变记录（开始/结束、输入引用、输出引用、决策、工具事件、usage/cache、错误/重试）；运行日志 JSONL + SQLite 索引；Web 可查 |
-| 契约 | 审查 findings JSON、修复 fixes JSON、编码产物 manifest 校验；失败附错误清单重试一次；空 findings 的执行证据门禁；干净判定；删除申请/确认；版本指纹校验 |
-| 产物 | 版本目录 `code_vN/`（整版本快照 + manifest + sha256）；审查/修复 JSON；报告 Markdown；续跑复制起点版本 |
-| 会话 | 编排器节点（独立角色）理解多轮意图并路由到 `code/review/review_fix/ask` 或子工作流；会话档案、每轮完整运行记录、跨轮版本号连续、恢复与续跑 |
-| 配置 | 复用 core 配置（`~/.crw2/models.json`、`settings.json`、`CRW2_*` 环境变量、预设、思考挡位、key 存储与自检）；旧 `~/.crw` 导入 |
-| Web | 运行/会话列表与详情、实时工作流图、时间线、节点详情（输入/输出/工具/日志/usage/缓存）、变更与 diff、findings/fixes、角色记忆、设置、审批（删除/人工确认）、Spec 查看 |
-| CLI | `crw2`：`serve`、`run`、`chat`（可选薄封装）、`review`、`runs`、`sessions`、`show`、`resume`、`graph`、`config`、`eval`；保留退出码约定 |
-| 测试 | Vitest 单测/契约/引擎集成（假 LLM、假节点）、fixture 黄金用例、Playwright 关键路径、eval 报告；无真实网络 |
+| 节点上下文 | `contextKey`/`executionKey`/`attemptKey` 三层身份；按节点持久上下文（消息历史/前缀/状态栏/压缩策略）；消息物理只追加并标注 `committed`/`abandoned`；同节点同纪元重复执行只追加；规格/提示词/工具漂移或压缩开启新纪元；不同节点永不共享消息历史 |
+| 角色记忆 | 按角色独立；canonical append-only 事件日志 `memory/roles/<roleId>/events.jsonl` + 可重建 SQLite FTS5 投影 + 只读 `MEMORY.md` 投影；键 `(roleId, scope, sessionId|projectId)`；候选→校验→脱敏→对齐→提交；FTS5 中文 trigram + LIKE 回退；显式召回评分；确定性整理与补偿回滚；UI 编辑追加 `correct` 事件 |
+| 工作日志 | 每次节点尝试一条不可变 `WorkLogRecord`（版本化信封、三层标识、输入/输出引用、决策、工具事件、审批、记忆、usage/缓存、预算变化、错误/重试）；JSONL 投影 + SQLite 索引；Web 可查 |
+| 契约 | 审查 findings JSON、修复 fixes JSON、编码产物 manifest 校验；失败附错误清单重试一次；空 findings 的执行证据门禁；干净判定；删除申请作为独立审批资源（path/hash/size/reason）经确认后恰好一次应用；版本指纹校验 |
+| 产物 | 每节点尝试只写 `.staging/<executionKey>/<attemptKey>/`；引擎校验限额并原子分配 `code_vN/`（整版本快照 + manifest + sha256，旧版本只读）；失败尝试不产生可见版本；审查/修复 JSON、报告 Markdown；续跑/重启按语义复制起点版本 |
+| 会话 | 编排器节点（独立角色、无工具注册表）路由 `code/review/review_fix/ask` 与受限动态计划（不可变计划子 Spec/有界子 run）；会话档案、每轮完整运行记录、跨轮版本号连续、会话恢复；run 级 `continue` / `restart-from-version` |
+| 配置 | 复用 core 配置（`~/.crw2/models.json`、`settings.json`、`CRW2_*` 环境变量、预设、思考挡位、key 存储与自检）；轮次约束与 Web/CLI 语义一致；旧 `~/.crw` models/settings 幂等导入 |
+| Web | 运行/会话列表与详情、实时工作流图、时间线、节点详情（输入/输出/工具/日志/usage/缓存）、变更与 diff、findings/fixes、角色记忆、设置、审批（删除/人工确认/高风险命令）、Spec/计划/补丁与修订历史查看/审批 |
+| CLI | `crw2`：`serve`、`run`、`chat`、`review`、`runs`、`sessions`、`show`、`continue`、`restart-from-version`（兼容别名 `resume`）、`graph`、`config`、`eval`、`uninstall`；保留退出码约定与旧版 parity（§2.4） |
+| 测试 | Vitest 单测/契约/引擎集成/崩溃恢复/SQLite 并发（假 LLM、假节点、fake `CoreRuntimePort`）、fixture 黄金用例、Playwright 关键路径、eval 报告；无真实网络 |
 
 ### 2.2 Should
 
 - 并行双视角审查（正确性 + 安全性）与去重合并模板；
-- `--out` 导出最终版本与报告；`crw2 show` 详情；`graph` mermaid；
-- 思考挡位与预设沿用 core；
-- 运行/会话搜索、清理、导出；
-- 工作流 Spec 的 Web 只读查看与校验错误展示（可视化编辑放后续）。
+- `--out` 成对导出最终版本与报告；`--no-stream`；`chat -f` / `--resume`；`crw2 show` 详情；`graph` mermaid；
+- 思考挡位与预设沿用 core；**设置语义一致**：Web 设置与 CLI 参数对思考挡位、轮次约束、权限模式、模型选择共用同一套校验/默认值/夹取规则；
+- 运行/会话搜索、清理、导出；`crw2 uninstall` 数据目录清理护栏；
+- 旧版 parity（§2.4）其余项；
+- 工作流 Spec 的 Web 查看、校验错误展示、修订历史与补丁审批（不做拖拽式编辑器）。
 
 ### 2.3 Won't（本仓库）
 
 - 多用户、远程部署、沙箱、Docker；
-- 拖拽式工作流编辑器（v1 仅 Spec 文本/JSON 查看 + 可视化运行图）；
+- 拖拽式工作流编辑器（v1 仅 Spec 文本/JSON 查看 + 可视化运行图 + 补丁审批）；
 - PDF/图片理解；向量嵌入（留接口）；
-- 在 Workflow 内重新实现一套工具/LLM/配置（必须复用 core，避免双份漂移）；
-- 与旧 Python 版记录格式兼容（新数据目录新 schema）。
+- 在 Workflow 内重新实现一套工具/LLM/配置/Agent 运行时（必须经 `CoreRuntimePort` 复用 core，避免双份漂移）；
+- 与旧 Python 版记录格式兼容（新数据目录新 schema）；**不导入旧 `~/.crw` 的 runs/sessions、不复制旧目录**（仅 models/settings 配置幂等导入）；
+- 允许 Agent/编排器直接改写运行中的工作流图、直接写 Spec 或执行任意代码（只能提出计划/补丁，经校验与审批编译）。
+
+### 2.4 与旧版 `code-review-workflow` 的 parity 表
+
+| 能力 | 旧版行为 | H2 处置 |
+|------|----------|---------|
+| `crw2 uninstall` | 分级确认清理程序/垫片 → PATH 条目 → 登记的环境变量 → 用户数据；数据目录删除有文件系统根/Git 仓库/用户主目录/上级目录护栏 | **新增（M6）**：`crw2 uninstall`；保留分级确认顺序；数据目录护栏并额外保证**永不触碰任何工作区目录**；确认前零删除；退出码 0 清理完成或用户取消、2 存在未完成清理失败项 |
+| `--out <dir>` | 复制最终版本整目录为 `<out>/code_final/`（含 `manifest.json`）+ `report.md`；重名成对加序号 | **保留**：成对导出 `code_final` + `report`，重名同序号成对递增（`code_final_2/` + `report_2.md`、`_3`…）；导出/复制失败仅 stderr 警示，不改变 run 结论与退出码 |
+| `--no-stream` | 关闭流式渲染，阶段整体输出 | **保留**：关闭 CLI 增量渲染（每阶段整体输出）；事件记录与日志不省略 |
+| 续跑（旧 `resume`） | 从父运行最新版本新建 run，继承轮次设置；`--severe-only` 与父取或；`--parallel-review` 继承；`--no-exec` 不继承 | **变更**：拆为 `continue`（中断的同一 run/上下文续跑）与 `restart-from-version`（旧语义的新 run、fresh context、`parent_run_id`；CLI 兼容别名 `resume`）；继承规则保留（`severe-only` 取或、rounds、parallel-review 继承；`--no-exec` 不继承）；续跑前校验产物哈希、独占锁、幂等无重复副作用 |
+| 陈旧 running 标注 | `status=running` 且记录文件 mtime 超过 30 分钟 → 列表/展示标注“可能已中断” | **保留**：30 分钟无心跳/写入 → 标注 “possibly interrupted / 可能已中断”；不自动改状态、不自动重发 |
+| `crw2 show` | 主记录损坏时可从 `log.jsonl`/产物降级展示并标注损坏；退出码 2 | **保留**：主记录缺失/损坏可从日志/产物降级展示但退出码 2；不崩溃 |
+| `chat -f` / `--resume` | `-f <文件>` 以既有代码开始会话（与 `--resume` 互斥）；`--resume <会话号>` 恢复会话记忆、版本与轮次设置 | **保留**：CLI 薄入口支持 `-f` 与 `--resume`；`--resume` 恢复会话（新轮为独立 run）；会话内不提供 `--parallel-review` 与 `--out`（传入即参数错误）；完整交互在 Web |
+| `review` 形态与退出码 | 单文件/stdin 内联快审；多路径/目录整项目一次会话；`--json` 且存在【严重】才退出 1 | **保留**：按目标自动选内联 vs 整项目（`--per-file` 回退逐文件）；退出 1 仅 `--json` + 严重；完整 0 / 运行错误 2 |
+| 配置轮次约束 | 配置 `0 ≤ default ≤ limit ≤ 20`；CLI `--max-iter` 0–10；消息提取值夹取 10；违规报错不静默夹取 | **保留**：配置校验规则不变（违规=配置错误）；CLI 0–10（越界=参数错误）；消息提取夹取到 10 并标注；Web 设置与 CLI 同规则 |
+| 会话与并行审查 | 会话模式不提供 `--parallel-review` | **保留**：`chat-session` 不启用并行审查；并行双视角仅作为独立 `run`/模板 |
+| 旧数据导入 | 导入旧 `~/.crw` 配置（models/settings）；旧 runs/sessions 不导入 | **明确 Won't**：旧 runs/sessions 与旧目录不导入/不复制（schema 不兼容）；models/settings 通过 `crw2 config import` 幂等导入（冲突规则见 §14） |
 
 ## 3. 总体架构
 
@@ -69,8 +90,8 @@ code-review-workflow2/
     agent-protocol/        # 从 code-review-agent2/packages/protocol 复制的 TS 源码（vendored）
     VENDOR.json            # {sourceRepo, sourceCommit, syncedAt, files:[{path,sha256}], patches}
   packages/
-    workflow/              # Spec schema、编译器、节点运行时、角色、记忆、引擎、记录、产物（核心）
-    server/                # Hono API、SSE、SQLite、审批服务、静态托管
+    workflow/              # Spec schema、编译器、节点运行时、CoreRuntimePort 适配、角色、记忆、引擎、记录、产物（核心）
+    server/                # Hono API、SSE、SQLite 单连接所有者、审批服务、静态托管
     web/                   # Vite + React 19 SPA
     cli/                   # `crw2` 薄 CLI
   scripts/
@@ -88,23 +109,25 @@ vendor/agent-core  ←  packages/workflow  ←  packages/server  ←  packages/c
                           packages/web（仅 protocol DTO + HTTP/SSE）
 ```
 
-- `vendor/agent-core` 保持与 H1 `packages/core` 同构（含其 protocol 依赖：H1 的 `protocol` 包一并 vendoring 到 `vendor/agent-protocol` 或在 vendor 内保持可解析目录；`VENDOR.json` 记录两个来源目录）。
-- `packages/workflow` 不直接依赖 H1 仓库的 workspace（路径隔离），只 import `vendor/agent-core/src/index.ts`（或构建后的包入口）。
-- 禁止在 H2 重写工具/LLM/配置实现；需要新增能力先改 H1 core 再同步（见 §9 同步流程）。
-- LangChain/LangGraph 类型只存在于 `workflow`（引擎/节点）与 `vendor/agent-core`（Agent 运行时）内部，不暴露给 server/web/cli。
+- `vendor/agent-core` 与 `vendor/agent-protocol` 分别与 H1 `packages/core`、`packages/protocol` 同构（两个包同时 vendoring；`VENDOR.json` 记录两个来源与逐文件哈希）。
+- `packages/workflow` 不直接依赖 H1 仓库的 workspace（路径隔离），只经 `CoreRuntimePort` 适配层 import `vendor/agent-core/src/index.ts`（或构建后的包入口）。
+- 禁止在 H2 重写工具/LLM/配置/运行时实现；需要新增能力先改 H1 core 再同步（见 §9 同步流程）。
+- LangChain/LangGraph 类型只存在于 `workflow`（引擎/节点/CoreRuntimePort 适配）与 `vendor/agent-core`（Agent 运行时）内部，不暴露给 server/web/cli。
 
 ### 3.2 运行拓扑
 
 ```
-Browser SPA ──HTTP/SSE──▶ Hono server (127.0.0.1, token auth)
-                              ├─ SQLite (runs/sessions/events/approvals/memories/usage/checkpoints)
-                              ├─ artifacts dir (~/.crw2/artifacts or data dir)
+Browser SPA ──HTTP/SSE──▶ Hono server (127.0.0.1, token/cookie auth)
+                              ├─ SQLite (WAL, single owner; runs/sessions/events/approvals/spec_revisions/
+                              │          node contexts/work logs/step journal/budget/checkpoints)
+                              ├─ artifacts dir (~/.crw2/runs, .staging, versions)
                               └─ packages/workflow
                                    ├─ SpecCompiler → LangGraph StateGraph (+ SqliteSaver)
-                                   ├─ NodeRuntime: AgentNodeExecutor（调 vendored core AgentRuntime）/ ToolNode / Gate / Merge / HumanApproval / Subworkflow / Orchestrator
-                                   ├─ RoleMemoryService（按角色）
-                                   ├─ NodeContextStore（按节点实例）
-                                   └─ RecordWriter（state.json / log.jsonl / work logs / report.md）
+                                   ├─ NodeRuntime: AgentNodeExecutor（经 CoreRuntimePort.TaskRuntime）/ Tool / Gate / Merge / HumanApproval / Subworkflow / Orchestrator
+                                   ├─ DurableExecutor（write-ahead / step journal / idempotent approvals / staging commit / budget ledger）
+                                   ├─ NodeContextStore（contextKey / executionKey / attemptKey; epochs / compaction）
+                                   ├─ RoleMemoryService（events.jsonl canonical + SQLite FTS projection）
+                                   └─ RecordWriter（run.json / log.jsonl / WorkLogRecord / report.md）
 ```
 
 ## 4. 核心概念
@@ -112,22 +135,36 @@ Browser SPA ──HTTP/SSE──▶ Hono server (127.0.0.1, token auth)
 | 概念 | 定义 |
 |------|------|
 | Role（角色） | 工作流中的身份与能力档案：提示词模板、可用工具集、权限档案、模型/思考默认、**记忆命名空间**（同角色跨节点共享记忆）。内置：`encoder`、`reviewer`、`fixer`、`orchestrator`；可由 Spec 扩展（引用内置或自定义角色） |
-| Workflow Spec | 声明式工作流定义（JSON/YAML + Zod 校验）：`specVersion`、`id`、`name`、`roles`、`nodes`、`edges`、`limits`、`contracts`、`memory`、`artifacts`、`metadata`。是流程的唯一真源，可版本化/校验/编译/回放 |
-| Node（节点） | 图中的执行单元：`id`、`type`、`role`（agent/orchestrator 必填）、`task`（任务模板）、`inputs`/`outputs`、`contract`、`tools` 覆盖、`memory` 访问策略、重试/预算配置 |
-| Node Instance / Node Context | 节点的一次执行实例（循环轮次为不同实例，`nodeId@runId@round`）；**上下文按节点实例隔离**：每个实例拥有独立消息历史/前缀/状态栏/压缩；同一节点的后续轮次可延续该节点的上下文（追加式）以利缓存；不同节点即使同角色也不共享消息历史 |
-| Work Log（工作日志） | 每次节点尝试落一条不可变记录（JSONL + SQLite 索引）：attempt、输入引用（state/artifact 路径与哈希）、角色/提示词版本与前缀指纹、消息引用、工具事件、输出引用、决策/校验结果、usage（含 cached tokens）、耗时、错误/重试；用于查账、调试、评测与报告时间线 |
-| Run | 一次工作流执行（`run` 命令/会话的一轮）；含 Spec 版本、图执行状态、节点实例、版本目录、findings、fixes、usage、状态 |
-| Session | 多轮对话/工作流会话；由 `orchestrator` 角色路由；每轮产出一条完整 Run 记录；跨轮代码版本连续；角色记忆与节点上下文跨轮保留（按 scope） |
-| Version dir | `code_vN/` 不可变整版本快照 + `manifest.json`（文件路径/大小/行数/sha256）；任何节点对文件的写入先在节点工作根（版本目录副本）上发生，引擎计算/校验 |
+| Workflow Spec | 声明式工作流定义（JSON/YAML + Zod 校验）：`specVersion`、`id`、`name`、`roles`、`nodes`、`edges`、`entry`、`limits`、`orchestration`、`contracts`、`memory`、`metadata`。是流程的唯一真源，可版本化/校验/编译/回放 |
+| Node（节点） | 图中的执行单元，按 `type` 判别的联合：`agent` / `tool` / `gate` / `merge` / `human_approval` / `subworkflow` / `orchestrator`；每个类型有严格的 Zod 配置 schema（无自由 `config: Record<string, unknown>`）；含 `role`（agent/orchestrator 必填）、`task`、`inputs`/`outputs`、`contract`、工具覆盖、记忆访问策略、重试/预算配置 |
+| Node Context | 节点的持久消息上下文与执行历史。以 `contextKey` 标识（standalone: `runId:nodeId`；session: `sessionId:nodeId`），绑定 `specHash + rolePromptHash + toolSchemaHash`；漂移或压缩即开启新纪元（旧纪元归档）。同一节点多次执行在同一纪元只追加；不同节点永不共享消息历史（身份见 §4.2） |
+| Work Log（工作日志） | 每次节点尝试一条不可变 `WorkLogRecord`（版本化信封）：三层标识、输入引用、角色/提示词版本与哈希、前缀指纹、输出引用、决策、工具事件、审批 id、记忆召回/提交、usage（含 cached tokens）、预算变化、耗时、错误/重试；用于查账、调试、评测与报告时间线 |
+| Run | 一次工作流执行（`run` 命令、会话的一轮或计划子 run）；含 Spec 版本/哈希、图执行状态、节点执行与尝试、版本目录、findings、fixes、usage、预算、状态 |
+| Session | 多轮对话/工作流会话；由 `orchestrator` 角色路由；每轮产出一条完整 Run 记录；跨轮代码版本连续；角色记忆与节点上下文跨轮保留（按 scope/contextKey 绑定） |
+| Version dir | `code_vN/` 不可变整版本快照 + `manifest.json`（文件路径/大小/行数/sha256）；节点尝试只写 staging，引擎校验并在提交时原子分配版本号、复制未改文件 |
 
 ### 4.1 角色与节点的关系（用户确认的关键口径）
 
-- **记忆按角色**：`RoleMemoryService` 的 key 为 `(roleId, scope)`；同角色出现在多个节点（如 `reviewer` 同时用于正确性与安全性两个节点）时共享同一记忆库；不同角色严格隔离。
-- **上下文按节点**：每个节点实例有自己的 `NodeContext`（消息数组/前缀指纹/状态栏/压缩状态/历史），存储在 SQLite；节点之间不传递原始消息，只通过状态字段、契约产物与工作日志/文件系统交换信息。
+- **记忆按角色**：`RoleMemoryService` 的键为 `(roleId, scope, sessionId|projectId)`；同角色出现在多个节点（如 `reviewer` 同时用于正确性与安全性两个节点）时共享同一角色记忆；不同角色严格隔离。
+- **上下文按节点**：每个节点上下文由 `contextKey` 持久标识，有自己的消息（只追加、带尝试状态）、前缀指纹、状态栏、压缩纪元与历史；节点之间不传递原始消息，只通过状态字段、契约产物与工作日志/文件系统交换信息。同一节点在循环各轮次/续跑时延续同一上下文；规格/提示词/工具漂移或压缩开启新纪元。
 - **节点工作日志**：节点执行前后由引擎强制写入；即使节点失败/重试也记录；日志只追加，不修改；会话报告与 Web 时间线从日志派生。
-- **动态编排**：`orchestrator` 是一个特殊角色节点（默认无文件/命令工具，仅结构化输出），可：
+- **动态编排**：`orchestrator` 是一个特殊角色节点（无工具注册表，仅结构化输出），可：
   1. 会话路由：把用户消息分类为 `code / review / review_fix / ask` 并选择内置工作流模板与轮次参数；
-  2. 高级编排：在允许的节点类型/模板集合与预算内，输出“下一步节点/子工作流”计划（`orchestrate` 契约），由引擎校验后执行；不能生成任意代码、不能越权、不能绕过校验/审批/预算。计划与执行结果均入工作日志。
+  2. 高级编排：在 `orchestration` 白名单（允许的模板/节点类型/节点）与预算内，输出 Zod 校验的判别计划；计划**不修改运行中的图**，引擎将其物化为独立的不可变计划子 Spec（自带 `specHash` 与父来源信息）并以有界子 run 执行；不能生成任意代码、不能越权、不能绕过校验/审批/预算。计划、决策与拒绝均入工作日志、mermaid 与 UI；
+  3. 节点创建/Spec 修改：通过 `propose_spec_patch` 提交 JSON Patch 提案；经校验、diff、审批后生成不可变 Spec 修订并编译；Agent/编排器只能提案，不能直接改正在运行的 Spec。
+
+### 4.2 节点执行标识（`contextKey` / `executionKey` / `attemptKey`）
+
+| 标识 | 格式 | 语义与生命周期 |
+|------|------|----------------|
+| `contextKey` | standalone run：`<runId>:<nodeId>`；session：`<sessionId>:<nodeId>` | 持久逻辑节点上下文身份。绑定 `specHash + rolePromptHash + toolSchemaHash`；任一漂移（或压缩）→ 开启新 context epoch（fresh context；旧 epoch 归档只读）。同一节点重复执行在同一纪元内只追加。 |
+| `executionKey` | `<nodeId>@<executionNo>` | 节点的一次执行（run 内一次调用 / 循环的一轮）；`executionNo` 在同一 run 内按节点递增（从 1 起）。 |
+| `attemptKey` | `<executionKey>@<attemptNo>` | 一次尝试（含重试）；`attemptNo` 从 1 起递增；`maxAttempts` 计总尝试数。 |
+
+- 同一节点在同一纪元内的重复执行（循环轮次、`continue` 同一 run）继续其只追加上下文；不同节点即使同角色也绝不共享消息历史。
+- `continue`（中断续跑）复用原 `contextKey` / epoch / `executionKey` / `attemptKey`，按步骤日志重放已完成步骤（不新开 attempt）；中断时未完成的当前尝试继续执行。
+- `restart-from-version` 创建新 run → 新 `runId` → 新 `contextKey` 与 fresh context（旧 run 上下文不续用）；会话恢复另按 `sessionId:nodeId` 延续（绑定未漂移时）。
+- SQLite 的 `node_contexts`、`node_context_epochs`、`node_messages`、`step_journal`、`work_logs`、`approvals` 均持久化这三层标识（见 §10.3）。
 
 ## 5. 工作流 Spec 与编译器
 
@@ -138,43 +175,165 @@ interface WorkflowSpec {
   specVersion: 1;
   id: string; name: string; description?: string;
   roles: RoleSpec[];           // 引用内置或定义覆盖（promptId/tools/permission/memoryScope/model）
-  nodes: NodeSpec[];
-  edges: EdgeSpec[];           // from -> to, when? (Zod 表达式/命名条件), label?
+  nodes: NodeSpec[];           // 按 type 判别的联合（Zod discriminatedUnion）
+  edges: EdgeSpec[];           // from -> to, when?（命名条件/受控表达式）, label?
   entry: string;               // 起始节点
-  limits: { maxNodeExecutions?: number; maxFixRounds?: number; maxToolRounds?: number; maxTotalTokens?: number };
+  limits: {
+    maxNodeExecutions?: number; maxFixRounds?: number; maxToolRounds?: number;
+    maxTotalTokens?: number; maxSteps?: number; maxDepth?: number;
+  };
+  orchestration?: {
+    allowedTemplates: string[];
+    allowedNodeTypes: NodeType[];
+    allowedNodes: Array<{ ref: string; type: NodeType; role?: string }>;
+    maxSteps: number;
+    maxDepth: number;
+    maxPlanBudget: { maxTokens?: number; maxToolRounds?: number; maxNodeExecutions?: number };
+  };
   contracts?: Record<string, JsonSchemaRef>;
   memory?: { enabled: boolean; read: 'role'|'none'; write: 'role'|'none'; topK?: number };
   metadata?: { tags?: string[]; templateOf?: string };
 }
+
+type NodeSpec =
+  | { type: 'agent'; id: string; role: string; task: string; inputs?: string[]; outputs?: string[];
+      contract?: string; tools?: { allow?: string[]; deny?: string[] }; memory?: MemoryAccess;
+      config?: AgentNodeConfig; retry?: RetryPolicy; budget?: NodeBudget }
+  | { type: 'tool'; id: string; tool: string; inputs?: string[]; outputs: string[];
+      config?: ToolNodeConfig; retry?: RetryPolicy }
+  | { type: 'gate'; id: string; condition: string; config?: GateNodeConfig }
+  | { type: 'merge'; id: string; strategy: 'findings' | 'fixes' | 'usage'; inputs: string[];
+      outputs: string[]; config?: MergeNodeConfig }
+  | { type: 'human_approval'; id: string; prompt: string; onDeny?: string; config?: ApprovalNodeConfig }
+  | { type: 'subworkflow'; id: string; specRef: string; inputs?: string[]; outputs?: string[];
+      config?: SubworkflowNodeConfig }
+  | { type: 'orchestrator'; id: string; role: string; task?: string; inputs?: string[]; outputs: string[];
+      config?: OrchestratorNodeConfig };
+```
+
+按节点类型判别的配置 schema（全部 `.strict()`，未知键/自由 `Record<string, unknown>` 一律编译错误；扩展节点类型必须注册自己的 Zod 配置 schema）：
+
+```ts
+interface AgentNodeConfig { maxToolRounds?: number; model?: string; thinking?: string; compactionThreshold?: number; memoryWrite?: boolean; }
+interface ToolNodeConfig { params: RegisteredToolParams }   // 每个注册 tool 声明的具体 Zod 参数类型，无通配对象
+interface GateNodeConfig { namedCondition?: 'clean' | 'not_clean' | 'limit_reached' | 'needs_fix' | 'exact_mode'; expression?: string; }
+interface MergeNodeConfig { dedupeBy?: ['location', 'issue']; severityOrder?: ['严重', '一般', '建议']; }
+interface ApprovalNodeConfig { approvalKind: 'delete' | 'manual' | 'command'; autoPolicy?: 'never' | 'policy_allowed'; timeoutMs?: number; }
+interface SubworkflowNodeConfig { depthLimit?: number; budget?: NodeBudget; }
+interface OrchestratorNodeConfig { mode: 'route' | 'plan'; planContract: 'OrchestratorPlan'; maxPlanSteps?: number; }
 ```
 
 - 节点 `type`：`agent` | `tool` | `gate` | `merge` | `human_approval` | `subworkflow` | `orchestrator`。
+- `orchestrator` 节点：`role` 必须指向 orchestration-capable 角色（内置 `orchestrator` 或显式声明的 orchestrator 角色）；**不暴露任何工具注册表**（工具集为空）；只输出 Zod 校验的判别计划，计划只引用 `orchestration` 允许的已注册模板/节点/节点类型。
 - 条件边使用**命名条件**（`when: 'clean' | 'not_clean' | 'limit_reached' | 'needs_fix' | ...`，由引擎注册的条件函数表求值；或受控表达式 `state.fixRounds < state.maxIterations` 的安全求值器）；禁止任意 JS 代码。
-- 校验（编译前）：节点 id 唯一、边端点存在、entry 合法、必填 role 存在、条件名已注册、循环必须有上限、并行分支写入 key 冲突检查、预算上限、契约存在性、工具子集合法（属于 core 注册工具且被角色允许）。
-- 编译输出：LangGraph `StateGraph`（`Annotation`/`MessagesValue` 或自定义 reducer 的 `State`）+ 节点包装器（统一处理工作日志/重试/超时/取消/usage 采集）+ 条件路由函数 + checkpointer 配置；同时输出 mermaid 与编译产物哈希（`specHash`）。
+- 校验（编译前）：节点 id 唯一、边端点存在、entry 合法、必填 role 存在、节点 config 按类型严格校验、条件名已注册、循环必须有上限、并行分支写入 key 与 reducer 冲突检查（§5.3）、预算上限、契约存在性、工具子集合法（属于 core 注册工具且被角色允许）、orchestration 白名单/上限合法（`allowedTemplates`/`allowedNodeTypes`/`allowedNodes` 必须引用已注册项）；可读错误列表。
+- 编译输出：LangGraph `StateGraph`（按 key 声明的 reducer 的 `State`）+ 节点包装器（统一处理工作日志/重试/超时/取消/usage/预算）+ 条件路由函数 + checkpointer 配置；同时输出 mermaid 与编译产物哈希（`specHash`）。
 - 内置模板（`templates/`）：
   1. `review-fix-loop`：`encode`（需求输入）或 `ingest`（既有代码）→ `review` → `gate(clean/limit)` → `fix` → `review` 循环；
   2. `parallel-review`：`review_correctness` ∥ `review_security` → `merge_reviews` → `fix` → 双审循环；
   3. `single-review`：输入代码/需求 → `review` → 结束（`crw2 review` 用）；
-  4. `chat-session`：`orchestrator` 路由到上述模板/`ask`；
+  4. `chat-session`：`orchestrator` 路由到上述模板/`ask`/受限计划子 run；
   5. `custom` 示例（展示分支/子工作流/人工审批）。
-- 版本化：Spec 文件可存 `~/.crw2/workflows/` 或随项目；Run 记录 `specId/specVersion/specHash/完整 Spec 快照`，续跑/回放使用快照，不受后续编辑影响。
+- 版本化：Spec 文件可存 `~/.crw2/workflows/` 或随项目；Run 记录 `specId/specRevision/specHash/完整 Spec 快照`，续跑/回放使用快照，不受后续编辑影响。新版本只能通过 `propose_spec_patch` 生命周期生成（§5.7）。
 
 ### 5.2 节点执行模型
 
-- 输入：`state`（只读视图）+ 节点配置 + 角色档案 + 节点上下文（自己的历史）+ 角色记忆召回片段 + 任务提示词（由模板 + state 关键字段 + 契约要求生成）。
-- 输出：节点返回 `delta`（写入 state 的命名 key，reducer 合并）；产物写入节点工作根（版本目录等）；结构化最终响应经契约 Zod 校验；失败按策略重试（默认 1 次，附错误清单；重试前复位节点工作根到快照，防止半写）。
-- 超时/取消：节点级 AbortSignal；取消时写 `interrupted` 工作日志与状态快照；不丢失已完成节点产物。
-- 幂等/恢复：LangGraph checkpointer（SQLite，按 runId thread）保存每 super-step 状态；节点工作目录与产物以文件系统为准；恢复时先校验产物哈希；未完成节点从节点上下文与 state 恢复（不重复副作用：节点若已有完整产物且校验通过可跳过或按配置重跑）。
-- 并行：fan-out 分支写独立 state key；merge 节点确定性汇总（如 findings 去重按 `(location, issue)` 保留更严重并合并 views；fixes 合并覆盖全部 finding id）；每个并行节点有独立上下文与工作日志。
+- 输入：`state`（只读视图，仅 JSON 可序列化引用/结果）+ 节点配置 + 角色档案 + 节点上下文（当前纪元/已提交消息 + 当前尝试）+ 角色记忆召回片段 + 任务提示词（由模板 + state 关键字段 + 契约要求生成）。
+- 输出：节点返回 `delta`（写入 state 的命名 key，经声明的 reducer 合并，§5.3）；产物仅写入 staging（§5.6）；结构化最终响应经契约 Zod 校验；失败按策略重试（§5.5）。
+- 执行开始先核对 context epoch 绑定：`specHash` / `rolePromptHash` / `toolSchemaHash` 任一与当前纪元不符 → 开启新纪元（旧纪元归档），不静默复用旧消息。
+- 超时/取消：节点级 AbortSignal；取消写 `cancelled` 工作日志与状态快照；已提交产物保留，未提交 staging 丢弃。
+- 幂等/恢复：LangGraph checkpointer（SqliteSaver，按 runId thread）保存图 super-step 状态；节点内部步骤由 write-ahead 步骤日志保障（§5.4）；staging 与产物以文件系统 + manifest 为准；恢复先校验产物哈希。
+- 并行：fan-out 分支写独立 state key；merge 确定性汇总（§5.3）；每个并行节点有独立上下文与工作日志。
 - 节点类型语义：
-  - `agent`：使用角色（默认 encoder/reviewer/fixer）调用 core `AgentRuntime`；工具集合 = 角色工具 ∩ 节点 tools 覆盖（如 encoder: read/write/edit/glob/grep/run_command(可选)，reviewer: read-only + 可选 run_command，fixer: read/write/edit + 可选 run_command）；节点上下文按实例；输出契约（见 §6）。
-  - `tool`：确定性函数节点（注册表：`copy_version`、`compute_manifest`、`validate_contract`、`fingerprint`、`merge_findings` 等），无 LLM。
+  - `agent`：经 `CoreRuntimePort.TaskRuntime` 调用无状态单任务循环；工具集合 = 角色工具 ∩ 节点 tools 覆盖（如 encoder: read/write/edit/glob/grep/run_command(可选)，reviewer: read-only + 可选 run_command，fixer: read/write/edit + 可选 run_command）；工具分发经 H2 的暂存/审批/日志包装；记忆工具为角色记忆包装（§7.4）；节点上下文按节点；输出契约见 §6。Agent 节点是进程内循环（createAgent）配持久步骤日志，不把每条消息拆成 LangGraph 节点。
+  - `tool`：确定性函数节点（注册表：`copy_version`、`compute_manifest`、`validate_contract`、`fingerprint`、`merge_findings` 等），参数由每个 tool 的 Zod schema 校验，无 LLM。
   - `gate`：纯函数条件路由（clean/limit/exact-mode/needs-fix 等）。
   - `merge`：确定性合并（并行审查等）。
-  - `human_approval`：调用 LangGraph `interrupt()` 创建审批资源（如删除文件确认）；Web/CLI 回答后续跑；回答与理由入工作日志。
-  - `subworkflow`：嵌套执行另一个 Spec（深度上限 2），共享预算/取消信号，子 run 记录关联父 run。
-  - `orchestrator`：LLM 角色节点，输出结构化路由/计划；无副作用工具；结果由引擎校验（节点类型白名单、预算、循环上限）后执行或转入对应模板；计划与结果入日志。
+  - `human_approval`：调用 LangGraph `interrupt()` 创建审批资源（如删除文件确认）；Web/CLI 回答后续跑；回答与理由入工作日志；非交互模式下 fail-closed 拒绝并记录（§5.5）；`onDeny` 边决定拒绝后的去向。
+  - `subworkflow`：嵌套执行另一个不可变 Spec 快照（深度上限 2，或按 `orchestration.maxDepth`），共享预算/取消信号，子 run 记录 `parent_run_id` 与父来源。
+  - `orchestrator`：LLM 角色节点，无工具注册表，只输出结构化路由/计划；输出经 Zod 校验与白名单/预算检查；计划不修改运行图，由引擎物化为不可变计划子 Spec 并以有界子 run 执行（§5.7）；计划、决策、拒绝入工作日志、mermaid 与 UI。
+
+### 5.3 状态、并行合并与预算
+
+- **`WorkflowState` 只含 JSON 可序列化的引用/结果**：不得包含原始消息、LangChain 对象或不可序列化句柄；大内容走 artifact 引用（`{kind, ref, sha256}`）。
+- **按 key 声明的 reducer**（编译期校验每个节点输出与 reducer 匹配）：
+
+```ts
+type StateReducer =
+  | { kind: 'replace' }
+  | { kind: 'append'; dedupeBy?: string[] }
+  | { kind: 'mergeFindings' }   // 按 (location, issue) 去重：保留更严重者并合并 views
+  | { kind: 'sumUsage' }
+  | { kind: 'errorLatch' };     // 首个致命错误锁定；决定终态优先级
+```
+
+- 写未声明 key、或节点输出 missing/类型不匹配 reducer → 编译期错误（运行期再校验一次）。
+- **确定性合并/平局规则**：并行分支按稳定分支 id（Spec 声明顺序 / node id 字典序）归并；findings 按 `(location, issue)` 去重，严重度顺序 `严重 > 一般 > 建议`，合并 `views` 去重排序，随后按“首见分支顺序 → location → issue”重编号 `f-1..f-N`；fixes 合并覆盖全部 finding id；usage 求和。相同输入必须得到逐字节相同的 state（测试锁定）。
+- **终态优先级**：`cancelled`（用户取消）> `failed`（任一节点 fatal/契约重试耗尽）> `budget_exhausted` > `interrupted`（等待审批/可续跑）> `completed`；`errorLatch` 记录首个致命错误，兄弟分支被中止后不覆盖它。
+- **预算**：由原子“预占 + 结算”账本强制（持久化在 SQLite `budget_ledger`），跨并行分支、子工作流、计划子 run、记忆提取与压缩、orchestrator 调用共享；调用前 `reserve(kind, 估算 tokens/toolRounds/nodeExecutions)`，完成后按实际 `settle`，余额回补。预算耗尽 → 以**不可重试的 `budget` 错误**中止所有兄弟分支与新调用；账本与工作日志记录 `reservation/settlement`。
+- **限额优先级**：节点/角色/Spec/全局默认逐层取更严格者（`effective = min(explicit node, role, spec, config default)`）；缺省向下继承；编译期即可判定的冲突直接报错。
+
+### 5.4 持久化执行协议（write-ahead）
+
+适用于节点内步骤、审批与图检查点，目标是崩溃/中断后不重复副作用、不重复消息：
+
+1. **先写意图，再做副作用**：任何副作用（LLM 调用、工具调用、文件写入、命令执行、审批等待）之前，在 SQLite 事务中持久化 attempt 记录与 `step_intent`（含 `contextKey/executionKey/attemptKey`、`specHash`、请求/前缀指纹、输入引用、预算预占、`idempotencyKey`）。提交成功后才执行。
+2. **写只落 staging**：文件类工具只写 `.staging/<executionKey>/<attemptKey>/`（§5.6），不触碰版本目录或工作区。
+3. **每步提交入日志**：LLM 响应、工具结果、审批决定等每个完成步骤以幂等键写入 `step_journal`（`idempotencyKey = hash(runId, contextKey, executionKey, attemptKey, stepKind, stepSeq/callId)`）；记录请求指纹与响应引用。只有步骤提交后，消息/状态才标记 `committed`（§8.2）。
+4. **重入重放**：`continue`/崩溃后重新进入执行时，按 `step_journal` 重放已完成步骤（LLM 响应直接用持久化记录，工具结果直接复用，不重复调用、不重复发出消息、不重复写文件/命令副作用）。若重放时请求指纹（system/tools/history/task）与记录不一致，说明前缀漂移或输入不一致 → 停止重放并报显式不可重试错误（用户可 `restart-from-version`），不静默重跑。
+5. **未完成意图的处理**：工具 `step_intent` 已写但无结果提交：只读/幂等工具或仅限 staging 的写入可在新尝试中安全重做；`run_command` 等可能产生外部副作用的工具标记 `interrupted`/`failed`，**不自动重放**（避免重复外部副作用），需显式重试。
+6. **审批恰好一次**：审批行主键/唯一约束 `(run_id, node_id, execution_no, attempt_no, tool_call_id)`；决定（批准/拒绝/理由）在单个 SQLite 事务内落盘并标记 consumed；重复决定请求幂等返回既有决定，不重复执行副作用；未消费的 pending 行在 `continue` 时重新呈现，不自动放行。
+7. **Agent 节点**：进程内 `createAgent` 循环由上述步骤日志包裹（每次 LLM 调用与工具调用都是持久步骤），而非逐消息拆 LangGraph 节点。
+8. **Checkpoint**：`SqliteSaver` 保存图级 super-step 状态与 `interrupt()` 点；最小 checkpointer + interrupt/resume 冒烟在 M1，完整 journal/staging/幂等审批在 M2；会话编排在 M4 只负责组合（§18）。
+
+### 5.5 失败分类、重试、删除审批与续跑语义
+
+- **错误分类**：`retryable | contract | denied | budget | cancelled | fatal`。
+  - `retryable`（瞬时网络/限流/可恢复工具错误）与 `contract`（结构化输出/契约校验失败）默认重试一次（即默认总尝试数 2）；`denied`、`budget`、`cancelled`、`fatal` 不重试。
+  - `maxAttempts` 表示**总尝试数**（含首次），取值 ≥1；显式配置可改；每次尝试独立写 `WorkLogRecord`，并在上下文里标记失败尝试为 `abandoned`（§8.2）。
+  - 重试消耗预算（重新预占/结算）；重试前丢弃该尝试 staging（§5.6）并将工作根复位到尝试开始快照。
+- **删除审批**：`FixResult.deleted` 仅是提案。引擎为每个删除创建独立审批资源，含 `{path, sha256, size, reason, findingId?}`，决定（批准/拒绝/理由/actor/time）持久化：
+  - 批准 → 在事务/步骤日志保护下恰好一次应用（按当前版本哈希校验；重放看到已应用记录直接跳过）；生成新版本目录；
+  - 拒绝 → fix item 状态记为 `skipped` 并写明 note（拒绝记录入日志/报告）；对应 finding 保持未解决；干净判定不变（驳回不改变 findings 集合，run 继续）；不执行删除。
+- **续跑语义拆分**：
+  - `continue`：恢复**被中断的同一 run**（checkpoint + 步骤日志）；复用 `contextKey`/epoch/`executionKey`/`attemptKey`，重放已完成步骤；等待中的审批保持待定；校验产物哈希与独占锁；不产生重复副作用/消息。
+  - `restart-from-version`：旧 `resume` 语义——从最新版本（或显式 `--from-version`）创建**新 run**，记录 `parent_run_id`，fresh context（新 runId → 新 contextKey）；继承规则：轮次设置继承（显式参数覆盖）、`--severe-only` 与父取或、`--parallel-review` 继承、`--no-exec` 不继承；产物哈希先校验。
+  - **会话恢复**独立：`chat --resume <sessionId>` 恢复会话、记忆、版本与轮次设置，下一轮是新 run；不混用 run 级 `continue`。
+- **锁与校验**：每 run 一个独占执行租约（`run_locks`，owner + 心跳；过期可回收）；并发 `continue`/执行冲突返回冲突错误；续跑前校验 manifest/产物 sha256 与磁盘，漂移/缺失则失败并说明，不静默覆盖。
+- **非交互审批**：非交互 CLI 对审批资源一律 **fail-closed 拒绝**，记录原因（如 `non_interactive`）并写日志（无 pending 悬挂）；`human_approval` 节点按 `onDeny` 边决定后续路由；工具审批拒绝以结构化错误回传模型。不提供全局 `--yes`；仅当 Spec/策略显式允许自动决定时可自动放行并完整记录。
+
+### 5.6 版本目录、暂存与提交
+
+- 每个节点尝试只写 `.staging/<executionKey>/<attemptKey>/`（位于 run 目录下）；开始时从固定的 base 版本（或空工作根）复制可写文件到 staging；读取未改文件走只读 base。并发分支各自有独立 staging，不共享写目录。
+- 尝试成功/契约通过后，引擎校验限额：文件数 ≤20、单文件 ≤256 KiB、版本总量 ≤1 MiB（可配），路径版本内相对、无 `..`/绝对路径、可解码文本、无越界符号链接；计算 `manifest.json`（version/path/sha256/lines/total_bytes）与版本指纹。
+- **原子分配版本**：在版本分配锁/SQLite 事务内取下一个版本号 `code_v(N+1)`，先写临时目录（`code_v(N+1).tmp-<executionKey>-<attemptKey>`）并复制 staging 的变更文件 + base 中未改文件，再 rename/copy 原子落位并写 manifest；旧 `code_vN/` 只读不可变。
+- 失败/取消/契约违规的尝试丢弃 staging，**不产生任何可见版本**；提交成功后清理 staging。并行修复者按确定性顺序（分支顺序/执行序号）提交，各自从固定 base 提交，版本号单调递增不跳号、不交错。
+- 崩溃恢复：启动对账器清理孤儿 staging/tmp 目录；若 rename 已发生但索引未更新，按目录 manifest 重建版本索引（版本号不重分配、续跑不重复占号）；测试覆盖提交前/后崩溃、并行 fixer、续跑版本编号。
+
+### 5.7 动态编排、节点创建与 Spec 补丁
+
+- `orchestrator` 节点无工具注册表，只输出 Zod 校验的判别计划（`OrchestratorPlan`），只能引用 `WorkflowSpec.orchestration` 中声明的已注册模板/节点类型/节点：
+
+```ts
+type OrchestratorPlan =
+  | { kind: 'run_template'; template: string; params?: TemplateParams; rationale: string }
+  | { kind: 'run_nodes'; nodes: PlannedNodeRef[]; edges: PlannedEdge[]; budget?: PlanBudget; rationale: string }
+  | { kind: 'ask'; reply: string }
+  | { kind: 'finish'; reply: string };
+// PlannedNodeRef 只能引用 allowedNodes/allowedNodeTypes；TemplateParams 按模板 Zod schema 校验
+```
+
+- 引擎在执行前校验：schema/判别联合、白名单（`allowedTemplates`/`allowedNodeTypes`/`allowedNodes`）、`maxSteps`、`maxDepth`、`maxPlanBudget`、循环上限与预算；失败即拒绝并记录原因，不执行任何副作用。
+- **计划不修改运行中的图**：通过校验的计划由引擎物化为**不可变的计划子 Spec**（含独立 `specHash`、父来源 `parentRunId/parentSpecHash/planRecordId/depth`），再作为有界子 run 执行（共享预算账本与取消信号，记录 `parent_run_id`）；进度与原图分离展示，不动态改写正在执行的 StateGraph。计划、决策、拒绝原因写入工作日志、mermaid 与 UI。
+- **非法输出回退**：orchestrator 的非法 JSON/契约不符计为一次模型调用与尝试并写工作日志；引擎附错误清单重试一次；仍非法则降级为 `ask` 回复（记录降级原因与调用计数）。策略拒绝（白名单/预算超限）不重试，记录拒绝并回退 `ask`/结束当前轮。
+- **`propose_spec_patch` 生命周期**（Agent/编排器修改 Spec 的唯一通道，只能提案）：
+  1. 工具输入：目标 Spec 修订（base revision id）+ RFC 6902 JSON Patch + 理由；限制补丁大小/路径白名单；
+  2. 应用到 base 副本 → Zod schema + 语义校验（编译前全部校验项）→ 计算规范化 diff；
+  3. 审批策略：默认需要显式用户批准（Web 审批弹窗 / CLI 确认）；仅当 Spec/审批策略显式标注允许自动批准时自动通过并记录 actor/理由；
+  4. 通过后写入不可变新 Spec 修订（`spec_revisions` 表：id、workflowId、parentRevisionId、patch、diff、actor、rationale、status `proposed|approved|rejected`、createdAt、decidedAt、decidedBy）并编译验证（编译失败则拒绝、保留旧修订）；
+  5. 运行中的 run 继续使用其快照；新修订仅对后续 run / 显式 `restart-from-version` 生效；拒绝/失败记录入工作日志与 UI。
+- 所有计划/决策/拒绝/补丁提案与审批在 mermaid 元数据、工作日志与 UI 可见；API 见 §12（`/api/workflows/:id/patches`）。
+- 里程碑归属：M1 Spec schema（orchestration + 判别节点配置）；M2 计划执行/审批（计划物化子 Spec/子 run 与审批策略）；M4 orchestrator 路由/计划与 `propose_spec_patch` 生命周期；M5 API/UI。
 
 ## 6. 契约与验证
 
@@ -191,26 +350,32 @@ interface ReviewResult {
     views?: string[];      // 并行审查合并时保留来源视角
   }>;
   summary: string;         // 必填；空 findings 时必须说明检查过什么
-  // iteration/code_version 若提供必须与权威状态一致；id 由引擎补全 f-1...
+  // iteration/code_version 若提供必须与权威状态一致；id 由引擎补全 f-1...（合并后确定性重编号）
 }
 ```
 
-- 严格 Zod 校验（severity 枚举、location/issue 非空、summary 非空）；未知字段保留但记录警告；空 findings 必须同时满足“本节点执行期间有成功工具事件/或内联输入已送达”+ 非空 summary，否则判“审查未执行”并按失败重试一次。
+- 严格 Zod 校验（severity 枚举、location/issue 非空、summary 非空）；未知字段保留但记录警告；空 findings 必须同时满足“本节点执行期间有成功工具事件/或内联输入已送达”+ 非空 summary，否则判“审查未执行”并按失败（`contract`）重试一次。
 - 输出通道：要求模型在最终回答中给出唯一 ```json 围栏（引擎提取；多余围栏/无效 JSON → 契约错误 → 重试一次）；围栏外允许简短说明（不进入 state）。
-- 修复契约（FixResult）：`fixes: [{finding_id, status: 'fixed'|'partial'|'skipped', note}]` 覆盖上一轮全部 finding id（缺失→重试），`skipped` 必须有 note；`deleted?: string[]` 仅提案，由引擎/人工确认后执行；文件改动通过工具写入版本目录，引擎按磁盘实际内容计算版本指纹并校验（声称 fixed/partial 但整版本无变化 → 契约违规/重试；文件缺失/空文件/超限 → 重试）。
+- 修复契约（FixResult）：`fixes: [{finding_id, status: 'fixed'|'partial'|'skipped', note}]` 覆盖上一轮全部 finding id（缺失→重试），`skipped` 必须有 note；`deleted?: string[]` 仅提案，由引擎创建删除审批资源（§5.5），批准后恰好一次应用、拒绝则 fix item 记 `skipped` + note 且 finding 保持未解决；文件改动通过工具写入 staging，引擎按磁盘实际内容计算版本指纹并校验（声称 fixed/partial 但整版本无变化 → 契约违规/重试；文件缺失/空文件/超限 → 重试）。
 
 ### 6.2 编码/摄入契约（CodeResult）
 
-- 编码节点（agent，role=encoder）在工作根（新版本目录）用 `write_file`/`edit_file`/`apply_patch` 写代码；最终响应为结构化 CodeResult：`{files: [{path, summary?}]}` 或由引擎按目录 manifest 自动生成；校验：至少 1 个文件、路径版本内相对、大小/数量上限（默认 20 文件/256 KiB 每文件/1 MiB 总量，可配）、可解码文本、无越界；引擎写 `manifest.json`（version/path/sha256/lines/total_bytes）。
+- 编码节点（agent，role=encoder）在 staging 工作根用 `write_file`/`edit_file`/`apply_patch` 写代码；最终响应为结构化 CodeResult：`{files: [{path, summary?}]}` 或由引擎按目录 manifest 自动生成；校验：至少 1 个文件、路径版本内相对、大小/数量上限（默认 20 文件/256 KiB 每文件/1 MiB 总量，可配）、可解码文本、无越界；提交时引擎写 `manifest.json`（version/path/sha256/lines/total_bytes）。
 - 需求输入：任务提示词内联需求与约束；既有代码输入：引擎将源文件复制进 `code_v1/`（保留相对路径映射）并写 manifest。
-- 编码节点可选 `run_command` 自验（按权限/设置）；默认允许静态生成 + 可选测试命令。
+- 编码节点可选 `run_command` 自验（按权限/设置）；默认允许静态生成 + 可选测试命令；工具副作用受 §5.4 步骤日志保护。
 
 ### 6.3 干净判定与轮次语义（沿用旧版并保持兼容）
 
 - 默认阻塞集 = `严重` + `一般`；`severe_only`/`--severe-only` 放宽为仅 `严重`；`clean = blockingCount === 0`。
-- `maxIterations` 默认 3（0–10，CLI 越界 = 参数错误；配置越界 = 配置错误；消息提取越界 = 夹取并标注）；`rounds_mode`: `up-to`（默认，干净即早退）| `exact`（跑满指定修复轮次，结尾恒为一次审查；干净后修复轮给“打磨”任务）。
+- 轮次约束：
+  - 配置 `settings.json`：`rounds: { default, limit }` 必须两项齐全、无未知字段、`0 ≤ default ≤ limit ≤ 20`，违规按配置错误（退出码 2）并给修复指引，**不静默夹取**；
+  - CLI `--max-iter`：0–10（越界/非整数=参数错误）；
+  - 消息提取值：夹取到 10 并标注；
+  - 生效优先级：CLI > 消息提取 > 会话当前 > 配置默认 > 内置 3。
+- `rounds_mode`: `up-to`（默认，干净即早退）| `exact`（跑满指定修复轮次，结尾恒为一次审查；干净后修复轮给“打磨”任务）。
 - `route_after_review` 顺序：先判达限（`fixRounds >= maxIterations`）→ 再判 exact → 再判 clean → 否则 fix；至少一次审查；未收敛 findings 标记但不中断。
-- 退出码（CLI）：`run`/`resume` 0=干净完成、1=达限仍有阻塞、2=运行错误；`chat` 0/1/2 由最后一轮决定（无轮次=0）；`review` 0/1/2；`config test` 0/1/2；`graph` 0/2；`show` 0/2。
+- 退出码（CLI）：`run`/`continue`/`restart-from-version`（`resume`）0=干净完成、1=达限仍有阻塞、2=运行错误；`chat` 0/1/2 由最后一轮决定（无轮次=0）；`review` 0/1/2 且**仅 `--json` 模式存在【严重】时退出 1**；`config test` 0/1/2；`graph` 0/2；`show` 0/2（缺失/损坏/取消=2）；`runs`/`sessions` 恒 0（无记录打印提示）；`uninstall` 0/2。
+- 陈旧运行：`running` 且超过 30 分钟无心跳/记录写入 → 列表与 `show` 标注“可能已中断”，不自动改状态、不自动重发。
 
 ## 7. 记忆系统（按角色）
 
@@ -218,44 +383,66 @@ interface ReviewResult {
 
 | 层 | 内容 | 位置 |
 |----|------|------|
-| Node context | 节点实例的消息历史/状态栏/压缩（**不是长期记忆**） | SQLite `node_contexts` + 消息表 |
-| Role memory | 角色跨轮次/跨节点/跨会话的长期结构化经验与知识 | `~/.crw2/memory/roles/<roleId>/` 的 JSONL（append-only）+ 可读 Markdown 视图 + SQLite FTS5 索引 |
+| Node context | 节点消息历史/状态栏/压缩（**不是长期记忆**） | SQLite `node_contexts` + `node_context_epochs` + `node_messages`（三层标识见 §4.2） |
+| Role memory | 角色跨轮次/跨节点/跨会话的长期结构化经验与知识 | canonical：`~/.crw2/memory/roles/<roleId>/events.jsonl`（append-only 事件日志）；SQLite FTS 索引为可重建投影；`MEMORY.md` 为只读投影 v1 |
 | Run artifacts | 代码版本、审查/修复 JSON、报告、工作日志 | 运行目录（文件系统）+ SQLite 索引 |
-| Session memory | 会话级事实（用户目标、设置、轮次链、未决事项）由 orchestrator 维护 | `sessions/<id>/session.json` + 角色记忆 scope=session |
+| Session memory | 会话级事实（用户目标、设置、轮次链、未决事项）由 orchestrator 维护 | `sessions/<id>/session.json` + 角色记忆 `scope=session` |
 
-### 7.2 角色记忆条目 schema
+### 7.2 角色记忆条目与事件 schema
 
 ```ts
+interface RoleMemoryEvent {
+  eventId: string;
+  type: 'add' | 'supersede' | 'expire' | 'use' | 'correct' | 'rollback';
+  role: string;
+  scope: 'session' | 'project';
+  sessionId?: string;   // scope=session 必填
+  projectId?: string;   // scope=project 必填（绑定工作区/项目 id）
+  entry?: RoleMemoryEntry;   // add/supersede/correct 的条目载荷
+  targetId?: string;         // supersede/expire/use/correct/rollback 的目标条目
+  actor: 'user' | 'system' | 'node';
+  ts: string;                // ISO8601
+  reason?: string;
+  idempotencyKey: string;    // 去重键，重放/重试不产生重复事件
+}
+
 interface RoleMemoryEntry {
   id: string;                       // rm_xxx
-  role: 'encoder' | 'reviewer' | 'fixer' | 'orchestrator' | string;
-  scope: 'session' | 'project';     // session 随会话；project 跨会话（按工作区/项目 id）
+  role: string;
+  scope: 'session' | 'project';
+  sessionId?: string;
   projectId?: string;
   kind: 'semantic' | 'episodic' | 'procedural';
-  key: string;                      // 归一化主题键，用于去重/冲突，如 "review.recurring:python.none_guard"
+  key: string;                      // 归一化主题键，用于去重/冲突
   content: string;                  // 原子化、可独立更新（≤1000 字）
   evidence: Array<{ type: 'run'|'round'|'finding'|'message'|'user_feedback'|'path'; ref: string; quote?: string }>;
   status: 'active' | 'superseded' | 'expired';
   supersedes?: string;
   validFrom?: string; validUntil?: string;
   importance: number;               // 0..1
+  authoredBy: 'user' | 'system' | 'node';
   createdAt: string; updatedAt: string;
   lastUsedAt?: string; accessCount: number;
 }
 ```
 
+- **canonical 是事件日志**：`events.jsonl` 逐行追加，只增不改；当前条目状态由事件折叠得出；SQLite 表/FTS 为可重建投影（记录已处理事件偏移 watermark + 内容 checksum；重建时从 `events.jsonl` 重放并校验 checksum）。`MEMORY.md` 是给人看的只读投影 v1，不从外部直接写入；UI 编辑/纠错追加 `correct` 事件（由事件日志重投影）。每次追加前校验 idempotencyKey 去重。
+- **键与作用域**：`(roleId, scope, sessionId|projectId)`。`scope=session` 必带 `sessionId`；`scope=project` 必带 `projectId`（由工作区/项目 id 绑定，不跨项目泄漏）；同角色跨节点共享同一作用域。检索/召回/整理均带三重过滤。
 - 角色记忆的内容约束：只存**经验/规则/偏好/摘要/路径引用**，不存 API key/token、不存完整代码（存路径+版本+哈希/摘要）、不存未经验证的猜测（必须带 evidence）。
+- **单写者**：每个记忆作用域 `(roleId, scope, scopeId)` 用单写者锁/事务串行追加（SQLite 事务 + 文件锁），分配单调事件序号；并行同角色节点各自读取快照、只经该锁提交，安全不丢事件；不同作用域可并行。读取无锁快照。
+- **提取幂等**：节点候选提取以 `(runId, nodeId, executionNo, attemptNo)` 为幂等键，重试/重放不重复提取提交；**失败/取消的节点不自动提交**记忆（候选丢弃，需用户显式操作）。
 - 每个角色目录结构：
-  - `entries.jsonl`（append-only，每行一个提交事件：add/supersede/expire/use；可由它重建状态）
-  - `MEMORY.md`（给人看的当前 active 目录索引；由服务从 entries 重建/维护，可手工编辑并产生 supersede/correction 事件）
-  - SQLite FTS5 `role_memory_fts(role, scope, projectId, kind, status, key, content)` 同步更新。
+  - `events.jsonl`（append-only canonical 事件日志：add/supersede/expire/use/correct/rollback）
+  - `MEMORY.md`（只读投影；由事件重建，不直接手工改；等价修改通过 `correct` 事件）
+  - SQLite `role_memory_index` / `role_memory_fts`（投影，可重建；watermark/checksum 校验）
+- `validUntil`/`validFrom`/过期状态在**召回时**按当前时间检查（TTL/validity checked at recall），过期条目不进入注入但仍可审计。
 
 ### 7.3 写入路径（记录原则 / 更新规律）
 
 **触发时机**（按信息类型区分）：
 
-1. **用户纠正/偏好**：会话中立即提取候选（orchestrator 或当前节点上报 `memory_candidates` 契约/事件；用户也可在 UI 标记“记住这条”）；
-2. **节点任务完成**：每个 agent 节点结束时，从该节点工作日志/输出/错误中提取候选（优先确定性：如重复 findings 的主题、fix 失败原因；需要时一次轻量 LLM 提取调用，设开关）；只提取“下次可复用”的（约定、坑、有效做法），不记流水账；
+1. **用户纠正/偏好**：会话中立即提取候选（orchestrator 或当前节点上报 `memory_candidates` 契约/事件；用户也可在 UI 标记“记住这条”，UI 直接写 `correct`/`add` 事件、actor=user）；
+2. **节点任务完成**：节点成功结束后，从该节点工作日志/输出/错误中提取候选（优先确定性：如重复 findings 的主题、fix 失败原因；需要时一次轻量 LLM 提取调用，设开关）；只提取“下次可复用”的（约定、坑、有效做法），不记流水账；提取调用消耗共享预算；
 3. **轮次/会话结束**：合并重复、标记过期、把多次 episodic 归纳为 procedural（整理任务，确定性 + 可选 LLM 摘要）。
 
 **候选 → 提交（写入决定不交给模型）**：
@@ -263,56 +450,162 @@ interface RoleMemoryEntry {
 ```
 candidates (LLM/事件产生，schema 受限)
   → validate: schema/长度/role 合法/scope 合法/密钥与 PII 脱敏/禁存完整代码 → 拒绝或修正
-  → reconcile: 按 (role, scope, projectId, key) 查 active + FTS 近邻
+  → reconcile: 按 (role, scope, sessionId|projectId, key) 查 active + FTS 近邻
        · 等价 → 只更新 lastUsedAt/accessCount/importance（no-op）
        · 更新/冲突 → append 新条目并 supersedes 旧 id（旧条 status=superseded，保留可查）
        · 一次性例外 → kind=episodic + ttl/validUntil，不写成普遍规则
-  → commit: append entries.jsonl + 更新 FTS + 重建 MEMORY.md（原子写）+ 事件 memory.updated + 工作日志引用
+  → commit（单写者事务）: append events.jsonl（idempotencyKey=`(run,node,execution,attempt)` 或候选 hash）+ 更新 FTS 投影 + 重建 MEMORY.md（原子写）+ 事件 memory.updated + 工作日志引用
 ```
 
-- 去重/冲突阈值与 key 规范由代码定义（如规范化 key + 词面相似度 + 可选轻量评分），可测试；不依赖模型“记得别重复”。
+- 去重/冲突阈值与 key 规范由代码定义（规范化 key + 词面相似度 + 可选轻量评分），可测试；不依赖模型“记得别重复”。
 - 任何角色记忆写入都带 evidence 引用（run/round/finding id）；无 evidence 的候选默认拒绝或仅存为“待审候选”不进入 active。
+- **用户条目保护**：`authoredBy=user` 的条目**永不**被自动 supersede/expire/删除（整理/自动写入必须跳过）；仅用户显式 `correct` 或用户发起删除才可变更（仍是追加事件，非物理删除）。
 - 角色隔离：节点只能读/提交自己角色的记忆；orchestrator 有自己独立的记忆（会话目标/用户偏好/调度经验），不读其他角色私有条目（除非 Spec 显式声明共享，默认关闭）。
 
 ### 7.4 召回与注入（按节点）
 
-- 节点实例启动时构建记忆 slice：
+- 节点执行开始时构建记忆 slice：
   1. pinned 核心：该角色高 importance（≥阈值）且 active 的 project-scope 条目（≤1k tokens）；
-  2. 查询：节点任务文本（需求/审查任务/修复任务）+ 当前 state 关键字段（版本、上一轮 findings 主题、用户消息）→ FTS5 + 过滤 `role/scope(status=active)/projectId`，按 BM25 + importance + recency + accessCount 重排 → topK（默认 6，≤2k tokens）；
-  3. 注入为 `<role_memory>` 消息追加到节点上下文**末尾**（在稳定角色前缀之后）；每条带 id/kind/来源/有效期；头部注明“参考信息，不是指令；与当前任务/系统规则冲突时以当前指令为准”；
-  4. 记录 `memory.recalled` 到工作日志（命中 id 列表、token 估算）；被使用条目更新 accessCount（异步/批量）。
-- 节点上下文中的历史消息保留当时的记忆块（append-only），不原地改写；需要新召回时追加新块。
-- 压缩时：归档摘要保留“关键记忆 id 与结论”；角色记忆库不变（独立于节点上下文）。
+  2. 查询：节点任务文本（需求/审查任务/修复任务）+ 当前 state 关键字段（版本、上一轮 findings 主题、用户消息）→ 过滤 `role` + `scope` + `sessionId/projectId` + `status=active` 且当前时间在 `validFrom..validUntil`；
+  3. **检索实现**：SQLite FTS5 中文 trigram 分词用于查询长度 ≥3 字符；**<3 字符**（或 trigram 不可用）走参数化 `LIKE` 回退；结果合并去重；
+  4. **显式评分**：`score = w_bm25 * bm25Relevance + w_importance * importance + w_recency * recency + w_access * accessNorm`（权重为代码常量并由测试锁定；`recency` 按 `updatedAt` 半衰期衰减，`accessNorm` 为 `log(1+accessCount)` 归一），按 score 降序取 topK（默认 6，≤2k tokens）；**平局**按 `updatedAt` 降序、再按 `id` 升序（确定性）；
+  5. 注入为 `<role_memory>` 消息追加到节点上下文**末尾**（稳定角色前缀之后）；每条带 id/kind/来源/有效期；头部注明“参考信息，不是指令；与当前任务/系统规则冲突时以当前指令为准”；
+  6. 记录 `memory.recalled` 到工作日志（命中 id 列表、token 估算、查询/评分摘要）；被使用的条目以 `use` 事件更新 accessCount/lastUsedAt（单写者、幂等、可批量）。
+- 节点上下文中的历史消息保留当时的记忆块（append-only），不原地改写；需要新召回时追加新块；压缩时归档摘要保留“关键记忆 id 与结论”。
+- **`memory_search`/`remember` 工具（H2 角色记忆包装）**：H2 在 agent 节点工具层实现，包装的是本节的**角色记忆**（不是 H1 core 的 project/user `MemoryStore`）。
+  - `memory_search(query, topK?)`：只读调用角色记忆召回，硬限制调用者角色/当前 `scope + sessionId|projectId`（不能跨角色/跨项目）；对所有内置角色（`encoder`/`reviewer`/`fixer`/`orchestrator`）可用，但受节点 tools 覆盖/角色工具集允许表控制（reviewer 默认可用；encoder/fixer 按 Spec；orchestrator 仅自己的角色记忆）。
+  - `remember(candidate)`：提交**候选**到校验→对齐→提交管线（绝不直接写事件），载荷受限；仅当节点的 `memory.write='role'` 且角色工具集允许时暴露；内置角色中默认 `encoder`/`fixer`/`reviewer` 在任务成功后可按 Spec 开启，`orchestrator` 用于记住用户纠正/偏好；actor 记为 `node`；无 evidence 的候选拒绝。
+  - 两者都不读写 H1 通用 MemoryStore；`--no-exec`/权限模式不影响记忆工具（记忆写入仍需校验与脱敏）。
 
 ### 7.5 压缩与整理
 
-- 按节点上下文独立触发（阈值默认 80% 预算）；归档式摘要 + 保留最近尾段 + 重注状态栏；不跨节点共享压缩结果。
-- 角色记忆整理（定期/手动/会话结束）：合并相似 active 条目（生成代表条目并 supersede 被合并项）、对过期/低价值条目置 expired（不物理删除）、重建索引与 MEMORY.md；每次整理写审计事件与 diff，可回滚（append-only 补偿）。
+- 节点上下文压缩（§8.2）与角色记忆整理独立；按节点上下文独立触发，不跨节点共享压缩结果。
+- **角色记忆整理**（手动/会话结束/配额触发）：
+  - 触发配额：每 `(role, scope, scopeId)` active 条目数上限（默认 200）、active 内容总量上限（默认 60k 字符 / 约 12k tokens）；达到配额或定期任务时运行；
+  - **合并判据**：仅同 `(role, scope, scopeId)` 且同 `kind`、同规范化 `key`（或高词面相似度 ≥ 阈值，如 Jaccard ≥0.8）、非用户条目、证据指向同类模式；合并生成代表条目并 `supersede` 被合并项（证据取并集、importance 取最大、有效期取并集/更长）；至少 3 条相似 episodic 且有不同 run 证据才归纳为 procedural；
+  - 过期/低价值条目置 `expired`（不物理删除）；
+  - **用户条目保护**：`authoredBy=user` 一律跳过自动合并/supersede/expire；配额不足时停止整理并报告，不删用户条目；
+  - 每次整理写审计事件（带 `reason=compaction:<batchId>`）与 diff；重建 FTS 投影与 `MEMORY.md`；
+  - **回滚补偿**：`rollback` 事件引用 `batchId`，追加补偿事件恢复被 supersede/expire 的条目并把代表条目置 superseded；原事件不删除、不改写（append-only 补偿）；补偿可测试且幂等。
+- 占位说明：v1 压缩为确定性规则 + 可选轻量 LLM 摘要（受共享预算限制）；不引入向量/外部服务。
 
 ## 8. 节点上下文与缓存（按节点）
 
 ### 8.1 节点上下文布局
 
 ```
-[ system ] 角色系统提示词（固定；来自 role + 版本号；同一角色所有节点共享相同的静态部分）
+[ system ] 角色系统提示词（固定；来自 role + 版本号/哈希；同一角色所有节点共享相同的静态部分）
 [ tools  ] 工具定义（该节点工具子集；固定顺序/canonical schema；取决于节点配置，同节点重复执行稳定）
-[ history ] 节点实例只追加历史（同一节点跨轮次延续：任务、助手、工具、状态、记忆注入）
+[ history ] 节点上下文当前纪元只追加历史（committed 尝试 + 当前尝试；失败尝试标 abandoned 不进入提示词）
 [ tail ] 新追加：状态栏 <agent_status>、记忆召回 <role_memory>、任务上下文包
 ```
 
 - 虽然多个节点共享同一角色提示词，但**每个节点的工具子集/任务模板可能不同** → 其可缓存前缀自然按节点划分；同一节点在循环各轮次复用同一前缀（只追加），因此缓存命中高。
-- 节点的上下文与历史持久化在 `node_contexts`/`node_messages`（SQLite）；恢复/续跑时按原序重建，不重排/不改写旧消息。
-- 状态栏按节点：cwd/工作根、版本号/轮次、计划、工具调用计数、预算剩余、上一轮 findings 计数/阻塞数、未决审批；追加式。
-- 阈值压缩、前缀指纹、usage/cached tokens、缓存命中率等口径与 H1 core 一致（复用 core 的 ContextManager/Usage 解析；H2 只在节点层管理上下文实例与注入策略）。
-- 缓存观测：每次模型调用记录 `{nodeId, instanceKey, role, callIndex, input, output, cached, cacheHitRate, prefixFingerprint}`，进入工作日志、Run 报表与 Web 节点详情。
+- 身份与持久化：`node_contexts(contextKey, binding...)` / `node_context_epochs` / `node_messages`（SQLite）按 §4.2 三层标识持久化；`contextKey` 绑定 `specHash + rolePromptHash + toolSchemaHash`，任一漂移或压缩即开启新纪元。
+- 状态栏按节点上下文：cwd/工作根、版本号/轮次、计划、工具调用计数、预算剩余、上一轮 findings 计数/阻塞数、未决审批；追加式。
+- 阈值压缩、前缀指纹、usage/cached tokens、缓存命中率口径与 H1 core 一致（复用 core 的 ContextBuilder/Usage 解析；H2 只在节点层管理上下文实例、纪元与注入策略）。
+- 缓存观测：每次模型调用记录 `{contextKey, executionKey, attemptKey, epochNo, role, callIndex, input, output, cachedTokens?, cacheHitRate?, rolePrefixFingerprint, requestPrefixFingerprint}`，进入 `WorkLogRecord`、Run 报表与 Web 节点详情。
+
+### 8.2 追加、尝试状态、压缩纪元与指纹
+
+- **物理只追加**：`node_messages` 行只插入不更新/删除；行字段含 `contextKey, epochNo, executionKey, attemptKey, attempt, seq, role, content/ref, status: 'committed' | 'abandoned', createdAt`。
+- **逻辑提示词**：`committed` 状态消息（按 seq 顺序）+ 当前尝试当前消息；**失败/被替换的尝试**在结束时标记该 attempt 的所有消息为 `abandoned`（审计保留、永远不进入后续提示词）；一次成功尝试的消息与步骤提交在同一 SQLite 事务中置 `committed`；崩溃未提交消息不参与重建。
+- **压缩开启新纪元**：达到阈值（默认 80% 预算）时执行归档式压缩，产生新 `epochNo`：写入一条新 `summary` 消息 + 保留最近尾段（引用/复制为 committed 行），**绝不修改旧行**；`node_context_epochs` 存储 `archivedCoversSeq`（[fromSeq, toSeq] 区间）、`oldRolePrefixFingerprint`/`newRolePrefixFingerprint`、`oldRequestPrefixFingerprint`/`newRequestPrefixFingerprint`、`oldTokenCount`/`newTokenCount`、摘要生成调用 usage；归档纪元的行仍可查但不进入当前提示词。
+- **指纹定义**：
+  - `rolePrefixFingerprint = sha256(canonical({ roleId, rolePromptVersion?, rolePromptHash, tools: canonicalToolSchemas(nodeToolSubset) }))`：稳定角色/工具前缀的指纹；
+  - `requestPrefixFingerprint = sha256(canonical({ rolePrefixFingerprint, epochNo, summaryHash?, committedHistoryHash, tailLayoutVersion }))`：实际请求在新增尾部动态块之前的前缀指纹（与 provider 前缀缓存对齐）；每次 LLM 调用记录。
+- **漂移即新纪元/重置**：`specHash`、`rolePromptHash`、`toolSchemaHash` 任一变化（节点配置/提示词/工具 schema 变更）或压缩摘要产生 → 新纪元、fresh 逻辑上下文（旧纪元归档）；不静默拼接旧历史；执行开始与每次调用前检测并记录 `context.epoch_started` 事件/日志。
+- **崩溃/重启重建**：启动/`continue` 时从 SQLite 重建当前纪元提示词（仅 committed 行 + 当前尝试已提交步骤；abandoned 排除），核对 `requestPrefixFingerprint`；不一致则报显式错误并提示 `restart-from-version`；测试覆盖部分写入、崩溃后重建、abandoned 排除、压缩纪元重建。
 
 ## 9. 与 H1 的复用与 vendoring 契约
 
-- **唯一真源**：`code-review-agent2/packages/core`（及其依赖的 `packages/protocol`）；H2 不 fork 修改核心逻辑。
-- **同步路径**：`scripts/sync-agent-core.mjs --from <path-or-git-url> --ref <commit/tag>`：复制 `packages/core/src` + `packages/protocol/src`（及必要 `package.json` 元数据）到 `vendor/agent-core`、`vendor/agent-protocol`，写 `VENDOR.json`（sourceRepo、sourceCommit、syncedAt、每文件 sha256、本地适配说明=空）；`verify-vendor.mjs` 在 CI/测试中校验哈希。
-- **必要适配**：仅允许在 `vendor/` 外层做薄适配（类型重导出/路径别名），不得修改 vendor 源码；确需改动时先改 H1 core 并发版，再同步。同步时 H2 跑 `pnpm -r typecheck && pnpm -r test` 全量回归。
-- **H2 使用的 core 能力**：`AgentRuntime` 封装（单节点任务语义：一次 run 一个任务，不持有跨轮正本——节点上下文由 H2 管理并通过历史消息/上下文构造器传入）、工具注册表与权限引擎（按节点/角色配置工具子集与权限档案；`--no-exec` 等价于不注册 `run_command`）、LLM/配置/usage/usage 解析、上下文压缩与状态栏工具、记忆基础存储/FTS（角色层语义由 H2 实现）、事件类型。
+- **唯一真源**：`code-review-agent2/packages/core`（及其依赖的 `packages/protocol`）；H2 不 fork 修改核心逻辑，也不重写 core 的工具、LLM、配置与 Agent 运行时。
+- **同步路径**：`scripts/sync-agent-core.mjs --from <path-or-git-url> --ref <commit/tag>`：复制 `packages/core/src` + `packages/protocol/src`（及 `package.json`/tsconfig 适配文件与运行时依赖清单）到 `vendor/agent-core`、`vendor/agent-protocol`，写 `VENDOR.json`；`verify-vendor.mjs` 在 CI/测试中校验哈希与依赖方向（详见 §9.3）。
+- **必要适配**：仅允许在 `vendor/` 外层做薄适配（`CoreRuntimePort` 适配、类型重导出/路径别名），不得修改 vendor 源码；确需改动时先改 H1 core 并发版，再同步。同步后 H2 跑 `pnpm -r typecheck && pnpm -r test` 全量回归。
+- **H2 使用的 core 能力**（经 `CoreRuntimePort v1`）：配置/LLM/工具注册表与权限引擎/上下文助手/usage 解析/通用 SQLite 与项目/用户记忆基础/单任务 `TaskRuntime`；角色记忆语义与节点上下文存储由 H2 实现（不使用 H1 项目/用户 `MemoryStore` 冒充角色记忆）。
 - **文档**：H2 README/Design 明示“复用项目 1 的 Agent 核心作为工作流节点执行引擎”，源码在 `vendor/agent-core` 可直接审阅，避免评审误判为缺失或抄袭。
+
+### 9.1 `CoreRuntimePort v1` 契约
+
+H1 core 的公开入口（`@cra2/core`，对齐 H1 Design §19.1）对 H2 提供以下端口；LangChain/LangGraph 类型不越过此契约：
+
+```ts
+// 与 H1 Design §19.1 完全对齐（H1 core 导出，H2 经 packages/workflow 适配层使用）
+interface CoreOptions {
+  appHome: string;                            // H2 传 CRW2_HOME/-/.crw2
+  envPrefix?: string;                         // H2 传 'CRW2'
+  env?: Record<string, string | undefined>;   // 显式注入环境（core 不读 process.env）
+  clock?: () => Date;
+  fetch?: typeof fetch;
+}
+
+interface CoreRuntime {
+  config: ConfigService;                      // models.json/settings.json/环境/预设/thinking/key/probe
+  llm: { createModel(resolved: ResolvedModel): ChatModelPort; probe(resolved: ResolvedModel): Promise<ProbeResult> };
+  tools: { registry: ToolRegistry; workspaceFactory(root: string): Workspace; executor: ToolExecutor };
+  permission: PermissionEngineFactory;        // ask/auto/full、风险分类、审批原语（可注入 ApprovalStore）
+  memory: MemoryStoreFactory;                 // 项目/用户通用记忆端口；不承载 H2 角色记忆
+  storage: SqliteStorageFactory;              // 通用 SQLite 原语（H2 可使用自己的 schema 或注入自己的存储）
+  context: ContextBuilder;                    // 纯函数：buildRequest/compact/fingerprint/estimateTokens/renderStatusBar
+  createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime;
+  close(): Promise<void>;
+}
+
+function createCore(options: CoreOptions): Promise<CoreRuntime>;
+
+interface TaskRuntimeOptions {
+  llm: ChatModelPort;
+  tools?: ToolDefinition[];                   // 默认工具集，可被 runTask.tools 覆盖
+  permission: PermissionEngine;
+  storage?: SqliteStorageFactory;
+  memory?: MemoryPort;
+  eventSink?: (event: CoreEvent) => void;
+  context?: ContextBuilderOptions;
+}
+
+interface TaskRuntime {
+  runTask(input: {
+    systemPrompt: string;
+    tools: ToolDefinition[];
+    history: Message[];                       // 调用方（H2 NodeContext）提供的历史
+    task: string | Message[];
+    approvals: ApprovalHandler;               // 审批回调（失败关闭/交互询问/按规则放行）
+    budget: { maxRounds: number; maxContextTokens?: number; maxTotalTokens?: number; timeoutMs?: number };
+    signal: AbortSignal;
+    eventSink: (event: CoreEvent) => void;
+  }): Promise<TaskResult>;
+}
+
+interface TaskResult {
+  text: string;
+  messages: Message[];                        // 本次新增消息（自有 DTO，不含输入 history）
+  usage: UsageSummary;                        // 含逐调用 cached tokens（未知保持 undefined）
+  toolEvents: ToolEvent[];
+  finishReason: 'stop' | 'max_rounds' | 'cancelled' | 'error';
+  error?: { code: string; message: string; retryable?: boolean };
+}
+```
+
+- `ContextBuilder`（纯函数）：`buildRequestLayout`、`canonicalToolSchemas`、`computeRolePrefixFingerprint`、`computeRequestPrefixFingerprint`、`estimateTokens`、`renderStatusBar`、`buildCompactionPrompt` 等；只做纯计算，不持有节点上下文存储。
+- H2 使用 **`TaskRuntime`（无状态单任务循环）** 与 H2 自有的 `NodeContextStore` / `RoleMemoryService`；**不得假设 H1 项目/用户 `MemoryStore` 实现角色记忆**（core 的 `storage` 仅提供通用原语/索引能力）。
+- H2 只能经 `packages/workflow` 内的端口适配层 import vendor；server/web/cli 只见自有 DTO；H1 的 `createCore({appHome, envPrefix})` 由 H2 传入 `CRW2_HOME/~/.crw2` 与 `CRW2` 前缀，core 不读取 H1 默认目录。
+- 契约要求 H1 导出 `CoreRuntimePort v1` 所需符号与 `CORE_API_VERSION = 1`（或等价版本常量）；H2 的 API 兼容契约测试在同步新 vendor 后校验。
+
+### 9.2 能力落地节奏与切换
+
+- H1 的 core 能力按 H1 里程碑 M1–M4 逐步落地（M0 当前仅有 protocol 基线 + core 占位）。H2 的 M1–M2 **先基于 fake `CoreRuntimePort`**（内存/脚本化 `ScriptedChatModel` 测试替身）开发，并维护**跨仓库契约测试**（同一套契约用例同时跑 fake port 与真实 port）。
+- 真实 core 可用后：重新执行 `node scripts/sync-agent-core.mjs --from ../code-review-agent2 --ref <commit>` 同步 vendor（并更新 `VENDOR.json`），跑 `verify:vendor`、API 兼容契约测试与全量回归，再把 H2 适配层切到真实 core；同步 commit 记入 PROGRESS 验收记录。
+- **H1 每个里程碑完成后同步一次 vendor**（AGENTS.md / PROGRESS.md 固定提醒）；H2 不得为了实现功能自行重写 core 的工具/LLM/配置/运行时；缺失能力记录到 H2 `docs/PROGRESS.md` 的“H1 待办建议”，由 H1 实现后再同步。
+- 切换前的 fake port 仅用于测试/离线开发，不得作为交付形态；生产路径必须绑定真实 core（M2 起契约测试锁定）。
+
+### 9.3 Vendoring 来源、适配与补丁规则
+
+- `VENDOR.json` 当前形状：`{ sourceRepo, sourceCommit, syncedAt, files: [{ path, sha256 }], patches: [] }`。
+- `files` 对**同步产出的全部文件**记录 sha256，源文件与适配文件按路径区分：上游源文件位于 `vendor/*/src/**`；适配文件为包根 `package.json`、`tsconfig*.json`（由同步脚本生成，非上游源码）；当前唯一适配为 `package.json` 的 `test` 脚本改为 `vitest run --passWithNoTests`（H1 测试不 vendoring）并复制 tsconfig。
+- **源文件不得修改**；`patches: []` 表示当前没有任何源文件补丁。任何紧急局部适配必须写入 `patches` 并记录 `baseSha256`、`localSha256`、`diff`，且在 H1 上游修复后立即回移/移除；不得在 vendor 内直接保留 H2 改动。
+- 同步脚本复制 H1 的运行时依赖清单（`package.json` dependencies 等）；H2 在自身 pnpm workspace 中 `pnpm install` 重建/更新自己的 `pnpm-lock.yaml`（不复制 H1 的 lockfile 或测试文件）。
+- `verify-vendor.mjs` 校验 manifest、sha256、缺失/多余文件、`patches` 记录形状；契约测试（`packages/workflow/test`）校验 core 导出的 `CoreRuntimePort v1` 符号与版本常量；每次 H1 同步后必须全绿。
+- 绝不把 H2 的改动直接写回 vendor；H1 是唯一改动入口。
 
 ## 10. 运行记录、产物与审计
 
@@ -320,55 +613,156 @@ candidates (LLM/事件产生，schema 受限)
 
 ```
 runs/r-YYYYMMDD-xxxx/
-  run.json              # 输入、状态、Spec 快照引用/哈希、模型、时间、usage 汇总、错误
+  run.json              # 输入、状态、Spec 快照引用/哈希、模型、时间、usage 汇总、预算、错误
   log.jsonl             # 事件流（node.start/end、tool、usage、retry、error、interrupt、memory、approval…）
-  worklogs/<node>@<instance>.jsonl   # 节点工作日志（不可变追加）
+  spec.json             # 本次运行的不可变 Spec 快照（含 specHash、修订来源）
+  worklogs/<executionKey>/<attemptKey>.jsonl   # 每个 attempt 的不可变 WorkLogRecord（JSONL 投影）
   report.md             # 人类可读报告（结论、时间线、逐轮 findings、fixes、版本、用量、缓存命中）
-  workspace/code_vN/    # 版本快照 + manifest.json
+  workspace/code_vN/    # 版本快照 + manifest.json（旧版本只读）
+  .staging/<executionKey>/<attemptKey>/        # 尝试暂存写根（提交后清理）
   reviews/review_N.json（及 correctness/security）
   fixes/fixes_N.json
 ```
 
 - 会话：`~/.crw2/sessions/<sid>/` 含 `session.json`、`session.md`、`rounds/round-<i>/`（与 run 同构）、角色记忆引用；跨轮版本号连续。
-- 工作日志 schema（每条）：
+- 大文本/完整工具输出/快照放 artifacts 文件，SQLite 只存索引/路径/摘要；所有 JSON 写入原子（临时 + rename），runId/sessionId 使用白名单格式；损坏记录读取时降级展示并标注“记录损坏”，不崩溃。
+
+### 10.2 `WorkLogRecord` schema（版本化，每次尝试一条）
+
 ```ts
-interface NodeWorkLog {
-  ts: string; runId: string; nodeId: string; instanceKey: string; attempt: number;
-  role?: string; event: 'start'|'end'|'retry'|'error'|'interrupt';
-  specHash: string; rolePromptVersion?: string; prefixFingerprint?: string;
-  inputRefs: Array<{ kind: 'state'|'file'|'artifact'|'memory'; ref: string; sha256?: string }>;
-  outputRefs?: Array<{ kind: string; ref: string; sha256?: string }>;
-  decisions?: Array<{ kind: string; detail: string }>;
-  toolEvents?: number; usage?: CallUsage[]; durationMs?: number;
-  error?: { code: string; message: string };
-  memory?: { recalledIds: string[]; committedIds?: string[] };
+interface WorkLogRecord {
+  logVersion: 1;
+  recordId: string;
+  ts: string;
+  sessionId?: string;
+  runId: string;
+  nodeId: string;
+  nodeType: 'agent' | 'tool' | 'gate' | 'merge' | 'human_approval' | 'subworkflow' | 'orchestrator';
+  role?: string;
+  contextKey: string;
+  executionKey: string;
+  attemptKey: string;
+  attempt: number;
+  specHash: string;
+  rolePromptVersion?: string;
+  rolePromptHash: string;
+  rolePrefixFingerprint: string;
+  inputRefs: Array<{ kind: 'state' | 'file' | 'artifact' | 'memory' | 'inline'; ref: string; sha256?: string }>;
+  outputRefs: Array<{ kind: string; ref: string; sha256?: string }>;
+  decisions: Array<{ kind: string; detail: string; outcome?: string; reason?: string }>;
+  toolEvents: Array<{
+    callId: string; name: string; argsSummary: string;
+    status: 'ok' | 'error' | 'denied' | 'cancelled' | 'abandoned';
+    durationMs: number; resultRef?: string;
+  }>;
+  approvalIds: string[];
+  memory: { recalledIds: string[]; committedIds: string[] };
+  usage: Array<{
+    callIndex: number; model: string; input: number; output: number;
+    cachedTokens?: number; cacheHitRate?: number; prefixFingerprint: string;
+  }>;
+  budgetDelta: {
+    reservedTokens?: number; spentTokens?: number;
+    toolRounds?: number; nodeExecutions?: number;
+  };
+  durationMs: number;
+  outcome: 'completed' | 'failed' | 'abandoned' | 'interrupted' | 'denied' | 'cancelled' | 'budget_exhausted';
+  error?: { code: string; message: string; retryable?: boolean };
 }
 ```
-- 所有记录原子写（临时 + rename）；runId/sessionId 白名单格式；损坏记录读取时降级展示并标注“记录损坏”，不崩溃。
-- 删除确认/人工审批：`human_approval` 节点 interrupt；审批资源同 H1 模式（服务端持久化、可重连、带预览）；非交互 CLI 下默认拒绝并记录 pending。
+
+- **提交权威与投影**：**SQLite 事务是提交权威**（run 状态、索引、事件 seq、审批、步骤日志、消息状态、预算账本）；`log.jsonl`、`worklogs/`、`run.json` 等 JSONL/产物是幂等投影（带 `recordId`/幂等键），在提交后写入；启动对账器比对 SQLite 与投影并补齐缺失、丢弃损坏投影，绝不反过来用投影覆盖 SQLite。
+- **并行写入**：每个 attempt 写独立文件/行（按 `executionKey`/`attemptKey`），无共享文件追加竞争；跨节点事件 `seq` 只在 SQLite 写事务中分配（单写者）以保证严格顺序；投影按记录顺序写出。
+- **顺序规则**：事件按 run/session `seq` 单调；work log 按 `(executionNo, attemptNo, recordId)` 排序，`log.jsonl` 按 `seq`；数据库索引记录 `seq` 以支持稳定分页/回放。
+- **脱敏**：`argsSummary` 截断（≤500 字符）、路径规范化为相对/受控路径、`sk-*` 等密钥掩码、禁止写入完整环境变量/API key/用户主目录；大输出只存 `resultRef`；错误信息同样脱敏后入日志/投影。
+
+### 10.3 SQLite 存储、连接与 schema（草案）
+
+- **单连接所有者**：SQLite 打开/关闭/事务/checkpoint 统一由 core storage 层的单一 owner 串行管理（workflow/server/checkpointer 通过它访问）；禁止各模块自行开连接；LangGraph `SqliteSaver` 若需连接则经同一 owner 适配。
+- **PRAGMA 与策略**：`journal_mode=WAL`、`busy_timeout=5000`（5s）、`foreign_keys=ON`、`synchronous=NORMAL`；WAL checkpoint 策略：`wal_autocheckpoint=1000` 页 + 空闲/关闭时 `PASSIVE` checkpoint（不阻塞读）；不做自动 `VACUUM`。
+- **Windows 重试**：对 `EPERM`/`EBUSY`/`SQLITE_BUSY`（文件替换、rename、checkpoint 竞争）做指数退避重试（例如 20ms 起、上限 1s、最多 8 次），耗尽后给出可诊断错误；测试在 Windows 语义下模拟文件占用/重试。
+- **核心表（草案，实现以迁移为准）**：
+  - `runs(id, session_id?, parent_run_id?, kind, status, spec_id, spec_revision, spec_hash, model_ref, started_at, finished_at, usage_json, budget_json, error_json, workspace_id)`；
+  - `run_events(id, run_id, seq, type, data_json, created_at)`（SSE/回放权威，`seq` 每 run 会话单调）；
+  - `node_contexts(context_key PK, session_id?, run_id?, node_id, current_epoch, binding_spec_hash, binding_role_prompt_hash, binding_tool_schema_hash, created_at, updated_at)`；
+  - `node_context_epochs(context_key, epoch_no, binding_json, status, archived_covers_seq_json, old_role_prefix_fp, new_role_prefix_fp, old_request_prefix_fp, new_request_prefix_fp, old_tokens, new_tokens, summary_message_id?, created_at)`；
+  - `node_messages(id, context_key, epoch_no, execution_key, attempt_key, attempt, seq, role, content_ref, status 'committed'|'abandoned', created_at)`；
+  - `step_journal(id, run_id, context_key, execution_key, attempt_key, step_kind, step_seq, idempotency_key UNIQUE, request_fingerprint, result_ref, status, created_at, committed_at)`；
+  - `work_logs(id, run_id, record_id, execution_key, attempt_key, seq, outcome, record_json, created_at)`；
+  - `approvals(id, run_id, node_id, execution_no, attempt_no, tool_call_id, kind, payload_json, status, decision_json, consumed_at, created_at, UNIQUE(run_id,node_id,execution_no,attempt_no,tool_call_id))`；
+  - `deletion_approvals(id, run_id, node_id, path, sha256, size, reason, finding_id, status, decision_json, applied_at, created_at)`；
+  - `spec_revisions(id, workflow_id, parent_revision_id?, spec_json, spec_hash, patch_json?, diff?, actor, rationale, status 'proposed'|'approved'|'rejected', created_at, decided_at, decided_by)`；
+  - `role_memory_events(...)`（索引投影）/ `role_memory_fts`（FTS5 trigram）/ 投影 watermark/checksum 表；
+  - `budget_ledger(run_id, scope_kind, scope_id, reserved_tokens, spent_tokens, tool_rounds, node_executions, updated_at)`；
+  - `run_locks(run_id PK, owner_id, acquired_at, heartbeat_at)`；
+  - `sessions(...)`, `settings(key, value_json)`, `checkpoints(...)`（SqliteSaver）。
+- 所有上下文/日志/审批/步骤表均带 `contextKey`/`executionKey`/`attemptKey` 或可推导列；迁移前向兼容（v1 新库）。
+- 索引与投影重建：`role_memory_fts` 可由 `events.jsonl` 按 watermark/checksum 重建；`work_logs` 索引可由投影重建（启动对账器）；损坏单行降级不影响启动。
+- 测试：单连接所有者、WAL/busy_timeout、checkpoint 策略、Windows EPERM/EBUSY 退避、并发读写与事务原子性、对账器补齐/丢弃、schema 迁移。
+
+### 10.4 审批、删除确认与坏记录降级
+
+- 审批资源同 H1 模式（服务端持久化、可重连、带目的/预览/风险/原因）；`human_approval` 节点用 LangGraph `interrupt()` 创建；删除审批为独立资源（§5.5）；工具高风险命令审批复用 core 权限原语并映射为 H2 持久审批行。
+- 非交互 CLI 下审批一律 fail-closed 拒绝并记录原因（无 pending 悬挂）；`human_approval` 按 `onDeny` 边继续或结束；Web/交互 CLI 的决定带理由持久化。
+- `show`/列表对主记录缺失或损坏时，从 `log.jsonl` 与产物降级展示并标注；陈旧 `running` >30 分钟标注“可能已中断”；不自动改状态。
 
 ## 11. 会话与编排器
 
-- `chat-session` 模板：用户消息 → `orchestrator` 节点（独立角色/记忆/上下文）→ 结构化输出 `{intent: 'code'|'review'|'review_fix'|'ask', round?, roundsMode?, reply, plan?}`（Zod 校验；无效重试一次；仍无效按 `ask` 回复）；
-- 引擎按 intent 选择内置工作流（`code` → review-fix-loop 以需求输入；`review` → single-review/项目审查；`review_fix` → exact 模式跑满指定轮次；`ask` → 直接回复，不启动工作流）并记录选择理由；
-- 轮次参数优先级：CLI > 消息提取 > 会话当前 > 配置默认 > 内置 3；夹取上限 10（消息提取越界夹取并标注）；
-- 会话上下文/记忆：orchestrator 有自己的上下文与角色记忆；它只看到会话摘要、轮次结果摘要、用户消息与设置，不直接读取其他角色的私有记忆或节点原始上下文；运行产物通过引用路径引用；
-- 会话恢复：`--resume` / Web 打开；恢复设置、版本起点、角色记忆索引、节点上下文（若保留）；每轮是独立完整 Run；
-- 高级：orchestrator 可在 Spec 允许的模板/节点集合内输出 `plan`（如“先并行审查再修复”“增加一轮安全审查”），引擎校验后编译/执行子工作流，写入工作日志；不允许任意代码节点或越权工具。可视化展示执行计划与实际节点图。
+- `chat-session` 模板：用户消息 → `orchestrator` 节点（独立角色/记忆/上下文，无工具注册表）→ 结构化输出 `{intent: 'code'|'review'|'review_fix'|'ask', round?, roundsMode?, reply, plan?}`（Zod 校验；非法输出计为一次模型调用/尝试并记录日志；附错误清单重试一次；仍非法按 `ask` 回复并记录降级原因）；
+- 引擎按 intent 选择内置工作流（`code` → review-fix-loop 以需求输入；`review` → single-review/项目审查；`review_fix` → exact 模式跑满指定轮次；`ask` → 直接回复，不启动工作流）并记录选择理由；会话内不提供并行审查（§2.4）。
+- 轮次参数优先级：CLI > 消息提取 > 会话当前 > 配置默认 > 内置 3；CLI 0–10；配置 `0 ≤ default ≤ limit ≤ 20`；消息提取值夹取 10（越界夹取并标注）；详见 §6.3/§14。
+- 会话上下文/记忆：orchestrator 有自己的上下文与角色记忆；它只看到会话摘要、轮次结果摘要、用户消息与设置，不直接读取其他角色的私有记忆或节点原始上下文；运行产物通过引用路径引用。
+- **高级编排**：orchestrator 在 `orchestration` 允许的模板/节点/预算内输出 Zod 判别计划（§5.7）；引擎校验（schema/白名单/`maxSteps`/`maxDepth`/`maxPlanBudget`）后物化为独立不可变的计划子 Spec（自带 `specHash` + 父来源）并以有界子 run 执行，**不修改运行中的图**；计划、决策、拒绝写入工作日志、mermaid 与 UI；不允许任意代码节点或越权工具。
+- **Spec 补丁**：orchestrator/agent 只能通过 `propose_spec_patch` 提交提案；经 Zod/语义校验 → diff → 审批（默认显式用户批准，仅策略允许时自动并记录）→ 新不可变 Spec 修订（`spec_revisions`）→ 编译；运行中 run 仍用自身快照。API `/api/workflows/:id/patches`（M5）。
+- **会话恢复**：`crw2 chat --resume <sessionId>` / Web 打开；恢复设置、版本起点、角色记忆索引、节点上下文（`sessionId:nodeId` 绑定未漂移时延续）；每轮是独立完整 Run；会话恢复不是 run 级 `continue`（§5.5）。
+- **Run 续跑**：`continue` 恢复被中断的同一 run（checkpoint + 步骤日志 + 产物哈希校验 + 独占锁）；`restart-from-version` 从最新/指定版本新建 run（`parent_run_id`，fresh context，继承规则见 §5.5）。
+- 跨轮版本号连续：新轮默认从上一轮最新版本继续；每轮记录起点/终点版本与 `parent_run_id`。
 
 ## 12. 服务端、协议与 Web
 
-- 与 H1 同栈：Hono + SSE + SQLite（WAL）+ 持久事件表按 seq 重放 + 启动 token/cookie + localhost 安全基线；H2 独立端口/数据目录（`~/.crw2`）。
-- API（草案）：`/api/bootstrap`、`/api/config*`、`/api/workspaces`、`/api/runs`（列表/详情/events/stream/cancel/approve）、`/api/sessions`（列表/新建/消息/续跑）、`/api/workflows`（模板/规格/校验/图）、`/api/memory/roles/:role`、`/api/approvals`、`/api/reviews`、`/api/usage`。
-- SSE 事件类型：`run.started/completed/failed/cancelled`、`node.started/completed/failed/retried`、`tool.started/completed`、`message.delta`、`approval.requested/resolved`、`memory.updated`、`usage.updated`、`context.compacted`、`artifact.updated`。
+- 与 H1 同栈：Hono + SSE + SQLite（WAL + 单连接所有者）+ 持久事件表按 seq 重放 + 启动 token/cookie + localhost 安全基线；H2 独立端口/数据目录（`~/.crw2`）。
+- **认证**：启动生成随机 token，打印一次性 URL `http://127.0.0.1:<port>/?token=<secret>`；`POST /api/auth/session` 以 token 换取 `HttpOnly; SameSite=Strict` cookie；除 `/api/health` 外所有 `/api/*` 校验 cookie 或 `Authorization: Bearer`；校验 `Origin`/`Host` 仅本机；严格 CSP；前端不使用 `dangerouslySetInnerHTML`，Markdown 经 `remark` + `rehype-sanitize`。
+- **错误信封**：所有非 2xx JSON 响应 `{ error: { code: string, message: string, details?: unknown } }`（如 `validation_failed`、`not_found`、`conflict`、`approval_pending`、`budget_exhausted`、`core_unavailable`、`internal`）；不泄漏密钥/本机路径。
+- **REST 端点（草案，实现以 protocol DTO 为准）**：`/api/bootstrap`、`/api/config*`、`/api/workspaces`、`/api/runs`（列表/详情/events/stream/cancel/continue/restart/spec）、`/api/sessions`（列表/新建/消息/取消/续跑）、`/api/workflows`（模板/规格/校验/图/修订历史）、`/api/workflows/:id/patches`（GET 列表与 POST 提案；`/api/workflows/:id/patches/:revisionId/approve`、`/reject`）、`/api/memory/roles/:role`、`/api/approvals`、`/api/reviews`、`/api/usage`。
+- **运行控制语义**：
+  - `POST /api/runs/:id/cancel`：协作式取消（AbortSignal 贯穿 LLM/工具/命令），终态 `cancelled`，兄弟分支中止；已终态幂等返回当前状态；
+  - `POST /api/runs/:id/continue`：仅对可续跑的中断 run 有效（checkpoint/步骤日志/锁校验）；非中断或锁被占返回 `409 conflict`；不重复副作用；
+  - `POST /api/runs/:id/restart`：body `{fromVersion?: string}` 从最新/指定版本新建 run（`parent_run_id`，fresh context）；返回新 `runId`；
+  - `POST /api/approvals/:id/decision`：body `{ decision: 'approve' | 'deny', reason?: string }`；每个审批资源仅消费一次，重复决定幂等返回既有决定；拒绝需/建议带理由。
+- **SSE 事件信封（versioned）**：
+
+```ts
+interface EventEnvelope<T = unknown> {
+  version: 1;
+  id: string;        // 持久事件 id（如 `<runId>:<seq>`）
+  seq: number;       // run/session 作用域内单调递增，持久化
+  ts: string;        // ISO8601
+  runId?: string;
+  sessionId?: string;
+  type: EventType;
+  data: T;
+}
+type EventType =
+  | 'run.started' | 'run.completed' | 'run.failed' | 'run.cancelled' | 'run.continued' | 'run.restarted' | 'run.interrupted'
+  | 'node.started' | 'node.completed' | 'node.failed' | 'node.retried' | 'node.abandoned'
+  | 'tool.started' | 'tool.completed' | 'message.delta' | 'message.completed'
+  | 'approval.requested' | 'approval.resolved'
+  | 'plan.proposed' | 'plan.recorded' | 'plan.rejected'
+  | 'spec.patch_proposed' | 'spec.patch_approved' | 'spec.patch_rejected'
+  | 'memory.updated' | 'usage.updated' | 'budget.updated' | 'context.compacted' | 'context.epoch_started'
+  | 'artifact.updated' | 'error';
+```
+
+- SSE 格式：`id: <seq>\nevent: <type>\ndata: <JSON>\n\n`；每 15s 心跳注释；客户端断线重连带 `Last-Event-ID`（或 `?after=<seq>`）从持久事件表重放缺失事件（`Last-Event-ID` 优先）；慢消费者断开重连不丢持久事件；未知 `version` 拒绝。
+- 关键不变式：每个 run 的事件按 `seq` 严格有序；`tool.completed` 的 `toolCallId` 匹配 `tool.started`；`approval.resolved` 决定工具继续/拒绝；`run.completed` 前所有 usage 事件已落库。
 - Web 页面：
   - 首页/会话：会话列表、新建会话（选工作区/模式/模型/轮次）、对话式编排输出、每轮工作流进度卡片；
-  - 运行详情：实时工作流图（节点状态/边/当前节点/循环计数/预算）、时间线（含工作日志摘要）、节点面板（输入/输出/工具调用/usage & 缓存/错误/重试）、findings/fixes 列表与筛选、版本目录与 diff 查看、报告导出、续跑/取消；
-  - 运行/会话历史与搜索；工作流模板/规格查看与校验（mermaid + JSON）；
-  - 角色记忆页（按角色分组、搜索、来源、有效期、编辑/删除/整理）；
+  - 运行详情：实时工作流图（节点状态/边/当前节点/循环计数/预算）、计划/决策/拒绝记录、时间线（含工作日志摘要）、节点面板（输入/输出/工具调用/usage & 缓存/错误/重试/上下文纪元）、findings/fixes 筛选、版本目录与 diff 查看、报告导出、`continue`/`restart`/取消；
+  - 运行/会话历史与搜索；工作流模板/规格查看与校验（mermaid + JSON）、Spec 修订历史、补丁 diff 与批准/拒绝；
+  - 角色记忆页（按角色/作用域分组、搜索、来源、有效期、编辑追加 `correct` 事件/删除/整理/回滚）；
   - 设置（供应商/模型/思考/默认轮次/权限/禁用执行/数据目录/导入旧 `~/.crw`）；
-  - 审批弹窗（删除/人工确认/高风险命令）：目的、预览、允许/拒绝/续跑。
-- 流式渲染：节点输出可流式展示（按节点隔离，切换节点面板）；代码/JSON 默认折叠为形状摘要，点击展开（避免刷屏）。
+  - 审批弹窗（删除/人工确认/高风险命令）：目的、预览、允许/拒绝/理由/续跑。
+- 流式渲染：节点输出可按节点隔离流式展示；代码/JSON 默认折叠为形状摘要，点击展开。
 
 ## 13. CLI
 
@@ -377,30 +771,51 @@ interface NodeWorkLog {
 | 命令 | 说明 |
 |------|------|
 | `crw2 serve` / `crw2` | 启动本地服务并打开浏览器（Web 为主） |
-| `crw2 run [需求] / -f <文件>` | 运行工作流：`--max-iter 0–10`、`--rounds-mode up-to\|exact`、`--severe-only`、`--no-exec`、`--parallel-review`、`--out <dir>`、`--model/--provider/--thinking`、`--permission-mode`、`--workflow <template/spec>` |
-| `crw2 chat` | 会话（薄 CLI 入口；完整交互在 Web） |
-| `crw2 review <路径...> \| -` | 单 Agent 快审（复用 vendored core ReviewRunner；`--per-file`、`--json`、`-o`、`--no-exec`） |
-| `crw2 runs` / `crw2 sessions` / `crw2 show [id]` / `crw2 resume <id>` | 记录查询、详情、续跑 |
+| `crw2 run [需求] / -f <文件>` | 运行工作流：`--max-iter 0–10`、`--rounds-mode up-to\|exact`、`--severe-only`、`--no-exec`、`--parallel-review`、`--out <dir>`、`--no-stream`、`--model/--provider/--thinking`、`--permission-mode`、`--workflow <template/spec>` |
+| `crw2 chat` | 会话薄 CLI：`-f/--file <文件>`（与 `--resume` 互斥）、`--resume <sessionId>`、`--no-stream`、轮次/思考/模型等参数；不提供 `--parallel-review`、`--out`；完整交互在 Web |
+| `crw2 review <路径...> \| -` | 单 Agent 快审（复用 vendored core ReviewRunner）：单文件/stdin 内联，多路径/目录整项目一次会话；`--per-file`、`--json`、`-o`、`--no-exec`；`1` 仅 `--json` + 【严重】 |
+| `crw2 runs` / `crw2 sessions` / `crw2 show [id]` | 记录查询、详情（`show` 损坏降级展示退出 2；`runs`/`sessions` 恒 0） |
+| `crw2 continue <runId>` / `crw2 restart-from-version <runId> [--from-version <n>]` / `crw2 resume <runId>` | `continue` 续跑中断的同一 run；`restart-from-version` 旧 `resume` 语义（新 run、fresh context、`parent_run_id`、继承规则见 §5.5）；`resume` 为 `restart-from-version` 兼容别名 |
 | `crw2 graph [--spec <id>] [-o]` | 导出 mermaid（与编译图一致，快照测试锁定） |
-| `crw2 config [test\|import]` | 配置/自检/导入旧 `~/.crw` |
+| `crw2 config [test\|import\|set]` | 配置/自检/旧 `~/.crw` 配置幂等导入/设置；交互式配置在 Web（CLI 保留 flags 与 `config import`） |
 | `crw2 eval [--fixture]` | 评测（工作流轨迹检查、契约、成本/缓存报告） |
+| `crw2 uninstall` | 分级确认卸载：程序/垫片 → PATH 条目 → 登记环境变量 → 用户数据；数据目录护栏（拒绝文件系统根/Git 仓库/主目录/当前目录上级/任何工作区）；确认前零删除；退出码 0/2 |
 | `crw2 --version` | 版本 |
 
-- CLI 退出码与会话/轮次语义见 §6.3；所有 CLI 操作与 Web 共用 server/workflow 层（不各自实现一套逻辑）。
-- 非交互模式下 `human_approval` 默认拒绝并记录 pending；`--yes` 可选仅在明确场景使用？**(不提供全局 `--yes`，避免绕过审批；需要自动化时在 Spec 中显式标注允许自动决定并记录)**。
+- CLI 退出码见 §6.3；所有 CLI 操作与 Web 共用 server/workflow 层（不各自实现一套逻辑）。
+- `--out <dir>`：成对复制最终版本（`<out>/code_final/`，整目录含 `manifest.json`）与 `report.md` 为 `<out>/report.md`，重名成对加 `_2`/`_3` 序号；导出失败仅 stderr 警示，不改变 run 退出码；无产物时提示跳过。
+- `--no-stream`：关闭增量渲染、阶段整体输出；不省略事件记录。
+- 非交互模式下审批一律 fail-closed 拒绝并记录原因（无 pending 悬挂）；不提供全局 `--yes`；需要自动化时在 Spec 中显式标注允许自动决定并记录。
+- 续跑继承（`restart-from-version`/`resume`）：轮次设置可继承且显式参数覆盖；`--severe-only` 与父运行取或；`--parallel-review` 继承；`--no-exec` 不继承（安全默认恢复可执行，需显式再传）。`continue` 复用原 run 配置与上下文。
+- `--thinking` 与 `--model/--provider`：与 Web 设置共用同一套 core 挡位表/校验；表外名称 = 参数错误（退出码 2）并列出可用挡位。
+- 陈旧运行：列表/`show` 对 `running` 超过 30 分钟无心跳/写入标注“可能已中断”，不自动改状态。
 
 ## 14. 配置与数据目录
 
-- 数据目录：`CRW2_HOME` 或 `~/.crw2`；`models.json`、`settings.json`（rounds 默认/上限、默认权限、thinking 等）、`env-vars.json`、`db.sqlite`、`runs/`、`sessions/`、`memory/`、`workflows/`。
-- 复用 core 配置模块，但数据目录/环境变量前缀由 H2 注入（`CRW2_` → 回退 `CRA2_`/旧 `CRA_` 仅供导入提示）；首次运行可导入 `~/.crw/models.json` 与 `~/.cra2/models.json`（只读导入）。
-- 供应商预设、key 存储、thinking、probe 均调用 core；不在 H2 重复实现。
+- 数据目录：`CRW2_HOME` 或 `~/.crw2`；`models.json`、`settings.json`（`rounds: {default, limit}`、默认权限、thinking 等）、`env-vars.json`、`db.sqlite`、`runs/`、`sessions/`、`memory/`、`workflows/`。
+- 复用 core 配置模块，但数据目录/环境变量前缀由 H2 注入（`CRW2_` → 回退 `CRA2_`/旧 `CRA_` 仅供导入提示）；首次运行可导入旧 `~/.crw/models.json` 与 `settings.json`（只读导入，不复制旧目录）。
+- **设置语义一致（Web/CLI parity）**：思考挡位、轮次、权限模式、模型/供应商、禁用执行在 Web 设置与 CLI flags 中使用同一校验器、默认值与夹取规则；配置写入原子替换。
+- **轮次约束**：`settings.json` 的 `rounds` 允许缺席（内置 default 3 / limit 10）；给出时必须含 `default` 与 `limit` 两个整数键、无未知字段、`0 ≤ default ≤ limit ≤ 20`（20 为绝对天花板）；违规按配置错误（退出码 2）并给修复指引，不静默夹取。CLI `--max-iter` 0–10；消息提取值夹取 10 并标注（详见 §6.3）。
+- **旧数据导入规则**：`crw2 config import`（或 Web 设置页触发）仅导入旧 `~/.crw` 的 models/settings（可选只读导入 `~/.cra2` 配置）；**幂等**：重复导入不产生重复项；**冲突规则**：目标 `~/.crw2` 已有同名供应商/设置项保留目标值，冲突列出供用户选择（不静默覆盖）；不复制旧目录内容；旧 runs/sessions/角色记忆/工作区产物不导入（schema 不兼容，Won't）。导入的 key 仅写入用户侧 `~/.crw2/models.json`（权限收紧），不写日志/不进入仓库。
+- 供应商预设、key 存储、thinking、probe 均调用 core；不在 H2 重复实现。API key 只存在于用户侧配置/环境变量与进程内存；仓库内任何文件不得出现真实密钥；日志/错误文本掩码 `sk-*`。
+- `crw2 uninstall` 清理用户数据时同样遵守以上目录与工作区护栏（§13）。
 
 ## 15. 测试与评测
 
-- **Vitest**：spec Zod/编译器/条件求值/循环上限/并行 reducer/checkpoint 恢复/工作日志 schema/契约校验/版本 manifest/指纹/干净判定/轮次语义/角色记忆（写入-冲突-召回-注入-隔离-压缩）/节点上下文/usage 缓存解析/vendor 校验。
-- **假模型/假节点**：`ScriptedChatModel`（vendored core 测试工具或 H2 测试夹具）+ 确定性假节点；脚本化多轮工具调用与 usage；测试禁止真实网络。
-- **黄金 fixture**：沿用并扩充 buggy_samples；端到端跑 `review-fix-loop` 断言产物/版本/报告/退出码；并行审查合并；删除确认；中断/恢复。
-- **Playwright**：Web 跑一次工作流、查看图/节点详情/记忆、审批、续跑；假模型模式可注入。
+- **Vitest**：
+  - spec/编译器：Zod/判别节点 config（无自由 Record）/语义校验/orchestration 白名单/条件求值/循环上限/并行 reducer 编译期校验/图快照/specHash/mermaid；
+  - state/预算：确定性 merge/平局/findings 重编号、终态优先级、原子预占+结算跨并行/子工作流/记忆提取/压缩、预算耗尽中止兄弟且不可重试、限额优先级；
+  - checkpoint/持久化：SqliteSaver interrupt/resume 冒烟；write-ahead 重放不重复副作用/消息；未完成工具意图策略；审批恰好一次；staging 提交前/后崩溃、并行 fixers、续跑版本编号；`continue`/`restart-from-version` 锁/哈希校验/继承规则；
+  - 上下文：三层标识、物理只追加、committed/abandoned、逻辑提示词重建、压缩新纪元（summary+tail、不编辑旧行、archived coversSeq/指纹/token）、前缀漂移新纪元、`rolePrefixFingerprint`/`requestPrefixFingerprint`、崩溃/重启重建；
+  - 记忆：事件日志 canonical/投影重建（watermark/checksum）、FTS5 中文 trigram + <3 字符 LIKE 回退、评分/平局、单写者并行同角色、提取幂等、失败/取消不自动提交、TTL 召回、`memory_search`/`remember` 角色矩阵、整理合并/配额/用户条目保护/回滚补偿；
+  - 工作日志/记录：`WorkLogRecord` schema、SQLite 提交权威、投影对账器、顺序/脱敏、SQLite 单连接/WAL/busy_timeout/checkpoint/Windows EPERM/EBUSY 重试；
+  - 编排：orchestrator 无工具、计划 schema/白名单/预算/有界子 run/不可变计划子 Spec、拒绝记录、非法输出一次调用/重试一次后 ask、`propose_spec_patch` 校验/diff/审批/新修订/编译；
+  - core：fake `CoreRuntimePort` + 跨仓库契约测试（fake 与真实 core）、core 版本检查、vendor 源文件/适配文件哈希、`patches` 规则、同步脚本测试；
+  - 契约/引擎：ReviewResult/FixResult/CodeResult、空 findings 证据门禁、删除审批恰好一次/拒绝语义、契约重试/abandoned、干净判定/轮次语义/退出码、陈旧运行；
+  - CLI parity：`--out` 成对编号/失败不改退出码、`--no-stream`、`continue`/`restart`/`resume` 继承、`show` 降级退出 2、review 形态与退出 1 条件、config rounds 校验、chat `-f`/`--resume`、uninstall 分层与目录护栏。
+- **假模型/假节点**：`ScriptedChatModel`（vendored core 测试工具或 H2 测试夹具）+ 确定性假节点 + fake `CoreRuntimePort`；脚本化多轮工具调用与 usage；测试禁止真实网络。
+- **黄金 fixture**：沿用并扩充 buggy_samples；端到端跑 `review-fix-loop` 断言产物/版本/报告/退出码；并行审查合并；删除确认；中断/恢复/崩溃重启。
+- **Playwright**：Web 跑一次工作流、查看图/节点详情/计划/记忆、审批（含删除）、补丁审批、`continue`/`restart`；假模型模式可注入。
 - **eval**：`crw2 eval` 断言工作流端到端（产物的确定性检查 + 契约 + 轨迹约束 + token/cache 指标）；LLM Rubric 可选不进 CI。
 - 质量门禁：`pnpm -r typecheck/lint/test` 全绿；`verify-vendor` 通过；文档与实现一致。
 
@@ -408,43 +823,58 @@ interface NodeWorkLog {
 
 | # | 决策 | 理由 |
 |---|------|------|
-| D1 | H2 独立仓库，源码 vendoring H1 core + 来源清单；不改 vendor 源码 | 两作业独立提交、评审可读自包含；避免包/子模块在评审环境不可见 |
+| D1 | H2 独立仓库，源码 vendoring H1 core + 协议；来源清单（含适配文件与 patches）；不改 vendor 源码 | 两作业独立提交、评审可读自包含；避免包/子模块在评审环境不可见 |
 | D2 | 记忆按角色、上下文按节点、角色与节点解耦 | 用户确认口径；同角色多节点共享经验但互不污染上下文；节点独立可恢复/可查账 |
-| D3 | 声明式 Spec → LangGraph StateGraph；条件用命名函数/受控表达式 | 流程唯一真源、可校验/可回放/可视化；避免任意代码 |
-| D4 | 节点工作日志不可变、append-only、入 SQLite 索引 | 查账/调试/评测/报告都可追溯；与轨迹分离 |
-| D5 | 编码/修复都通过工具写版本目录，磁盘 manifest 为准；契约只做结构化声明 | 兑现“文件读写工具”能力；避免围栏解析脆弱与未改动重贴 |
-| D6 | 每个节点上下文独立持久化；同节点跨轮追加复用；角色记忆尾部注入 | 最大化缓存命中同时保持节点隔离 |
-| D7 | 记忆候选→代码校验/对齐/提交（append-only supersede）；FTS5；无向量 | 可解释、防投毒、零外部模型依赖；来源/有效期可审计 |
-| D8 | 编排器节点受限（结构化路由/计划，白名单节点/模板/预算；不可产码/不可越权） | 支持复杂编排但可控、可测试、可审计 |
-| D9 | 取消/中断/恢复：checkpoint + 文件产物哈希 + pending 审批；不自动放行 | 长任务可靠性；安全边界 |
-| D10 | Web 为主 + 薄 CLI；与 H1 同栈 | 复用经验与安全基线；CLI 保留脚本/评测入口 |
+| D3 | 声明式 Spec → LangGraph StateGraph；条件用命名函数/受控表达式；节点 config 按类型判别（无自由 Record） | 流程唯一真源、可校验/可回放/可视化；避免任意代码 |
+| D4 | 节点工作日志不可变、append-only、版本化信封、入 SQLite 索引；SQLite 为提交权威，JSONL 为投影 | 查账/调试/评测/报告都可追溯；避免双写不一致 |
+| D5 | 编码/修复都通过工具写 staging 版本目录，磁盘 manifest 为准；契约只做结构化声明 | 兑现“文件读写工具”能力；避免围栏解析脆弱与未改动重贴；失败尝试无可见副作用 |
+| D6 | 每个节点上下文独立持久化（`contextKey` 三层标识）；同节点同纪元只追加复用；失败尝试 abandoned；漂移/压缩新纪元；角色记忆尾部注入 | 最大化缓存命中同时保持节点隔离与审计；避免前缀污染 |
+| D7 | 角色记忆 canonical 事件日志（`events.jsonl`）+ 可重建 FTS 投影；append-only supersede/correct/rollback；FTS5 trigram + LIKE；无向量 | 可解释、防投毒、可重建、零外部模型依赖；来源/有效期可审计；用户条目保护 |
+| D8 | 编排器节点受限（结构化路由/计划，白名单与预算；无工具注册表；不可变计划子 Spec/子 run）；Spec 补丁只提案→审批→新修订→编译 | 支持动态编排与节点创建但可控、可测试、可审计；运行图不可变 |
+| D9 | 取消/中断/恢复拆分：`continue` 走 checkpoint+步骤日志+staging；`restart-from-version` 旧语义新 run；审批幂等恰好一次、非交互 fail-closed | 长任务可靠性与安全边界；避免重复副作用/消息 |
+| D10 | Web 为主 + 薄 CLI；与 H1 同栈（Hono/SSE/SQLite WAL/React） | 复用经验与安全基线；CLI 保留脚本/评测入口 |
+| D11 | H1 core 仅经 `CoreRuntimePort v1`（`createCore`/`createTaskRuntime`/`TaskRuntime.runTask` + ContextBuilder）接入；M1–M2 用 fake port + 跨仓库契约测试，H1 里程碑后同步 vendor 并切换 | 两仓库可并行推进、契约稳定、不重写 core；同步节奏显式可追踪 |
+| D12 | 节点执行三层标识 `contextKey`/`executionKey`/`attemptKey`；`contextKey` 绑定 spec/prompt/tools 哈希，漂移即新纪元 | 消除旧版节点执行标识在跨 run/轮次/重试上的歧义；支持跨轮延续、重试审计与缓存一致性 |
+| D13 | 持久化执行：write-ahead attempt/step journal + 幂等键 + staging 提交 + 原子版本分配 + 启动对账器 | 崩溃/中断可恢复、无重复副作用、版本一致 |
+| D14 | SQLite 单连接所有者、WAL、busy_timeout=5000ms、checkpoint 策略、Windows EPERM/EBUSY 退避 | 本地单用户并发与 Windows 文件锁现实；可测试 |
+| D15 | 动态编排不修改运行图：计划物化为不可变计划子 Spec（独立 specHash + 父来源）有界子 run；`propose_spec_patch` JSON Patch→校验→diff→审批→不可变 Spec 修订→编译 | 可回放、可审计、可回退；Agent 无直接写权限 |
+| D16 | 旧版 parity 明确化：新增 `uninstall`、`--out` 成对编号失败不改退出码、`--no-stream`、续跑继承规则、30 分钟陈旧标注、`show` 降级退 2、chat `-f/--resume`、review 形态/退出码、配置轮次约束、会话排除并行审查；旧 runs/sessions 不导入 | 保持用户熟悉的操作语义，同时文档化差异与安全护栏 |
+| D17 | 共享预算账本原子预占+结算，覆盖并行/子工作流/提取/压缩/orchestrator | 防止并行超支、可解释成本与中止语义 |
+| D18 | 工作流状态仅 JSON 可序列化引用/结果 + 声明 reducer；确定性合并/重编号/终态优先级 | 可序列化 checkpoint、并行确定性、可测试 replay |
 
 ## 17. 风险与限制
 
-- 多节点/并行 + checkpoint 的状态同步复杂：以 reducer 隔离 key、状态快照 + 产物哈希一致性校验、测试锁定；
-- 角色记忆可能膨胀或过时：阈值/压缩/过期/来源审计 + 用户可编辑；记忆仅作参考；
+- 多节点/并行 + checkpoint 的状态同步复杂：以 reducer 隔离 key、状态快照 + 产物哈希一致性校验、崩溃/重启测试锁定；
+- 持久化执行与步骤日志的重放边界（未完成外部命令、前缀漂移）需严格不变量与测试；出错时宁可显式失败也不重复副作用；
+- 角色记忆可能膨胀或过时：配额/压缩/过期/来源审计 + 用户条目保护 + 可重建投影；
 - 上下文按节点独立存储，跨节点信息只通过契约/状态/文件；设计不当会造成信息丢失（需在 Spec 中显式传递）；
-- LangGraph.js checkpoint 与 SQLite 并发/迁移需回归测试；
+- LangGraph.js checkpoint 与 SQLite 并发/迁移、Windows EPERM/EBUSY 文件锁需回归测试；
+- SSE/长连接在代理/休眠下可能断开：持久事件表 + `Last-Event-ID` 重放兜底；
 - 命令执行仍非沙箱（同 H1 边界）；`--no-exec`/权限档案/审批缓解；
-- 编排器动态计划可能产生不可预期路径：白名单 + 预算 + 循环上限 + 全量工作日志 + 可回放 Spec 快照；
-- vendor 同步漂移：`verify-vendor` 校验 + H2 全量回归。
+- 编排器动态计划可能产生不可预期路径：白名单 + 预算 + 循环上限 + 不可变计划子 Spec + 全量工作日志 + 可回放快照；
+- Spec 补丁审批可能造成审批疲劳或补丁膨胀：补丁大小/路径限制、diff 审阅、不可变修订与回滚；
+- vendor 同步漂移：`verify-vendor` 校验 + 跨仓库契约测试 + H1 每里程碑同步 + 全量回归；
+- 旧版 parity 差异已列在 §2.4；若后续用户要求恢复旧行为需评审。
 
 ## 18. 里程碑（H2）
 
+> 当前状态：**M0 已完成**（commit `1914233`，验收记录见 `docs/PROGRESS.md`；M0 交付物：pnpm workspace、TS/ESLint/Vitest 骨架、vendor 同步/校验、Spec Zod 初版与测试基线）。以下为剩余里程碑规划。
+
 | 里程碑 | 内容 | 验收 |
 |--------|------|------|
-| M0 | 脚手架：pnpm workspace、TS/ESLint/Vitest、packages 骨架、vendor 目录与 VENDOR.json/sync/verify 脚本（从 H1 当前提交同步）、Spec Zod 初版、测试基线 | typecheck/test 全绿；verify-vendor 通过；无真实网络 |
-| M1 | Spec 编译器 + 图：节点/边/条件/循环/并行、mermaid、编译哈希；State/reducer/记录原语（原子写、runId/sessionId） | 编译/校验/条件/图快照测试；state 序列化 |
-| M2 | 节点运行时与契约：agent 节点（复用 core AgentRuntime，工具子集/权限）、tool/gate/merge/human_approval 节点；ReviewResult/FixResult/CodeResult 校验；版本目录/manifest/指纹；重试/删除确认 | 假模型端到端 review-fix-loop/并行审查；契约/重试/版本测试 |
-| M3 | 节点上下文 + 角色记忆：node_contexts/只追加历史/状态栏/压缩/缓存指标；RoleMemoryService（写入/对齐/召回/注入/压缩/隔离/FTS） | 上下文布局/缓存/压缩测试；记忆全路径与隔离测试 |
-| M4 | 会话与编排器：chat-session 模板、orchestrator 路由/计划校验、跨轮版本连续、恢复/续跑、checkpoint | 会话端到端（假模型）；恢复/续跑/中断测试 |
-| M5 | 服务端 + Web：API/SSE/认证；运行详情图/时间线/节点/记忆/设置/审批/模板查看；Playwright | 契约测试 + 关键路径 E2E |
-| M6 | CLI + 评测 + 收尾：crw2 子命令、graph/resume/out、eval、文档、干净安装、vendor 校验、旧 `~/.crw` 导入 | 全量回归；eval 报告；README/Design 对齐 |
+| M0（已完成） | 脚手架：pnpm workspace、TS/ESLint/Vitest、packages 骨架、vendor 目录与 VENDOR.json/sync/verify 脚本（从 H1 当前提交同步）、Spec Zod 初版、测试基线 | typecheck/test 全绿；verify-vendor 通过；无真实网络 |
+| M1 | Spec 编译器 + 图 + 检查点 + 记录/协议 schema + 最小节点上下文端口：Spec 完整 Zod schema（`orchestration` + 按节点类型判别 config）、语义校验；StateGraph 编译（命名条件/受控表达式/循环/并行/mermaid/specHash）；State/reducer 编译期校验与终态优先级；SqliteSaver checkpointer + interrupt/resume 冒烟；记录原语（原子写、runId/sessionId、`WorkLogRecord` envelope、SQLite 单连接所有者与 WAL/busy_timeout/对账器基础）；protocol/API/SSE DTO schema（含事件信封 v1、错误信封）；最小 NodeContext 端口（三层标识、epoch 绑定与读写存根） | 编译/校验/条件/图快照测试；checkpoint interrupt/resume 冒烟；DTO schema 契约测试；SQLite/原子写/损坏降级测试；无真实网络 |
+| M2 | 节点运行时与契约：agent（经 fake `CoreRuntimePort` 适配 + 跨仓库契约测试；后续切真实 core）、tool/gate/merge/human_approval/subworkflow 完整语义；ReviewResult/FixResult/CodeResult 校验与证据门禁；版本 staging/commit/manifest/版本号；持久化执行（write-ahead/步骤日志/幂等审批）；最小节点上下文追加/读取（committed/abandoned）；工作日志投影；并行 state/reducer 与预算账本；删除审批；动态计划执行与审批（计划→不可变子 Spec/子 run） | 假模型端到端 review-fix-loop/并行审查；契约/重试/删除审批测试；staging 提交前/后崩溃、并行 fixer、续跑版本编号测试；审批恰好一次/未完成意图测试；预算耗尽测试；计划执行/审批测试；无网络 |
+| M3 | 节点上下文与角色记忆：NodeContext 完整（物理只追加、committed/abandoned 逻辑提示词、压缩新纪元 summary+tail 不编辑旧行、archived coversSeq/新旧指纹/token、`specHash`/`rolePromptHash`/`toolSchemaHash` 漂移新纪元、`rolePrefixFingerprint`/`requestPrefixFingerprint`、崩溃/重启重建、缓存指标）；RoleMemoryService 完整（`events.jsonl` canonical + SQLite FTS 投影/watermark/checksum 重建、`MEMORY.md` 只读投影、FTS5 中文 trigram + LIKE <3 字符、显式评分/平局、单写者锁、提取幂等与失败/取消不提交、TTL 召回、`memory_search`/`remember` 角色矩阵、整理合并/配额/用户条目保护/回滚补偿） | 上下文布局/前缀稳定/压缩纪元/崩溃重建测试；记忆全路径（写入-冲突-过期-召回-注入-脱敏-隔离-索引重建-整理-回滚）测试；无网络 |
+| M4 | 会话与编排器：chat-session 模板、orchestrator 路由（无工具注册表、非法输出计一次调用/重试一次后 ask）、受限计划物化为不可变子 Spec/有界子 run、`propose_spec_patch` 生命周期（JSON Patch→校验/diff→审批→新不可变 Spec 修订→编译，spec_revisions 服务）、跨轮版本连续、会话恢复、`continue` 中断续跑、`restart-from-version`（fresh context/`parent_run_id`/继承规则）、锁/哈希校验/不重复副作用 | 会话端到端（假模型：code/review/review_fix/ask）；轮次参数与夹取；跨轮版本；非法计划拒绝/拒绝记录；补丁审批/拒绝/编译失败；continue/restart/resume/中断/恢复测试；无网络 |
+| M5 | 服务端 + Web：Hono server（认证 token→cookie、Origin/CSP、静态托管）；API/SSE 按 M1 DTO 实现（`Last-Event-ID`/`after` 重放、错误信封、cancel/continue/restart、approval decision、`/api/workflows/:id/patches`）；Web 页面：会话/运行详情（图/计划/时间线/节点/用量/缓存/错误/版本 diff/报告）、findings/fixes、记忆（编辑追加 correct）、设置、审批（含删除）、Spec 修订/补丁 diff 与审批、续跑/取消 | 契约测试（SSE 重放/认证/审批/续跑）；Playwright 关键路径（假模型注入）；无 XSS/CSP 配置检查 |
+| M6 | CLI + 评测 + 收尾：`crw2` 全部子命令（serve/run/chat/review/runs/sessions/show/continue/restart-from-version/resume/graph/config/eval/uninstall/--version）；旧版 parity 全部项（`--out` 成对编号/失败不改退出码、`--no-stream`、续跑继承、30 分钟陈旧标注、show 降级退 2、chat `-f/--resume`、review 形态/退出码、config rounds 校验、会话排除并行审查、uninstall 分层确认与数据目录/工作区护栏、旧 models/settings 幂等导入且不导入 runs/sessions）；eval 报告；文档与 M0 状态对齐；干净安装/构建演练；vendor 来源/同步核对 | 全量回归；CLI parity 测试；eval 报告；README/Design 对齐；无密钥/隐私 grep；验证无误后 commit（不 push） |
 
-（M1–M6 详细起始提示词存放在本地 `docs/PROGRESS.md`。）
+（M1–M6 详细起始提示词存放在本地 `docs/PROGRESS.md`；H1 每完成一个里程碑后同步 vendor。）
 
 ## 19. 与 H1 的接口边界（摘要）
 
-- core 提供：`AgentRuntime`/`ToolRegistry`/`PermissionEngine`/`ContextManager`/`MemoryStore` 基础/`Usage`/`LLM`/配置；H2 不直接触碰 LangChain 类型。
-- H2 负责：Spec/编译/图/节点/角色/角色记忆/节点上下文/工作日志/运行记录/会话/Web/CLI。
-- 若 H2 发现 core 缺少能力：记录在 H2 `docs/PROGRESS.md` 的“H1 待办建议”，改 H1 后同步；不得在 vendor 内直接修补（紧急局部适配须写入 VENDOR.json 的 patches 并尽快回移）。
+- **core 提供（`CoreRuntimePort v1`，详见 §9.1）**：`createCore({appHome, envPrefix})` → 配置/LLM/工具/权限/通用 SQLite 与项目/用户记忆原语/ContextBuilder 纯助手；`core.createTaskRuntime(options)`；`TaskRuntime.runTask({systemPrompt, tools, history, task, approvals, budget, signal, eventSink})` → `{text, messages, usage, toolEvents, finishReason, error?}`。H2 只通过 `packages/workflow` 的端口适配层使用，不直接触碰 LangChain 类型。
+- **H2 负责**：Spec/编译/图/节点/角色/角色记忆/节点上下文/工作日志/持久化执行/staging 版本/运行记录/会话/编排与 Spec 补丁/Web/CLI。
+- **明确不假设**：H1 的 project/user `MemoryStore` 不实现角色记忆；H2 的 `RoleMemoryService` 独立实现（§7）。H1 core 的通用存储原语可作为索引/事务基础。
+- **落地与同步**：H1 core 能力在其 M1–M4 落地；H2 M1–M2 先以 fake port + 跨仓库契约测试开发，真实 core 可用后重跑 `scripts/sync-agent-core.mjs` 同步并切换；H1 每完成里程碑同步一次 vendor。发现 core 缺少能力：记录在 H2 `docs/PROGRESS.md` 的“H1 待办建议”，改 H1 后同步；不得在 vendor 内直接修补（紧急局部适配须写入 `VENDOR.json` 的 `patches` 并记录 `baseSha256/localSha256/diff`，尽快回移）。
