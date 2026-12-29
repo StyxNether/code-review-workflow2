@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "paths": {
+      "@cra2/protocol": ["./vendor/agent-protocol/src/index.ts"],
+      "@cra2/core": ["./vendor/agent-core/src/index.ts"],
+      "@crw2/workflow": ["./packages/workflow/src/index.ts"],
+      "@crw2/workflow/protocol": ["./packages/workflow/src/protocol.ts"],
+      "@crw2/server": ["./packages/server/src/index.ts"],
+      "@crw2/web": ["./packages/web/src/index.ts"],
+      "@crw2/cli": ["./packages/cli/src/index.ts"]
+    }
+  }
+}
