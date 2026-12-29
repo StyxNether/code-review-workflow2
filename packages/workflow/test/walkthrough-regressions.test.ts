@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  AttemptService,
   ScriptedChatModel,
   SessionService,
   closeAllSqliteOwners,
@@ -10,6 +11,7 @@ import {
   getBuiltinTemplate,
   getSqliteOwner,
   migrateSqliteSchema,
+  parseWorkflowSpec,
   runWorkflow,
   type ChatMessage,
 } from '../src/index.js';
@@ -173,19 +175,62 @@ describe('real-LLM walkthrough regressions: prompt authority and contract guidan
     expect(route.reply).toContain('你好');
   });
 
+  it('gives the orchestrator plan contract strict examples with required node fields', async () => {
+    const env = setupEnv();
+    const model = new ScriptedChatModel([{ content: fence({ kind: 'ask', reply: '无需计划' }) }]);
+    const core = createFakeCoreRuntime({ llm: model, appHome: env.dir });
+    const base = getBuiltinTemplate('chat-session');
+    const spec = parseWorkflowSpec({
+      ...base,
+      id: 'plan-prompt-demo',
+      name: '计划提示词演示',
+      nodes: [
+        {
+          id: 'orchestrator',
+          type: 'orchestrator',
+          role: 'orchestrator',
+          task: '生成受限编排计划',
+          inputs: ['user_message'],
+          outputs: ['orchestrator_route'],
+          config: { mode: 'plan', planContract: 'OrchestratorPlan' },
+        },
+      ],
+      edges: [],
+      entry: 'orchestrator',
+    });
+    const result = await runWorkflow({
+      spec,
+      input: { user_message: '帮我处理' },
+      owner: env.owner,
+      core,
+      runsRoot: env.runsRoot,
+      runId: 'r-20260101-a006',
+      sessionId: 's-20260101-a006',
+    });
+    expect(result.status, JSON.stringify(result.error)).toBe('completed');
+    const prompt = taskText(model.requests[0]!);
+    expect(prompt).toContain('"kind":"run_nodes"');
+    expect(prompt).toContain('"type":"agent"');
+    expect(prompt).toContain('requirement / maxIterations / roundsMode / severeOnly');
+    expect(prompt).toContain('nodes[].ref 与 nodes[].type 必填');
+  });
+
   it('keeps session node context continuous across rounds without reusing the previous tail', async () => {
     const env = setupEnv();
     const model = new ScriptedChatModel([
       { content: fence({ intent: 'ask', reply: '第一轮回答' }) },
       { content: fence({ intent: 'ask', reply: '第二轮回答' }) },
+      { content: fence({ intent: 'ask', reply: '第三轮回答' }) },
     ]);
     const core = createFakeCoreRuntime({ llm: model, appHome: env.dir });
+    let tick = Date.parse('2026-01-01T00:00:00.000Z');
     const service = new SessionService({
       owner: env.owner,
       core,
       runsRoot: env.runsRoot,
       sessionsRoot: path.join(env.dir, 'sessions'),
       roundsConfig: { default: 2, limit: 5 },
+      now: () => new Date((tick += 1000)),
     });
     const round1 = await service.runRound({
       message: '第一轮消息',
@@ -196,8 +241,14 @@ describe('real-LLM walkthrough regressions: prompt authority and contract guidan
       message: '第二轮消息',
       runId: 'r-20260101-a004',
     });
+    const round3 = await service.runRound({
+      sessionId: round1.session.id,
+      message: '第三轮消息',
+      runId: 'r-20260101-a005',
+    });
     expect(round2.intent).toBe('ask');
     expect(round2.reply).toBe('第二轮回答');
+    expect(round3.reply).toBe('第三轮回答');
 
     const secondPrompt = taskText(model.requests[1]!);
     expect(secondPrompt).toContain('第二轮消息');
@@ -219,6 +270,17 @@ describe('real-LLM walkthrough regressions: prompt authority and contract guidan
     expect(attempts.map((row) => row.attempt_key)).toEqual([
       'orchestrator@1@1',
       'orchestrator@2@1',
+      'orchestrator@3@1',
     ]);
+
+    // A later round must not change the offset used to replay an earlier round.
+    const attemptLedger = new AttemptService(env.owner);
+    const contextKey = `${round1.session.id}:orchestrator`;
+    expect(
+      attemptLedger.maxExecutionNoInEarlierRuns(contextKey, 'orchestrator', 'r-20260101-a004'),
+    ).toBe(1);
+    expect(
+      attemptLedger.maxExecutionNoInEarlierRuns(contextKey, 'orchestrator', 'r-20260101-a005'),
+    ).toBe(2);
   });
 });

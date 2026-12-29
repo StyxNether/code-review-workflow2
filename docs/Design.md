@@ -772,7 +772,7 @@ interface WorkLogRecord {
 
 ## 11. 会话与编排器
 
-- `chat-session` 模板：用户消息 → `orchestrator` 节点（独立角色/记忆/上下文，无工具注册表）→ 结构化输出 `{intent: 'code'|'review'|'review_fix'|'ask', round?, roundsMode?, reply, plan?}`（Zod 校验；非法输出计为一次模型调用/尝试并记录日志；附错误清单重试一次；仍非法按 `ask` 回复并记录降级原因）；
+- `chat-session` 模板：用户消息 → `orchestrator` 节点（独立角色/记忆/上下文，无工具注册表）→ 结构化输出 `{intent: 'code'|'review'|'review_fix'|'ask', round?, rounds_mode?, reply, plan?}`（`rounds_mode` 为主字段，兼容旧 `roundsMode` 别名；Zod 校验；非法输出计为一次模型调用/尝试并记录日志；附错误清单重试一次；仍非法按 `ask` 回复并记录降级原因）；
 - 引擎按 intent 选择内置工作流（`code` → review-fix-loop 以需求输入；`review` → single-review/项目审查；`review_fix` → exact 模式跑满指定轮次；`ask` → 直接回复，不启动工作流）并记录选择理由；会话内不提供并行审查（§2.4）。
 - 轮次参数优先级：CLI > 消息提取 > 会话当前 > 配置默认 > 内置 3；CLI 0–10；配置 `0 ≤ default ≤ limit ≤ 20`；消息提取值夹取 10（越界夹取并标注）；详见 §6.3/§14。
 - 会话上下文/记忆：orchestrator 有自己的上下文与角色记忆；它只看到会话摘要、轮次结果摘要、用户消息与设置，不直接读取其他角色的私有记忆或节点原始上下文；运行产物通过引用路径引用。

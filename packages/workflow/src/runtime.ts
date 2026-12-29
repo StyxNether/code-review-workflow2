@@ -536,7 +536,7 @@ function computeAttemptPlan(
   const stateCount = executions.filter((entry) => entry === node.id).length;
   // Session node contexts persist across runs/rounds: offset execution numbers
   // by earlier rounds so attempt keys stay unique within the shared context.
-  const priorRoundOffset = host.attempts.maxExecutionNoInOtherRuns(
+  const priorRoundOffset = host.attempts.maxExecutionNoInEarlierRuns(
     contextKey,
     node.id,
     host.runId,
@@ -3721,8 +3721,8 @@ async function executeAgentNode(
           mode === 'plan'
             ? [
                 '输出要求：最终回答只包含唯一一个 ```json 围栏，符合契约 orchestrator_plan（严格 JSON 对象，不要添加未列出的字段）：',
-                '- run_template：{"kind":"run_template","template":"<白名单模板 id>","params":{...},"rationale":"..."}',
-                '- run_nodes：{"kind":"run_nodes","nodes":[{"ref":"<模板:节点>","id":"..."}],"edges":[],"rationale":"..."}',
+                '- run_template：{"kind":"run_template","template":"<白名单模板 id>","params":{"requirement":"<需求>"},"rationale":"<理由>"}；params 仅支持 requirement / maxIterations / roundsMode / severeOnly。',
+                '- run_nodes：{"kind":"run_nodes","nodes":[{"ref":"<模板:节点>","id":"plan_node","type":"agent"}],"edges":[],"rationale":"<理由>"}；nodes[].ref 与 nodes[].type 必填，type 取允许的节点类型。',
                 '- 直接回复：{"kind":"ask","reply":"<直接回答用户的内容>"} 或 {"kind":"finish","reply":"<结束语>"}',
                 'reply 必须是字符串（例如 ask/finish 回复），不要用 {message: ...} 替代 reply。',
               ].join('\n')

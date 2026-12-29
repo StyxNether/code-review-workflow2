@@ -95,6 +95,15 @@ export interface BeginAttemptInput {
   readonly now?: string;
 }
 
+function runStartedAt(recordJson: string): string | undefined {
+  try {
+    const record = JSON.parse(recordJson) as { startedAt?: unknown };
+    return typeof record.startedAt === 'string' ? record.startedAt : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Attempt ledger: every attempt is written before any side effect. Re-entering
  * an existing `started` attempt resumes replay; an already `completed` attempt
@@ -200,18 +209,39 @@ export class AttemptService {
   }
 
   /**
-   * Highest executionNo already used for a session-scoped node context by
-   * earlier runs (previous session rounds). Standalone run contexts are unique
-   * per run, so this returns 0 for them.
+   * Highest executionNo used for a session-scoped node context by runs that
+   * started before this run. Later runs are ignored so crash-resume replay of
+   * an older run keeps the same execution numbers even if newer rounds ran.
+   * Standalone run contexts are unique per run, so this returns 0 for them.
    */
-  maxExecutionNoInOtherRuns(contextKey: string, nodeId: string, excludeRunId: string): number {
-    const row = this.owner
+  maxExecutionNoInEarlierRuns(contextKey: string, nodeId: string, runId: string): number {
+    const current = this.owner
+      .prepare('SELECT rowid AS rowId, record_json FROM runs WHERE id = ?')
+      .get(runId) as { rowId: number; record_json: string } | undefined;
+    if (current === undefined) return 0;
+    const currentStarted = runStartedAt(current.record_json) ?? '';
+    const rows = this.owner
       .prepare(
-        `SELECT COALESCE(MAX(execution_no), 0) AS maxNo FROM node_attempts
-         WHERE context_key = ? AND node_id = ? AND run_id != ?`,
+        `SELECT a.run_id AS runId, MAX(a.execution_no) AS maxNo, r.rowid AS rowId, r.record_json AS recordJson
+         FROM node_attempts a JOIN runs r ON r.id = a.run_id
+         WHERE a.context_key = ? AND a.node_id = ? AND a.run_id != ?
+         GROUP BY a.run_id, r.rowid, r.record_json`,
       )
-      .get(contextKey, nodeId, excludeRunId) as { maxNo: number };
-    return row.maxNo;
+      .all(contextKey, nodeId, runId) as Array<{
+      runId: string;
+      maxNo: number;
+      rowId: number;
+      recordJson: string;
+    }>;
+    let max = 0;
+    for (const row of rows) {
+      const started = runStartedAt(row.recordJson) ?? '';
+      const earlier =
+        started < currentStarted ||
+        (started === currentStarted && row.rowId < current.rowId);
+      if (earlier) max = Math.max(max, row.maxNo);
+    }
+    return max;
   }
 
   completeAttempt(runId: string, attemptKey: string, result: unknown): void {
