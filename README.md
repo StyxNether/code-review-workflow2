@@ -1,118 +1,366 @@
 # code-review-workflow2 · 多 Agent 代码审查工作流（`crw2`）
 
-基于 LLM 的本地 **多 Agent 代码审查工作流平台**：输入需求或既有代码，由编码、审查、修复等角色协作完成“写代码 → 查问题 → 修问题”的闭环；流程由**声明式工作流规格**编译为 LangGraph `StateGraph`，支持分支、循环、并行、审批、续跑与可视化运行。
+[![CI](https://github.com/StyxNether/code-review-workflow2/actions/workflows/ci.yml/badge.svg)](https://github.com/StyxNether/code-review-workflow2/actions/workflows/ci.yml)
 
-TypeScript + Web 重做版，Web 为主、薄 CLI 为辅。核心 Agent 运行时、工具、LLM、配置与记忆基础通过 `CoreRuntimePort v1` 复用 `code-review-agent2`（以源码 vendoring 方式收录于 `vendor/agent-core` 与 `vendor/agent-protocol`，来源见 `vendor/VENDOR.json`）。
+> 《软件工程与项目实践》第 2 次作业（Simple Workflow MVP）的 **TypeScript + Web 重做版**。
+> 仓库：<https://github.com/StyxNether/code-review-workflow2> · 版本：`0.1.0` · 许可：[MIT](LICENSE)
 
-> **状态：M0–M6 全部完成** — 当前仓库包含完整实现：Spec 编译器与 LangGraph 执行引擎、节点上下文/角色记忆/工作日志/持久化执行与版本目录、会话与受限编排、Hono 服务端与 SSE、React 19 + Vite Web UI、`crw2` CLI 全命令与旧版 parity、真实 core 适配器、`eval/cases` 评测与 `uninstall`。vendor 已同步 `code-review-agent2` M6（commit `e88f212`，122 个文件、`patches: []`）。
+**code-review-workflow2（H2）** 是一个本地单用户、以浏览器为主 + 薄 CLI 为辅的**多 Agent 代码审查工作流平台**：输入需求或既有代码，由编码、审查、修复等角色协作完成“写代码 → 查问题 → 修问题”的闭环；流程由**声明式工作流规格（Spec）**编译为 LangGraph `StateGraph`，支持分支、循环、并行、人工审批、子工作流、续跑与可视化运行。
 
-> 设计文档见 [docs/Design.md](docs/Design.md)。本地开发进度/里程碑记录在 `docs/PROGRESS.md`（不入库）。
+核心 Agent 运行时、工具、LLM、配置与权限基础通过 `CoreRuntimePort v1` 复用项目 1 的 **code-review-agent2（H1）**，以源码 vendoring 方式收录在 `vendor/agent-core` 与 `vendor/agent-protocol`（来源与逐文件哈希见 `vendor/VENDOR.json`）。
+
+> **名词与文档约定**
+> - **H1** = 项目 1 `code-review-agent2`（提供 `@cra2/core` / `@cra2/protocol`，本仓库只读 vendoring）；**H2** = 本项目 `code-review-workflow2`（`crw2`）。
+> - 设计文档见 [docs/Design.md](docs/Design.md)；`AGENTS.md` 与 `docs/PROGRESS.md` 为本地开发辅助文档，不随仓库分发。
+> - **当前状态**：M0–M6 全部完成（v0.1.0），vendor 已同步 H1 M6（commit `e88f212`，122 个文件、`patches: []`）；真实 core 适配器、Hono 服务端/SSE、React 19 + Vite Web UI、`crw2` CLI、`eval/cases` 与 `uninstall` 均已就绪。
+
+## 目录
+
+- [5 分钟看懂本项目](#5-分钟看懂本项目)
+- [核心概念](#核心概念)
+- [功能特性](#功能特性)
+- [快速开始（从零跑通真实 LLM）](#快速开始从零跑通真实-llm)
+- [工作流图（mermaid）](#工作流图mermaid)
+- [Web 使用](#web-使用)
+- [CLI 使用示例](#cli-使用示例)
+- [评测（eval）](#评测eval)
+- [配置与数据](#配置与数据)
+- [常见问题（FAQ）](#常见问题faq)
+- [限制](#限制)
+- [开发](#开发)
+- [路线图](#路线图)
+
+## 5 分钟看懂本项目
+
+**它解决什么**：把“编码 → 审查 → 修复 → 复审”做成一条可声明、可验证、可恢复、可审计的多 Agent 流程，并用 Web 可视化每一步。
+
+**与作业要求的对应**：
+
+| 作业要求 | 本项目实现 |
+|---|---|
+| 至少 2 个 Agent 协作完成完整流程 | 内置 `encoder` / `reviewer` / `fixer` / `orchestrator` 角色；`review-fix-loop` 为 3 Agent 闭环（另有 `ingest`、`gate` 节点），`parallel-review` 双视角并行审查，`chat-session` 由无工具 `orchestrator` 路由子工作流 |
+| Agent 间消息传递或状态共享 | 共享 `WorkflowState`（按 key 声明 reducer）+ 严格契约 JSON（`review_result` / `fix_result` / `code_result`）+ 不可变版本目录 `code_vN` + 角色记忆 + 工作日志 |
+| 最少必须实现基本流程控制（顺序执行） | LangGraph `StateGraph` 顺序/条件分支/循环（有上限）/并行汇合/人工审批/子工作流/取消/续跑 |
+| MVP 可运行 | 一条 `pnpm crw2 run "..."` 即可用真实 LLM 完成编码→审查→修复；`pnpm crw2 eval` 提供不联网的确定性端到端评测 |
+| 条件分支、循环、并行（推荐） | 全部实现（`parallel-review` 并行双审 + 确定性 `merge` 去重） |
+| 可视化编排界面（可选） | 运行可视化：实时工作流图、时间线、节点详情、findings/fixes、版本 diff、报告导出、审批弹窗、Spec/mermaid 查看与补丁审批（不做拖拽式编辑器） |
+| 执行日志与状态追踪（推荐） | `run.json` / `log.jsonl` / `state.json` / `spec.json` / `worklogs/` + SQLite 索引 + Web 时间线与节点面板 |
+| 错误处理与恢复机制（推荐） | 错误分类、契约失败重试一次、write-ahead + 步骤日志幂等、审批恰好一次、原子版本提交、`continue` / `restart-from-version` |
+| 从项目 1 复用 | `vendor/agent-core` + `vendor/agent-protocol`（逐文件 sha256 清单与 `verify:vendor` 校验），经 `CoreRuntimePort v1` 接入 H1 `TaskRuntime` |
+
+**数据流一图看懂**：
+
+```mermaid
+flowchart LR
+  subgraph 输入
+    U["需求 / 既有代码 / 会话消息"]
+  end
+  subgraph 工作流层["packages/workflow"]
+    S["JSON/YAML Spec<br/>Zod 校验 + specHash"] --> C["编译器<br/>LangGraph StateGraph"]
+    C --> N["节点运行时<br/>agent/tool/gate/merge/approval/subworkflow/orchestrator"]
+    N --> ST["WorkflowState<br/>按 key reducer"]
+    N --> R["持久化执行<br/>write-ahead / step journal / budget / staging"]
+    N --> M["角色记忆<br/>按 role 隔离"]
+    N --> X["节点上下文<br/>按 node 隔离"]
+  end
+  subgraph 复用层["vendor（H1 core，只读）"]
+    P["CoreRuntimePort v1"] --> T["TaskRuntime<br/>LLM + 工具 + 权限"]
+  end
+  subgraph 产物与界面
+    A["版本目录 code_vN + manifest<br/>run.json / log.jsonl / worklogs"]
+    W["Hono API + SSE"] --> UI["React 19 + Vite Web"]
+    W --> CLI["crw2 CLI"]
+  end
+  U --> S
+  N --> P
+  ST --> A
+  R --> A
+  A --> W
+  M --> W
+```
+
+- **Spec 是唯一真源**：JSON/YAML + Zod 校验（`spec.ts`），编译为 `StateGraph` 并导出 mermaid；Spec 快照/哈希随运行保存。
+- **节点之间只交换数据，不共享消息**：共享 `WorkflowState`（JSON 引用/结果）、契约 JSON、版本目录与工作日志；同一角色跨节点共享角色记忆，不同节点有独立上下文历史。
+- **持久化执行**：任何副作用前写 attempt/step intent；文件写入只进 `.staging/<executionKey>/<attemptKey>/`，提交时原子分配 `code_vN`；步骤/审批/预算都有幂等键。
+- **SQLite 是提交权威**：单连接所有者 + WAL + `busy_timeout=5000ms` + Windows EPERM/EBUSY 重试；JSONL 与磁盘产物是幂等投影。
+
+**最小演示路径**：`pnpm install && pnpm build` → 配置 key → `pnpm crw2 config test` → `pnpm crw2 run "写一个命令行四则运算计算器，除数为 0 时报错提示"` → `pnpm crw2` 打开 Web 看运行详情。
 
 ## 核心概念
 
-- **角色（Role）**：身份与能力档案（提示词、工具集、权限档案、记忆命名空间）。内置 `encoder` / `reviewer` / `fixer` / `orchestrator`。
-- **节点（Node）**：工作流图中的执行单元（agent / tool / gate / merge / human_approval / subworkflow / orchestrator）。
-- **记忆按角色、上下文按节点**：同一角色跨节点共享角色记忆（canonical append-only 事件日志 `events.jsonl` + 可重建 FTS5 投影 + 只读 `MEMORY.md`）；每个节点以 `contextKey` 持久标识（`executionKey = nodeId@executionNo`、`attemptKey = executionKey@attemptNo`），消息只追加并标注 `committed`/`abandoned`，规格/提示词/工具漂移或压缩开启新纪元（epoch），节点间不共享消息历史。
-- **节点工作日志**：每次节点尝试落不可变版本化 `WorkLogRecord`（三层标识、输入/输出引用、决策、工具事件、审批、记忆、usage/缓存、预算变化、耗时、错误与重试），可查账、可回放、可评测；SQLite 为提交权威，JSONL 为幂等投影。
-- **工作流规格（Spec）**：JSON/YAML 声明式定义（含 `orchestration` 与按节点类型判别的严格 config schema），Zod 校验后编译为 LangGraph `StateGraph`；校验错误可读；Spec 快照随运行记录保存；修改只能经 `propose_spec_patch` 提案→校验/diff→审批→新不可变修订→编译。
+- **角色（Role）**：身份与能力档案（提示词、工具集、权限档案、记忆命名空间）。内置 `encoder` / `reviewer` / `fixer` / `orchestrator`；可在 Spec 中声明自定义角色。
+- **节点（Node）**：工作流图中的执行单元，按 `type` 判别：`agent` / `tool` / `gate` / `merge` / `human_approval` / `subworkflow` / `orchestrator`。
+- **记忆按角色**：同一角色跨节点共享角色记忆——canonical append-only 事件日志 `memory/roles/<roleId>/events.jsonl` + 可重建 SQLite FTS5 投影 + 只读 `MEMORY.md`；键 `(roleId, scope, sessionId|projectId)`；不同角色隔离。
+- **上下文按节点**：每个节点以 `contextKey` 持久标识（`executionKey = nodeId@executionNo`、`attemptKey = executionKey@attemptNo`），消息只追加并标注 `committed`/`abandoned`；Spec/提示词/工具哈希漂移或压缩会开启新纪元（epoch）；节点间不共享消息历史。
+- **节点工作日志**：每次节点尝试落一条不可变、版本化 `WorkLogRecord`（三层标识、输入/输出引用、前缀指纹、决策、工具事件、审批、记忆、usage/缓存、预算变化、耗时、错误/重试）。
+- **工作流规格（Spec）**：JSON/YAML 声明式定义（`roles` / `nodes` / `edges` / `entry` / `limits` / `orchestration` / `state` / `metadata`），Zod 校验后编译为 `StateGraph`；修改只能经 `propose_spec_patch` 提案 → 校验/diff → 审批 → 不可变修订 → 编译。
 
-## 功能
+## 功能特性
 
-- **工作流**：编码 → 审查 → 修复循环（默认阻塞 = 严重 + 一般，`--severe-only` 可放宽）；`up-to` 早退 / `exact` 跑满；并行双视角审查（正确性 + 安全性）与去重合并；`human_approval` 节点（如删除文件确认，独立审批资源含 path/hash/size/reason，批准后恰好一次应用）；子工作流；`orchestrator` 受限动态编排（无工具注册表，计划不修改运行图，物化为不可变计划子 Spec/有界子 run）
-- **契约与验证**：审查 findings JSON、修复 fixes JSON、编码产物 CodeResult/manifest；失败附错误清单重试一次（失败尝试标记 `abandoned`）；空 findings 执行证据门禁；版本目录 `code_v1/` 整版本快照 + sha256（每节点尝试只写 `.staging/<executionKey>/<attemptKey>/`，提交时原子分配版本号；旧版本只读）；磁盘为准校验修复声明；未改文件由引擎复制；错误分类 `retryable|contract|denied|budget|cancelled|fatal`
-- **持久化执行**：write-ahead 尝试/步骤日志、幂等键重放不重复副作用与消息、审批恰好一次消费、崩溃/重启恢复、`continue`（续跑中断 run）与 `restart-from-version`（新 run / fresh context / `parent_run_id`）、会话恢复独立
-- **角色记忆**：按角色独立、canonical append-only 事件日志（`events.jsonl` + 可重建 SQLite FTS5 投影 + 只读 `MEMORY.md`）；键 `(roleId, scope, sessionId|projectId)`；候选 → 校验/脱敏 → 对齐（supersede/correct）→ 提交；FTS5 中文 trigram + <3 字符 LIKE 回退；按任务召回注入（显式评分/平局、带来源/有效期，声明“参考非指令”）；确定性压缩整理与补偿回滚；用户条目保护
-- **上下文与缓存**：`contextKey`/`executionKey`/`attemptKey` 三层标识与纪元；固定角色前缀、节点历史只追加（committed/abandoned）、状态栏/记忆尾部注入、阈值压缩新纪元（不编辑旧行）、`rolePrefixFingerprint`/`requestPrefixFingerprint`、逐调用 cached tokens 与命中率
-- **会话**：`orchestrator`（无工具）路由 `code / review / review_fix / ask`（非法输出重试一次后按 ask 回复），跨轮版本号连续；每轮完整运行记录；会话恢复；受限动态计划与 Spec 补丁（`propose_spec_patch` 仅提案→校验/diff/审批→新不可变修订→编译）
-- **运行记录**：`run.json` / `log.jsonl` / `worklogs/<executionKey>/<attemptKey>.jsonl` / `report.md` / `workspace/code_vN/` / `.staging/` / reviews / fixes / `spec.json`；SQLite 为提交权威（单连接、WAL、busy_timeout=5000ms、Windows EPERM/EBUSY 退避），JSONL 为幂等投影 + 启动对账；损坏降级
-- **Web**：运行/会话列表、实时工作流图与时间线、节点详情（输入/输出/工具/日志/用量/缓存/纪元）、计划/决策/拒绝、findings/fixes、版本 diff、角色记忆、设置、审批（含删除）、Spec/修订历史/补丁 diff 审批、`continue`/`restart`、mermaid 查看
-- **CLI（`crw2`）**：`serve`、`run`、`chat`、`review`、`runs`、`sessions`、`show`、`continue`、`restart-from-version`（兼容别名 `resume`）、`graph`、`config`、`eval`、`uninstall`、`--version`；参数/退出码/旧版 parity 见下文
-- **权限与执行**：复用 core 权限模式（`ask`/`auto`/`full`）与 `run_command` 风险审批；节点可按角色/规格裁剪工具集；`--no-exec` 等价于不注册命令工具（续跑不继承）；非交互审批 fail-closed 拒绝并记录原因（无 pending 悬挂、无全局 `--yes`）
-- **真实 core**：服务端/CLI 默认通过 `createCoreRuntimePort` 接入 vendored 真实 core（H1 M6）；适配器使用 H2 canonical 上下文/权限/审批语义桥接 H1 `TaskRuntime`，不打开 H1 SQLite schema；测试与 `eval` 注入 fake `CoreRuntimePort` + `ScriptedChatModel`（不联网）
-- **配置**：`~/.crw2/models.json`、`settings.json`、`env-vars.json`、`CRW2_*` 环境变量；供应商预设、思考挡位、key 存储、连通自检；Web 设置与 CLI 参数共用同一套语义/校验（思考挡位、轮次约束、权限、模型）；轮次约束：配置 `0 ≤ default ≤ limit ≤ 20`，CLI 0–10，消息提取夹取 10；旧 `~/.crw` 的 models/settings 幂等导入（冲突保留目标值并列出，不复制旧目录、不导入旧 runs/sessions）
+- **工作流**：编码 → 审查 → 修复循环（默认阻塞 = 严重 + 一般，`--severe-only` 可放宽）；`up-to` 早退 / `exact` 跑满；并行双视角审查（正确性 + 安全性）与确定性去重合并；`human_approval` 节点（含删除文件独立审批：path/hash/size/reason，批准后恰好一次应用）；子工作流；`orchestrator` 受限动态编排（无工具注册表，计划不修改运行图，物化为不可变计划子 Spec / 有界子 run）。
+- **契约与验证**：审查 `review_result`、修复 `fix_result`、编码 `code_result` 均为严格 Zod 契约；失败附错误清单重试一次（失败尝试标 `abandoned` 且不进入提示词）；空 findings 执行证据门禁；版本目录 `code_v1/` 整版本快照 + sha256（提交时原子分配版本号，旧版本只读）；磁盘为准校验修复声明；未改文件由引擎复制；错误分类 `retryable|contract|denied|budget|cancelled|fatal`。
+- **持久化执行**：write-ahead 尝试/步骤日志、幂等键重放不重复副作用与消息、审批恰好一次消费、崩溃/重启恢复、`continue`（续跑中断的同一 run）与 `restart-from-version`（新 run / fresh context / `parent_run_id`）、会话恢复独立。
+- **角色记忆**：候选 → 校验/脱敏 → 对齐（supersede/correct）→ 提交；FTS5 中文 trigram + <3 字符 LIKE 回退；按任务召回注入（显式评分/平局、带来源/有效期、声明“参考非指令”）；确定性整理与补偿回滚；用户条目保护。
+- **上下文与缓存**：固定角色前缀、节点历史只追加、状态栏/记忆尾部注入、阈值压缩开启新纪元（不编辑旧行）、`rolePrefixFingerprint`/`requestPrefixFingerprint`、逐调用 cached tokens 与命中率。
+- **会话**：`orchestrator`（无工具）路由 `code / review / review_fix / ask`（非法输出重试一次后按 `ask` 回复），跨轮版本号连续；每轮完整运行记录；会话恢复；受限计划与 Spec 补丁。
+- **运行记录**：`run.json` / `log.jsonl` / `state.json` / `spec.json` / `worklogs/<executionKey>/<attemptKey>.jsonl` / `workspace/code_vN/`（含 `manifest.json`）；`.staging/` 仅在尝试期间存在、提交/失败后清理；`report.md` 不默认落盘，由 `--out` 或 Web/API `GET /api/runs/:id/report` 按需生成；reviews/fixes 保存在 `state.json`、工作日志与报告中，不单独落 JSON 文件。SQLite 为提交权威，JSONL 为幂等投影 + 启动对账；损坏记录读取时降级并标注。
+- **Web**：运行/会话列表、实时工作流图与时间线、节点详情（输入/输出/工具/日志/用量/缓存/纪元）、计划/决策/拒绝、findings/fixes、版本 diff、角色记忆（correct/整理/回滚）、设置、审批（含删除）、Spec/修订历史/补丁 diff 审批、`continue`/`restart`、mermaid 查看。
+- **CLI（`crw2`）**：`serve`、`run`、`chat`、`review`、`runs`、`sessions`、`show`、`continue`、`restart-from-version`（兼容别名 `resume`）、`graph`、`config`、`eval`、`uninstall`、`--version`。
+- **权限与执行**：复用 core 权限模式（`ask`/`auto`/`full`）与 `run_command` 风险审批；节点可按角色/规格裁剪工具集；`--no-exec` 等价于不注册命令工具（续跑不继承）；非交互审批 fail-closed 拒绝并记录原因（无 pending 悬挂、无全局 `--yes`）。
+- **真实 core**：服务端/CLI 默认通过 `createCoreRuntimePort` 接入 vendored 真实 core；适配器使用 H2 canonical 上下文/权限/审批语义桥接 H1 `TaskRuntime`，不打开 H1 SQLite schema；测试与 `eval` 注入 fake `CoreRuntimePort` + `ScriptedChatModel`（不联网）。
+- **配置**：`~/.crw2/models.json`、`settings.json`、`env-vars.json`、`CRW2_*` 环境变量；供应商预设、思考挡位、key 存储、连通自检；Web 设置与 CLI 共用同一套语义/校验；轮次约束：配置 `0 ≤ default ≤ limit ≤ 20`，CLI 0–10，消息提取夹取 10；旧 `~/.crw` 的 models/settings 幂等导入。
 
-## 架构
+## 快速开始（从零跑通真实 LLM）
 
-```
-Browser (Vite + React 19 SPA) / crw2 CLI
-   │ HTTP / SSE            │ shared services
-   ▼                       ▼
-Hono server (127.0.0.1) —— SQLite (WAL, single owner) + 事件日志 + 产物
-   └─ packages/workflow
-        Spec(Zod) → Compiler → LangGraph StateGraph (+ SqliteSaver)
-        NodeRuntime（agent / tool / gate / merge / human_approval / subworkflow / orchestrator）
-        DurableExecutor（write-ahead / step journal / idempotent approvals / staging commit / budget）
-        RoleMemoryService（按角色）· NodeContextStore（按节点）· RecordWriter（WorkLogRecord）
-           └─ CoreRuntimePort v1 适配 → vendor/agent-core（来自 code-review-agent2 的 @cra2/core 源码）
-```
+前置：**Node.js ≥ 24**、**pnpm ≥ 11**（可用 `corepack enable` 启用 pnpm）、一个 OpenAI 兼容供应商 API key（默认 DeepSeek）。
 
-仓库布局：`vendor/agent-core`、`vendor/agent-protocol`、`packages/workflow`、`packages/server`、`packages/web`、`packages/cli`、`eval/cases`、`scripts/sync-agent-core.mjs`、`scripts/verify-vendor.mjs`。详见 [docs/Design.md](docs/Design.md)。
-
-## 快速开始
-
-前置：Node.js ≥ 24、pnpm ≥ 11、任一 OpenAI 兼容供应商 API key（默认 DeepSeek）。
+### 1. 安装与构建
 
 ```bash
 pnpm install
 pnpm build
-pnpm crw2              # 启动本地服务并打开浏览器（等价 packages/cli/dist/bin.js serve）
 ```
 
-配置供应商与 key：
+> 以下所有命令用 `pnpm crw2 ...` 调用仓库内置 CLI（等价于 `node packages/cli/dist/bin.js`）。若希望直接输入 `crw2`，可执行 `pnpm --filter @crw2/cli link --global`；未全局链接时请不要省略 `pnpm`。
 
-- 环境变量：`CRW2_DEEPSEEK_API_KEY`（或 `CRW2_<PROVIDER>_API_KEY`）、`CRW2_MODEL`、`CRW2_BASE_URL` 等；
-- 或 `~/.crw2/models.json`（`{ "default": "Provider/model", "providers": [...] }`，兼容 `code-review-agent2` 配置格式）；
-- 或在 Web 设置页配置；旧版 `~/.crw` 的 models/settings 可通过 `crw2 config import` 幂等导入（不复制旧目录、不导入旧 runs/sessions）。
-- `crw2 config test` 做模型连通性自检（退出码 0 正常 / 1 失败 / 2 配置错误）。
+### 2. 配置模型与 API key
 
-## 使用示例（CLI）
+**方式 A（推荐，仅环境变量）**：
 
 ```bash
-crw2 run "写一个命令行四则运算计算器，除数为 0 时报错提示"
-crw2 run -f path/to/source.py
-crw2 run "需求…" --max-iter 2 --rounds-mode exact --parallel-review --out ./out --no-stream
-crw2 run "需求…" --no-exec --permission-mode ask --thinking high --model <name> --provider <provider>
-crw2 review src/                       # 整项目一次会话审查
-crw2 review a.py --json                # 内联快审 + 结构化输出（严重才退出 1）
-crw2 review a.py b.py --per-file -o r.md
-crw2 chat -f path/to/source.py   # 以既有代码开始会话
-crw2 chat --resume <sessionId> "继续"  # 恢复会话（新轮为独立 run）
-crw2 sessions / crw2 runs / crw2 show <id>
-crw2 continue <runId>                  # 续跑被中断的同一 run（checkpoint + 步骤日志）
-crw2 restart-from-version <runId> [--from-version <n>]   # 从版本新建 run（fresh context / parent_run_id）
-crw2 resume <runId>                    # restart-from-version 兼容别名（旧语义）
-crw2 graph --spec review-fix-loop      # 导出 mermaid
-crw2 config test | config set ... | config import
-crw2 eval [--json] [--fixture <id>]    # 确定性工作流端到端评测（不联网）
-crw2 uninstall                         # 分级确认卸载（数据目录/工作区护栏）
-crw2 serve                             # 本地 Web 服务
+# Git Bash / macOS / Linux
+export CRW2_DEEPSEEK_API_KEY="sk-你的密钥"
+export CRW2_MODEL="deepseek-flash"      # 可选，默认 deepseek-flash
 ```
 
-退出码：`run`/`continue`/`restart-from-version`（`resume`）0 干净、1 达限仍有阻塞、2 运行错误；`chat` 0/1/2 由最后一轮决定（无轮次为 0）；`review` 0/1/2，**仅 `--json` 模式且存在【严重】时退出 1**；`config test` 0/1/2；`graph` 0/2；`show` 0/2（记录缺失/损坏/取消=2，主记录损坏时从日志/产物降级展示并标注）；`runs`/`sessions` 记录读取恒 0（参数/用法错误=2）；`uninstall` 0/2；`eval` 0/1/2。
+```powershell
+# PowerShell
+$env:CRW2_DEEPSEEK_API_KEY = "sk-你的密钥"
+$env:CRW2_MODEL = "deepseek-flash"      # 可选
+```
+
+其他供应商使用 `CRW2_<PROVIDER>_API_KEY`（如 `CRW2_OPENAI_API_KEY`、`CRW2_MOONSHOT_API_KEY`），可用 `CRW2_BASE_URL` 覆盖地址。
+
+**方式 B（`~/.crw2/models.json`，完整最小样例）**：
+
+```json
+{
+  "default": "DeepSeek/deepseek-flash",
+  "providers": [
+    {
+      "name": "DeepSeek",
+      "base_url": "https://api.deepseek.com",
+      "api_key": "sk-你的密钥",
+      "models": ["deepseek-flash", "deepseek-v4-pro"]
+    }
+  ]
+}
+```
+
+Windows 放在 `%USERPROFILE%\.crw2\models.json`，Git Bash / macOS / Linux 放在 `~/.crw2/models.json`；设置 `CRW2_HOME` 可改用其他数据目录（如 `CRW2_HOME=/tmp/crw2-demo`）。`api_key` 可省略并改由环境变量提供；旧版 `~/.crw` 的 models/settings 可用 `pnpm crw2 config import` 幂等导入。
+
+> **API key 只能经环境变量、`models.json` 或 `config import` 提供**。Web 设置页可修改默认 `modelRef`、思考挡位、轮次、权限、`--no-exec`/并行审查/严重模式默认值、上下文预算，并点击“测试模型连通性”，但**不提供供应商/API key 输入**。
+
+### 3. 连通性自检
+
+```bash
+pnpm crw2 config test
+```
+
+预期退出码 `0`，输出类似：
+
+```text
+配置自检正常（modelRef=default）：模型连通性正常
+```
+
+失败时退出码 `1`（网络/鉴权失败）或 `2`（配置错误，如缺少 key、models.json 无效）。
+
+### 4. 运行第一个真实任务
+
+```bash
+pnpm crw2 run "写一个命令行四则运算计算器，除数为 0 时报错提示"
+```
+
+流式输出事件（`[seq] node.completed ...`），结束打印摘要（耗时与模型输出因供应商而异）：
+
+```text
+运行 r-20261229-xxxx 结束：completed
+阻塞 findings：0
+版本：code_v1
+运行目录：C:\Users\<you>\.crw2\runs\r-20261229-xxxx
+```
+
+退出码：`0` 完成且无阻塞；`1` 达限仍有阻塞；`2` 运行/配置错误。打开运行目录可看到：
+
+```text
+run.json                       # 状态、usage、缓存、预算、错误
+state.json                     # 共享 workflow state（含 review_result/fixes）
+spec.json                      # 不可变 Spec 快照
+log.jsonl                      # 事件流
+worklogs/<execKey>/<attempt>.jsonl
+workspace/code_v1/             # 版本文件 + manifest.json（含每文件 sha256）
+workspace/code_v1/manifest.json
+```
+
+如需导出最终版本与报告：加 `--out ./out`，会成对生成 `out/code_final/` 与 `out/report.md`（重名自动 `_2`/`_3`）。
+
+### 5. 跑确定性评测与导出工作流图
+
+```bash
+pnpm crw2 eval
+```
+
+预期末尾出现 `3 / 3 通过`（`contract-retry`、`existing-code-fix`、`review-fix-loop`，全程使用 fake port + 脚本化模型，不联网）。
+
+```bash
+pnpm crw2 graph --spec review-fix-loop
+```
+
+预期输出 `flowchart TD` 开头的 mermaid 图（含 `specHash` 与 reducer 注释），退出码 `0`。
+
+## 工作流图（mermaid）
+
+以下是 `pnpm crw2 graph --spec review-fix-loop` / `--spec parallel-review` 导出的核心结构（省略 reducer 注释）。
+
+**`review-fix-loop`（默认模板）**：
+
+```mermaid
+flowchart TD
+  __start__(["START"]) --> start
+  start{"start<br/>gate · state.input_kind === 'existing'"}
+  encode["encode<br/>agent · encoder"]
+  ingest[["ingest<br/>tool · copy_version"]]
+  review["review<br/>agent · reviewer"]
+  gate{"gate<br/>gate · needs_fix"}
+  fix["fix<br/>agent · fixer"]
+  start -->|"state.input_kind !== 'existing'"| encode
+  start -->|"state.input_kind === 'existing'"| ingest
+  encode -->|"编码完成"| review
+  ingest -->|"摄入完成"| review
+  review -->|"审查完成"| gate
+  gate -->|"needs_fix"| fix
+  gate -->|"state.roundsMode === 'exact' && state.fixRounds < state.maxIterations"| fix
+  fix -->|"修复后复审"| review
+  __end__(["END"])
+```
+
+**`parallel-review`（`--parallel-review`）**：
+
+```mermaid
+flowchart TD
+  __start__(["START"]) --> prepare
+  prepare{"prepare<br/>gate · always"}
+  review_correctness["review_correctness<br/>agent · reviewer"]
+  review_security["review_security<br/>agent · reviewer"]
+  merge_reviews{{"merge_reviews<br/>merge · findings"}}
+  gate{"gate<br/>gate · needs_fix"}
+  fix["fix<br/>agent · fixer"]
+  prepare --> review_correctness
+  prepare --> review_security
+  review_correctness --> merge_reviews
+  review_security --> merge_reviews
+  merge_reviews --> gate
+  gate -->|"needs_fix"| fix
+  gate -->|"state.roundsMode === 'exact' && state.fixRounds < state.maxIterations"| fix
+  fix --> review_correctness
+  fix --> review_security
+  __end__(["END"])
+```
+
+数据流与调用栈详见 [docs/Design.md](docs/Design.md)（§3.2 运行拓扑、§5 编译器、§8 上下文、§10 记录）。
+
+![Web 运行详情页（工作流图、节点面板、findings/fixes、版本 diff）](docs/images/run-detail.png)
+
+## Web 使用
+
+1. 启动服务并自动打开浏览器：
+
+   ```bash
+   pnpm crw2                     # 等价于 pnpm crw2 serve
+   # 不自动打开浏览器 / 指定端口：
+   pnpm crw2 serve --no-open --port 4517
+   ```
+
+   终端会打印 `crw2 服务已启动：http://127.0.0.1:<port>/?token=<一次性 token>`。页面用 token 换取 HttpOnly cookie；token 会立即从地址栏移除。
+
+2. **设置页**：确认默认模型（`modelRef`，留空使用环境变量/默认模型）、思考挡位、默认/上限轮次、权限模式、`--no-exec`/并行审查/仅严重等默认值；可点“测试模型连通性”和“导入旧 ~/.crw 配置”。API key 不在此页，按上一节方式配置。
+3. **运行记录页**：选择工作流（`review-fix-loop` / `parallel-review` / 自定义模板）与需求/文件启动运行；点进运行详情：
+   - **工作流图**：实时节点状态与当前执行节点；
+   - **时间线 / 节点**：输入/输出、工具调用、usage 与缓存命中、错误/重试、上下文纪元；
+   - **findings / fixes**：按严重级别筛选；
+   - **版本**：查看 `code_v1` → `code_v2` diff 与文件内容；
+   - **报告**：查看/下载 Markdown 或 JSON 报告；
+   - **操作**：`continue`（续跑中断运行）、`restart`（从版本新建运行）、取消；
+   - **审批**：人工确认、删除文件审批（path/hash/size/reason）与高风险命令审批弹窗。
+4. **会话页**：新建会话（可绑定工作区启用项目级角色记忆），输入消息由 `orchestrator` 路由到 `code` / `review` / `review_fix` / `ask`；每轮生成独立运行记录，跨轮版本连续；可恢复历史会话。
+5. **工作流与补丁页**：查看内置/自定义 Spec、mermaid、修订历史；提交 JSON Patch 提案并审批/拒绝。
+6. **角色记忆页**：按角色/作用域查看条目、搜索、追加 `correct` 编辑、触发整理、回滚整理批次。
+
+安全边界：服务只绑定 `127.0.0.1`；所有 `/api/*` 需要 cookie（或 `Authorization: Bearer <token>`）；静态资源带严格 CSP；默认非交互 CLI 的所有审批请求 fail-closed 拒绝并记录原因。
+
+## CLI 使用示例
+
+```bash
+pnpm crw2 run "写一个命令行四则运算计算器，除数为 0 时报错提示"
+pnpm crw2 run -f path/to/source.py
+pnpm crw2 run "需求…" --max-iter 2 --rounds-mode exact --parallel-review --out ./out --no-stream
+pnpm crw2 run "需求…" --no-exec --permission-mode ask --thinking high --model <name> --provider <provider>
+pnpm crw2 review src/                       # 整项目一次会话审查
+pnpm crw2 review a.py --json                # 内联快审 + 结构化输出（严重才退出 1）
+pnpm crw2 review a.py b.py --per-file -o r.md
+pnpm crw2 chat -f path/to/source.py         # 以既有代码开始会话
+pnpm crw2 chat --resume <sessionId> "继续"  # 恢复会话（新轮为独立 run）
+pnpm crw2 sessions / pnpm crw2 runs / pnpm crw2 show <id>
+pnpm crw2 continue <runId>                  # 续跑被中断的同一 run（checkpoint + 步骤日志）
+pnpm crw2 restart-from-version <runId> [--from-version <n>]   # 从版本新建 run（fresh context / parent_run_id）
+pnpm crw2 resume <runId>                    # restart-from-version 兼容别名（旧语义）
+pnpm crw2 graph --spec review-fix-loop      # 导出 mermaid
+pnpm crw2 config test | config set ... | config import
+pnpm crw2 eval [--json] [--fixture <id>]    # 确定性工作流端到端评测（不联网）
+pnpm crw2 uninstall                         # 分级确认卸载（数据目录/工作区护栏）
+pnpm crw2 serve                             # 本地 Web 服务
+```
+
+退出码：`run`/`continue`/`restart-from-version`（`resume`）`0` 干净、`1` 达限仍有阻塞、`2` 运行错误；`chat` `0/1/2` 由最后一轮决定（无轮次为 `0`）；`review` `0/1/2`，**仅 `--json` 模式且存在【严重】时退出 `1`**；`config test` `0/1/2`；`graph` `0/2`；`show` `0/2`（记录缺失/损坏/取消=`2`，主记录损坏时从日志/产物降级展示并标注）；`runs`/`sessions` 记录读取恒 `0`（参数/用法错误=`2`）；`uninstall` `0/2`；`eval` `0/1/2`。
 
 `--out <dir>` 成对复制最终版本（`<out>/code_final/` 含 `manifest.json`）与 `report.md`，重名成对加 `_2`/`_3`；导出失败仅 stderr 警示，不改变 run 退出码；无版本产物时提示跳过。`--no-stream` 关闭增量渲染。续跑继承：`severe-only`（与父取或）、轮次设置与 `--parallel-review` 继承，`--no-exec` 不继承。非交互审批一律 fail-closed 拒绝并记录原因。
 
-`uninstall` 依次确认并清理：程序/垫片 → 用户 PATH 条目 → `env-vars.json` 登记的 `CRW2_*` 环境变量 → 数据目录；确认前零删除；护栏拒绝文件系统根、Git 仓库、用户主目录、当前目录上级、符号链接/联接点，以及与任何已登记工作区互相包含的数据目录；永不触碰工作区；仅交互式终端，不提供 `--yes`；退出码 0 完成/取消、2 存在未完成清理或护栏拒绝。
+`uninstall` 依次确认并清理：程序/垫片 → 用户 PATH 条目 → `env-vars.json` 登记的 `CRW2_*` 环境变量 → 数据目录；确认前零删除；护栏拒绝文件系统根、Git 仓库、用户主目录、当前目录上级、符号链接/联接点，以及与任何已登记工作区互相包含的数据目录；永不触碰工作区；仅交互式终端，不提供 `--yes`；退出码 `0` 完成/取消、`2` 存在未完成清理或护栏拒绝。
 
 ## 评测（eval）
 
-`eval/cases/*.json` 是声明式端到端用例（工作流 + 输入/种子文件 + 脚本化模型步骤 + 断言），`crw2 eval` 使用 fake `CoreRuntimePort` 与 `ScriptedChatModel` 在隔离临时目录运行（不发起网络请求），断言：
+`eval/cases/*.json` 是声明式端到端用例（工作流 + 输入/种子文件 + 脚本化模型步骤 + 断言），`pnpm crw2 eval` 使用 fake `CoreRuntimePort` 与 `ScriptedChatModel` 在隔离临时目录运行（不发起网络请求），断言：
 
 - **产物**：版本列表、manifest/指纹一致性、版本内文件存在/内容包含/排除；
 - **契约**：`review_result` / `fix_result` 契约校验、终态状态/state 子集、findings/fixes 数量；
 - **轨迹约束**：模型调用次数上下限、必需/允许/禁用工具、工具事件数、节点工作日志数、单次执行最大尝试数、相邻重复请求检测、拒绝审批决策数；
 - **成本与缓存**：模型调用次数、输入/输出/缓存 token、缓存命中率上下限。
 
-报告支持 Markdown（默认）与 JSON（`--json`），也可 `-o` 写文件。仓库内置 3 个用例：`review-fix-loop`、`existing-code-fix`、`contract-retry`。
+报告支持 Markdown（默认）与 JSON（`--json`），也可用 `-o` 写文件。仓库内置 3 个用例：`review-fix-loop`、`existing-code-fix`、`contract-retry`。
 
 ## 配置与数据
 
 - 数据目录：`CRW2_HOME` 或 `~/.crw2/`（`models.json`、`settings.json`、`env-vars.json`、`workspaces.json`、`runs/`、`sessions/`、`memory/`、`workflows/`、`db.sqlite`）
 - 环境变量：`CRW2_HOME`、`CRW2_<PROVIDER>_API_KEY`、`CRW2_MODEL`、`CRW2_BASE_URL`、`CRW2_EXEC_TIMEOUT`、`CRW2_MAX_CONTEXT_TOKENS` 等
+- 运行目录（`runs/<runId>/`）：`run.json`、`state.json`、`spec.json`、`log.jsonl`、`worklogs/<executionKey>/<attemptKey>.jsonl`、`workspace/code_vN/` + `manifest.json`、`.staging/<executionKey>/<attemptKey>/`（尝试期间临时存在）
 - 设置语义：Web 设置页与 CLI 参数共用同一套校验（思考挡位、轮次、权限模式、模型/供应商）。轮次约束：配置 `rounds: {default, limit}` 满足 `0 ≤ default ≤ limit ≤ 20`；CLI `--max-iter` 0–10；消息提取值夹取 10 并标注；违规报错不静默夹取
 - `thinking`/`modelRef`/`disableExec`/`memory.enabled` 已接入运行路径；`permissionMode`（角色未显式声明权限时的回退）、`compaction.threshold`（节点未设置阈值时的回退）、`command.timeoutMs`（`run_command` 未传超时时的回退）也作为默认值接入运行路径；Spec/节点/CLI 显式值优先
-- 旧版导入：仅 `~/.crw` 的 models/settings 配置经 `crw2 config import` 幂等导入（冲突保留目标值并列出、不复制旧目录）；旧 `runs/`/`sessions/` schema 不兼容，不导入（Won't）
+- 旧版导入：仅 `~/.crw` 的 models/settings 配置经 `pnpm crw2 config import` 幂等导入（冲突保留目标值并列出、不复制旧目录）；旧 `runs/`/`sessions/` schema 不兼容，不导入（Won't）
 - API key 只存在于用户侧配置/环境变量与进程内存；仓库内不得出现真实密钥，日志/错误文本掩码 `sk-*`
+
+## 常见问题（FAQ）
+
+- **`pnpm crw2 config test` 报“未配置可用模型或 API key”**：未设置 `CRW2_DEEPSEEK_API_KEY`（或对应供应商变量），或 `models.json` 里没有可用 `api_key`/环境变量；按“快速开始”第 2 步配置后重试。
+- **报 `unknown_provider` / `unknown_model`**：`models.json` 的 `default` 必须是 `Provider/model` 且供应商/模型在该文件 `providers` 中声明；环境变量模式下模型名需匹配内置预设或设置 `CRW2_MODEL`。
+- **Windows PowerShell 环境变量不持久**：`$env:...` 只影响当前窗口；可写入 `models.json` 或用户环境变量。
+- **`crw2` 命令找不到**：未全局链接时请用 `pnpm crw2 ...`；或执行 `pnpm --filter @crw2/cli link --global`。
+- **端口被占用 / 浏览器没弹窗**：`pnpm crw2 serve --port <n>` 指定端口；`--no-open` 不自动打开，手动访问终端打印的带 token URL。
+- **Web 里没有 API key 输入框**：按设计 key 只在环境变量/`models.json`；Web 设置页可改默认模型与运行参数并测试连通性。旧配置可点“导入旧 ~/.crw 配置”。
+- **`pnpm crw2 run` 为什么有时出现 `node.retried` / 审批拒绝？** 契约校验严格，模型首次输出不合契约会附错误清单重试一次（失败尝试标 `abandoned`）；`ask` 权限下高风险命令在非交互 CLI 会被 fail-closed 拒绝并记录原因——需要自动执行可用 `--permission-mode auto/full`，不需要命令执行用 `--no-exec`（ reviewer 等角色工具集也可由 Spec 裁剪）。
+- **`review` 整项目为何提示文件过多**：整项目模式受版本种子限额（20 文件 / 单文件 256 KiB / 总量 1 MiB）；可用 `--per-file` 逐文件隔离审查（不限制文件数/总量，仍限单文件 256 KiB 与最多 2000 个工作流）。
+- **`continue` 后为什么仍是 `interrupted`**：存在待定审批时 `continue` 不消费审批，保持 `interrupted`；请在 Web 或交互模式处理审批。非交互 CLI 审批一律 fail-closed 拒绝。
+- **角色记忆为什么单次 `run` 不生效**：角色记忆需要作用域（会话/项目）；最简 standalone `run` 没有会话或工作区绑定时不会写入项目记忆，使用 Web 会话绑定工作区或 `chat` 即可启用。
+- **Windows 路径/换行问题**：仓库使用 `.gitattributes` 统一 LF；运行目录路径会出现在 `show` 输出中，请使用引号包裹含空格的路径。
 
 ## 限制
 
@@ -120,14 +368,14 @@ crw2 serve                             # 本地 Web 服务
 - 不支持多用户/远程部署/拖拽式工作流编辑器（v1）/PDF/图片/向量记忆
 - 不导入旧版 runs/sessions（schema 不兼容）；仅 models/settings 配置幂等导入
 - CLI `continue` 遇待定审批保持 `interrupted`（不消费审批；需在 Web/交互模式处理审批）；非交互审批 fail-closed 拒绝
-- `crw2 review` 整项目模式受版本种子限额约束（20 文件 / 单文件 256 KiB / 总量 1 MiB）；`--per-file` 逐文件隔离审查不受批量文件数/总量上限约束（仍受单文件 256 KiB 与最多 2000 个工作流限制）
+- `pnpm crw2 review` 整项目模式受版本种子限额约束（20 文件 / 单文件 256 KiB / 总量 1 MiB）；`--per-file` 逐文件隔离审查不受批量文件数/总量上限约束（仍受单文件 256 KiB 与最多 2000 个工作流限制）
 - Web `continue`/`restart` HTTP 请求同步等待运行终态；`/api/reviews` 上限 200 无分页；SSE `message.delta/completed` 未由工作流层发出
-- `crw2 uninstall` 仅交互式终端；POSIX 下只清理 crw2 托管配置块中的 PATH/环境变量条目，托管块外条目需手动处理
+- `pnpm crw2 uninstall` 仅交互式终端；POSIX 下只清理 crw2 托管配置块中的 PATH/环境变量条目，托管块外条目需手动处理
 - 工作流行为依赖模型能力；审查结论仅供参考，不能替代人工评审
 
 ## 开发
 
-当前状态：**M0–M6 全部完成**（vendor 同步 `code-review-agent2` M6 `e88f212`，122 文件；真实 core 适配器 + CLI + eval + uninstall + 文档/评测收尾）。
+当前状态：**M0–M6 全部完成**（v0.1.0；vendor 同步 `code-review-agent2` M6 `e88f212`，122 文件；真实 core 适配器 + CLI + eval + uninstall + 文档/评测收尾）。
 
 ```bash
 pnpm install --frozen-lockfile
@@ -151,3 +399,4 @@ node scripts/sync-agent-core.mjs --from ../code-review-agent2 --ref <commit>  # 
 - [x] M4 会话与编排器（含动态计划/补丁/续跑拆分）
 - [x] M5 服务端与 Web
 - [x] M6 CLI、评测与收尾（含旧版 parity/uninstall/真实 core 适配）
+```

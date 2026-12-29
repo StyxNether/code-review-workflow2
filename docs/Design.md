@@ -1,8 +1,32 @@
 # Design.md — code-review-workflow2（`crw2`）
 
-> 本文描述目标形态与实现契约。交付文档为 `README.md` 与本文；`AGENTS.md` 与 `docs/PROGRESS.md` 为本地开发辅助文档（不入库）。
+> 本文描述**已实现**的架构与契约（M0–M6 全部交付）。交付文档为 `README.md` 与本文；`AGENTS.md` 与 `docs/PROGRESS.md` 为本地开发辅助文档（不随仓库分发）。
+>
+> 名词约定：**H1** = 项目 1 `code-review-agent2`（提供 `@cra2/core` / `@cra2/protocol`，本仓库只读 vendoring）；**H2** = 本项目 `code-review-workflow2`（`crw2`）。
 
 平台环境：Windows + Git Bash（兼容 PowerShell / CMD）；Node.js ≥24，pnpm workspace。
+
+## 目录
+
+1. [概述与目标](#1-概述与目标)
+2. [范围](#2-范围)
+3. [总体架构](#3-总体架构)
+4. [核心概念](#4-核心概念)
+5. [工作流 Spec 与编译器](#5-工作流-spec-与编译器)
+6. [契约与验证](#6-契约与验证)
+7. [记忆系统（按角色）](#7-记忆系统按角色)
+8. [节点上下文与缓存（按节点）](#8-节点上下文与缓存按节点)
+9. [与 H1 的复用与 vendoring 契约](#9-与-h1-的复用与-vendoring-契约)
+10. [运行记录、产物与审计](#10-运行记录产物与审计)
+11. [会话与编排器](#11-会话与编排器)
+12. [服务端、协议与 Web](#12-服务端协议与-web)
+13. [CLI](#13-cli)
+14. [配置与数据目录](#14-配置与数据目录)
+15. [测试与评测](#15-测试与评测)
+16. [关键决策记录（ADR）](#16-关键决策记录adr)
+17. [风险与限制](#17-风险与限制)
+18. [里程碑（H2）](#18-里程碑h2)
+19. [与 H1 的接口边界（摘要）](#19-与-h1-的接口边界摘要)
 
 ## 1. 概述与目标
 
@@ -127,7 +151,40 @@ Browser SPA ──HTTP/SSE──▶ Hono server (127.0.0.1, token/cookie auth)
                                    ├─ DurableExecutor（write-ahead / step journal / idempotent approvals / staging commit / budget ledger）
                                    ├─ NodeContextStore（contextKey / executionKey / attemptKey; epochs / compaction）
                                    ├─ RoleMemoryService（events.jsonl canonical + SQLite FTS projection）
-                                   └─ RecordWriter（run.json / log.jsonl / WorkLogRecord / report.md）
+                                   └─ RecordWriter（run.json / state.json / log.jsonl / WorkLogRecord）
+```
+
+请求/数据流（一次 agent 节点的真实调用链）：
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor User as 用户 / Web / CLI
+  participant Server as Hono Server / CLI runtime
+  participant Spec as Spec(Zod) + Compiler
+  participant Engine as StateGraph Engine
+  participant Node as NodeRuntime(agent)
+  participant Durable as DurableExecutor
+  participant Port as CoreRuntimePort v1
+  participant Core as vendor TaskRuntime(H1)
+  participant Store as SQLite + 磁盘产物
+
+  User->>Server: 需求 / 既有代码 / 会话消息
+  Server->>Spec: validateWorkflowSpec → specHash → compile
+  Spec-->>Engine: LangGraph StateGraph + mermaid
+  Engine->>Node: 执行节点（contextKey/executionKey/attemptKey）
+  Node->>Durable: write-ahead attempt/step intent
+  Node->>Node: 组装节点上下文（system + committed 历史 + 状态/记忆尾部）
+  Node->>Port: runTask(systemPrompt, tools, history, task, approvals, budget)
+  Port->>Core: createTaskRuntime().runTask(...)
+  Core->>Core: LLM 调用 + 工具循环（权限/审批/预算）
+  Core-->>Port: text + messages + toolEvents + usage
+  Port-->>Node: 规范化结果（usage/缓存/审批/工具事件）
+  Node->>Durable: step_journal 幂等落账 + 预算结算
+  Node->>Node: 解析契约 JSON（失败附错误清单重试一次，标 abandoned）
+  Node->>Store: 提交 staging → 原子 code_vN + manifest / state.json / WorkLogRecord
+  Engine->>Store: run.json / log.jsonl / events（SQLite 权威）
+  Server-->>User: SSE 事件 + 报告/图/diff + 审批弹窗
 ```
 
 ## 4. 核心概念
@@ -523,7 +580,7 @@ candidates (LLM/事件产生，schema 受限)
 - **同步路径**：`scripts/sync-agent-core.mjs --from <path-or-git-url> --ref <commit/tag>`：复制 `packages/core/src` + `packages/protocol/src`（及 `package.json`/tsconfig 适配文件与运行时依赖清单）到 `vendor/agent-core`、`vendor/agent-protocol`，写 `VENDOR.json`；`verify-vendor.mjs` 在 CI/测试中校验哈希与依赖方向（详见 §9.3）。
 - **必要适配**：仅允许在 `vendor/` 外层做薄适配（`CoreRuntimePort` 适配、类型重导出/路径别名），不得修改 vendor 源码；确需改动时先改 H1 core 并发版，再同步。同步后 H2 跑 `pnpm -r typecheck && pnpm -r test` 全量回归。
 - **H2 使用的 core 能力**（经 `CoreRuntimePort v1`）：配置/LLM/工具注册表与权限引擎/上下文助手/usage 解析/通用 SQLite 与项目/用户记忆基础/单任务 `TaskRuntime`；角色记忆语义与节点上下文存储由 H2 实现（不使用 H1 项目/用户 `MemoryStore` 冒充角色记忆）。
-- **文档**：H2 README/Design 明示“复用项目 1 的 Agent 核心作为工作流节点执行引擎”，源码在 `vendor/agent-core` 可直接审阅，避免评审误判为缺失或抄袭。
+- **文档**：H2 README/Design 明示“复用项目 1 的 Agent 核心作为工作流节点执行引擎”，源码在 `vendor/agent-core` 可直接审阅。
 
 ### 9.1 `CoreRuntimePort v1` 契约
 
@@ -614,17 +671,16 @@ interface TaskResult {
 
 ```
 runs/r-YYYYMMDD-xxxx/
-  run.json              # 输入、状态、Spec 快照引用/哈希、模型、时间、usage 汇总、预算、错误
+  run.json              # 输入、状态、Spec 快照引用/哈希、模型、时间、usage/缓存汇总、预算、错误
+  state.json            # 终态 WorkflowState 快照（含 review_result、fixes、版本引用等）
   log.jsonl             # 事件流（node.start/end、tool、usage、retry、error、interrupt、memory、approval…）
   spec.json             # 本次运行的不可变 Spec 快照（含 specHash、修订来源）
   worklogs/<executionKey>/<attemptKey>.jsonl   # 每个 attempt 的不可变 WorkLogRecord（JSONL 投影）
-  report.md             # 人类可读报告（结论、时间线、逐轮 findings、fixes、版本、用量、缓存命中）
   workspace/code_vN/    # 版本快照 + manifest.json（旧版本只读）
-  .staging/<executionKey>/<attemptKey>/        # 尝试暂存写根（提交后清理）
-  reviews/review_N.json（及 correctness/security）
-  fixes/fixes_N.json
+  .staging/<executionKey>/<attemptKey>/        # 尝试暂存写根（临时；提交/失败后清理，崩溃残留由启动对账器清理）
 ```
 
+- **按需生成的报告**：运行目录默认不写 `report.md`；`crw2 --out <dir>` 导出成对 `code_final/` + `report.md`，Web/API 通过 `GET /api/runs/:id/report`（`packages/server/src/report.ts`）即时构建 Markdown 或 JSON 报告。逐轮 `review_result` / `fixes` 保存在 `state.json`、各节点 `WorkLogRecord` 与由它们生成的报告中，不单独落 `reviews/`、`fixes/` 文件。
 - 会话：`~/.crw2/sessions/<sid>/` 含 `session.json`、`session.md`、`rounds/round-<i>/`（与 run 同构）、角色记忆引用；跨轮版本号连续。
 - 大文本/完整工具输出/快照放 artifacts 文件，SQLite 只存索引/路径/摘要；所有 JSON 写入原子（临时 + rename），runId/sessionId 使用白名单格式；损坏记录读取时降级展示并标注“记录损坏”，不崩溃。
 
@@ -760,8 +816,8 @@ type EventType =
   - 首页/会话：会话列表、新建会话（选工作区/模式/模型/轮次）、对话式编排输出、每轮工作流进度卡片；
   - 运行详情：实时工作流图（节点状态/边/当前节点/循环计数/预算）、计划/决策/拒绝记录、时间线（含工作日志摘要）、节点面板（输入/输出/工具调用/usage & 缓存/错误/重试/上下文纪元）、findings/fixes 筛选、版本目录与 diff 查看、报告导出、`continue`/`restart`/取消；
   - 运行/会话历史与搜索；工作流模板/规格查看与校验（mermaid + JSON）、Spec 修订历史、补丁 diff 与批准/拒绝；
-  - 角色记忆页（按角色/作用域分组、搜索、来源、有效期、编辑追加 `correct` 事件/删除/整理/回滚）；
-  - 设置（供应商/模型/思考/默认轮次/权限/禁用执行/数据目录/导入旧 `~/.crw`）；
+  - 角色记忆页（按角色/作用域分组、搜索、来源、有效期、编辑追加 `correct` 事件、触发整理、回滚整理批次；不提供物理删除条目）；
+  - 设置（默认模型 `modelRef`/思考挡位/默认轮次/权限模式/禁用执行等价选项/并行审查/仅严重模式/上下文预算、模型连通性测试、工作区管理、导入旧 `~/.crw` 配置；供应商与 API key 只经环境变量或 `~/.crw2/models.json` 配置，设置页不提供 key 输入）；
   - 审批弹窗（删除/人工确认/高风险命令）：目的、预览、允许/拒绝/理由/续跑。
 - 流式渲染：节点输出可按节点隔离流式展示；代码/JSON 默认折叠为形状摘要，点击展开。
 
@@ -859,7 +915,7 @@ type EventType =
 
 ## 18. 里程碑（H2）
 
-> 当前状态：**M0–M6 全部已完成**（M6 实现 commit 见 `docs/PROGRESS.md`；各里程碑实现 commit：M0 `1914233`、M1 `f76618a`、M2 `50af104`、M3 `6adbc5b`、M4 `e32f84e`、M5 `5c43759`；vendor 已同步至 H1 M6 commit `e88f212`，122 个文件、`patches: []`；验收记录与耗时表见 `docs/PROGRESS.md`）。M5 交付物：本地 Hono 服务端（127.0.0.1 随机端口、一次性 token→HttpOnly/SameSite=Strict cookie、Host/Origin 校验、严格 CSP、静态托管）、REST API（bootstrap/config/workspaces/runs/sessions/workflows patches/memory/approvals/reviews/usage，统一错误信封与脱敏）、版本化 SSE、React 19 + Vite SPA（会话编排/运行详情/计划/审批含删除/版本 diff/报告导出/续跑/记录搜索/Spec 修订与补丁审批/角色记忆/设置、安全 Markdown 与折叠 JSON）、共享设置校验与旧配置幂等导入、Playwright 关键路径。M6 交付物：`crw2` CLI 全命令（serve/run/chat/review/runs/sessions/show/continue/restart-from-version/resume/graph/config/eval/uninstall/--version）与旧版 parity（`--out` 成对 `code_final`+`report`/`_2`/`_3` 且失败不改退出码、`--no-stream`、`--no-exec`、`--parallel-review`、`--rounds-mode`、`--severe-only`、`--thinking/--model/--provider`、`--workflow/--spec`、chat `-f`/`--resume` 互斥且无并行审查/`--out`、review 形态选择与 `--json`+严重才退 1、`show` 降级退 2、`runs/sessions` 记录读取恒 0、30 分钟陈旧 running 标注、续跑继承规则、非交互审批 fail-closed）、真实 core 适配器与跨仓库契约测试、`eval/cases` 3 个端到端用例与 JSON/Markdown 报告、`uninstall` 分级确认（程序/垫片→PATH→登记环境变量→数据目录）与数据目录/工作区护栏、文档与 M0 状态对齐。
+> 当前状态：**M0–M6 全部已完成**（各里程碑实现 commit：M0 `1914233`、M1 `f76618a`、M2 `50af104`、M3 `6adbc5b`、M4 `e32f84e`、M5 `5c43759`、M6 `979ed58`；M6 文档状态 commit `ae86232`；vendor 已同步至 H1 M6 commit `e88f212`，122 个文件、`patches: []`；验收记录与耗时表见本地开发文档 `docs/PROGRESS.md`，不随仓库分发）。M5 交付物：本地 Hono 服务端（127.0.0.1 随机端口、一次性 token→HttpOnly/SameSite=Strict cookie、Host/Origin 校验、严格 CSP、静态托管）、REST API（bootstrap/config/workspaces/runs/sessions/workflows patches/memory/approvals/reviews/usage，统一错误信封与脱敏）、版本化 SSE、React 19 + Vite SPA（会话编排/运行详情/计划/审批含删除/版本 diff/报告导出/续跑/记录搜索/Spec 修订与补丁审批/角色记忆/设置、安全 Markdown 与折叠 JSON）、共享设置校验与旧配置幂等导入、Playwright 关键路径。M6 交付物：`crw2` CLI 全命令（serve/run/chat/review/runs/sessions/show/continue/restart-from-version/resume/graph/config/eval/uninstall/--version）与旧版 parity（`--out` 成对 `code_final`+`report`/`_2`/`_3` 且失败不改退出码、`--no-stream`、`--no-exec`、`--parallel-review`、`--rounds-mode`、`--severe-only`、`--thinking/--model/--provider`、`--workflow/--spec`、chat `-f`/`--resume` 互斥且无并行审查/`--out`、review 形态选择与 `--json`+严重才退 1、`show` 降级退 2、`runs/sessions` 记录读取恒 0、30 分钟陈旧 running 标注、续跑继承规则、非交互审批 fail-closed）、真实 core 适配器与跨仓库契约测试、`eval/cases` 3 个端到端用例与 JSON/Markdown 报告、`uninstall` 分级确认（程序/垫片→PATH→登记环境变量→数据目录）与数据目录/工作区护栏、文档与 M0 状态对齐。
 
 | 里程碑 | 内容 | 验收 |
 |--------|------|------|
@@ -871,7 +927,7 @@ type EventType =
 | M5（已完成） | 服务端 + Web：Hono server（认证 token→cookie、Origin/CSP、静态托管）；API/SSE 按 M1 DTO 实现（`Last-Event-ID`/`after` 重放、错误信封、cancel/continue/restart、approval decision、`/api/workflows/:id/patches`）；Web 页面：会话/运行详情（图/计划/时间线/节点/用量/缓存/错误/版本 diff/报告）、findings/fixes、记忆（编辑追加 correct）、设置、审批（含删除）、Spec 修订/补丁 diff 与审批、续跑/取消 | 契约测试（SSE 重放/认证/审批/续跑）；Playwright 关键路径（假模型注入）；无 XSS/CSP 配置检查 |
 | M6（已完成） | CLI + 评测 + 收尾：`crw2` 全部子命令（serve/run/chat/review/runs/sessions/show/continue/restart-from-version/resume/graph/config/eval/uninstall/--version）；旧版 parity 全部项（`--out` 成对编号/失败不改退出码、`--no-stream`、续跑继承、30 分钟陈旧标注、show 降级退 2、chat `-f/--resume`、review 形态/退出码、config rounds 校验、会话排除并行审查、uninstall 分层确认与数据目录/工作区护栏、旧 models/settings 幂等导入且不导入 runs/sessions）；真实 core 同步（H1 M6 `e88f212`）与适配器；`eval/cases` 3 用例与 JSON/Markdown 报告；文档与 M0 状态对齐；干净安装/构建演练；vendor 来源/同步核对 | 全量回归（typecheck/lint/test/build/verify:vendor）；CLI parity 测试；eval 报告；README/Design 对齐；无密钥/隐私 grep；门禁全绿后本地 commit 并 push `origin` |
 
-（M1–M6 详细起始提示词存放在本地 `docs/PROGRESS.md`；H1 每完成一个里程碑后同步 vendor。）
+（M1–M6 详细起始提示词与验收记录存放在本地开发文档 `docs/PROGRESS.md`，不随仓库分发；H1 每完成一个里程碑后同步 vendor。）
 
 ## 19. 与 H1 的接口边界（摘要）
 
