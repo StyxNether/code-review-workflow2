@@ -25,7 +25,7 @@ import {
 } from '../http.js';
 
 const APP_NAME = 'code-review-workflow2';
-const APP_VERSION = '0.0.0';
+const APP_VERSION = '0.1.0';
 
 function dataDirLabel(appHome: string): string {
   const home = os.homedir();

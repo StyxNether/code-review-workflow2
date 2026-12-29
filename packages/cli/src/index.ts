@@ -14,7 +14,7 @@ import { runUninstallCommand } from './commands/uninstall.js';
 import { sanitizeCliText } from './commands/shared.js';
 
 export const CLI_PACKAGE_NAME = '@crw2/cli' as const;
-export const CLI_VERSION = '0.0.0' as const;
+export const CLI_VERSION = '0.1.0' as const;
 
 export {
   createCliIo,

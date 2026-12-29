@@ -14,5 +14,7 @@ Thumbs.db
 *.log
 .vite/
 .turbo/
+.v2c/
+.video_agent/
 *.ppt
 *.pptx
