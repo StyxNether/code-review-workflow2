@@ -1,9 +1,13 @@
 import { z } from 'zod';
 import { parse as parseYaml } from 'yaml';
 import { describeConditionError, listStateReferenceRoots } from './conditions.js';
-import { getToolParamsSchema, isRegisteredTool, REGISTERED_TOOL_NAMES } from './tools.js';
 import {
-  BUILTIN_TEMPLATE_IDS,
+  DETERMINISTIC_TOOL_NODE_NAMES,
+  getToolParamsSchema,
+  isRegisteredTool,
+  REGISTERED_TOOL_NAMES,
+} from './tools.js';
+import {
   BUILTIN_TEMPLATE_META,
   type BuiltinTemplateId,
 } from './template-meta.js';
@@ -122,6 +126,7 @@ export type RoleMemorySpec = z.infer<typeof RoleMemorySpecSchema>;
 
 export const RoleSpecSchema = z.strictObject({
   id: RoleIdSchema,
+  /** Literal prompt text alias (equivalent to `prompt`; not a file reference). */
   promptRef: z.string().min(1).optional(),
   prompt: z.string().min(1).optional(),
   promptVersion: z.string().min(1).optional(),
@@ -612,15 +617,47 @@ export class WorkflowSpecError extends Error {
   }
 }
 
+/** Parses raw JSON/YAML workflow text without semantic validation. */
+export function parseWorkflowDocument(text: string, fileName = 'workflow.json'): unknown {
+  if (/\.ya?ml$/i.test(fileName)) {
+    try {
+      return parseYaml(text);
+    } catch (error) {
+      throw new WorkflowSpecError([
+        {
+          path: '(root)',
+          message: `YAML 解析失败：${error instanceof Error ? error.message : String(error)}`,
+        },
+      ]);
+    }
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch (error) {
+    throw new WorkflowSpecError([
+      {
+        path: '(root)',
+        message: `JSON 解析失败：${error instanceof Error ? error.message : String(error)}`,
+      },
+    ]);
+  }
+}
+
 /** Parses a workflow spec and throws WorkflowSpecError with readable issues when invalid. */
-export function parseWorkflowSpec(input: unknown): WorkflowSpec {
-  const result = validateWorkflowSpec(input);
+export function parseWorkflowSpec(
+  input: unknown,
+  options: WorkflowSpecValidationOptions = {},
+): WorkflowSpec {
+  const result = validateWorkflowSpec(input, options);
   if (!result.valid) throw new WorkflowSpecError(result.issues);
   return WorkflowSpecSchema.parse(input);
 }
 
 /** Parses a YAML workflow spec string into a validated WorkflowSpec. */
-export function parseWorkflowSpecYaml(yamlText: string): WorkflowSpec {
+export function parseWorkflowSpecYaml(
+  yamlText: string,
+  options: WorkflowSpecValidationOptions = {},
+): WorkflowSpec {
   let raw: unknown;
   try {
     raw = parseYaml(yamlText);
@@ -632,7 +669,7 @@ export function parseWorkflowSpecYaml(yamlText: string): WorkflowSpec {
       },
     ]);
   }
-  return parseWorkflowSpec(raw);
+  return parseWorkflowSpec(raw, options);
 }
 
 function formatIssuePath(parts: readonly PropertyKey[]): string {
@@ -830,7 +867,15 @@ function validateInitialCompatibility(type: StateValueType, initial: unknown): s
  * rules (Design §5.1/§5.3). Returns readable path-prefixed issues instead of
  * throwing; Zod shape errors and semantic errors are combined.
  */
-export function validateWorkflowSpec(input: unknown): WorkflowSpecValidationResult {
+export interface WorkflowSpecValidationOptions {
+  /** Additional registered templates (custom workflows) allowed in subworkflow / orchestration references. */
+  readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
+}
+
+export function validateWorkflowSpec(
+  input: unknown,
+  options: WorkflowSpecValidationOptions = {},
+): WorkflowSpecValidationResult {
   const parsed = WorkflowSpecSchema.safeParse(input);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((issue) => {
@@ -852,6 +897,21 @@ export function validateWorkflowSpec(input: unknown): WorkflowSpecValidationResu
   const push = (path: string, message: string): void => {
     issues.push({ path, message });
   };
+  const templateMeta: Record<
+    string,
+    { nodes: readonly { id: string; type: NodeType; role?: string }[] }
+  > = { ...BUILTIN_TEMPLATE_META };
+  for (const [templateId, template] of Object.entries(options.knownTemplates ?? {})) {
+    if (Object.hasOwn(templateMeta, templateId)) continue;
+    templateMeta[templateId] = {
+      nodes: template.nodes.map((node) => ({
+        id: node.id,
+        type: node.type,
+        ...('role' in node && typeof node.role === 'string' ? { role: node.role } : {}),
+      })),
+    };
+  }
+  const isKnownTemplate = (templateId: string): boolean => Object.hasOwn(templateMeta, templateId);
 
   // ---- roles --------------------------------------------------------------
   const declaredRoleIds = new Set<string>();
@@ -1077,6 +1137,12 @@ export function validateWorkflowSpec(input: unknown): WorkflowSpecValidationResu
             );
           }
         }
+        if (!(DETERMINISTIC_TOOL_NODE_NAMES as readonly string[]).includes(node.tool)) {
+          push(
+            `nodes[${index}].tool`,
+            `tool 节点 "${node.id}" 不支持工具 "${node.tool}"（确定性工具节点仅支持：${DETERMINISTIC_TOOL_NODE_NAMES.join(', ')}；需要该工具请改用 agent 节点）`,
+          );
+        }
       }
       if (node.tool === 'validate_contract' && isPlainJsonObject(node.config?.params)) {
         const contractName = node.config.params.contract;
@@ -1172,10 +1238,10 @@ export function validateWorkflowSpec(input: unknown): WorkflowSpecValidationResu
     }
 
     if (node.type === 'subworkflow') {
-      if (!(BUILTIN_TEMPLATE_IDS as readonly string[]).includes(node.specRef)) {
+      if (!isKnownTemplate(node.specRef)) {
         push(
           `nodes[${index}].specRef`,
-          `subworkflow 节点 "${node.id}" 引用了未注册的模板 "${node.specRef}"（已注册：${BUILTIN_TEMPLATE_IDS.join(', ')}）`,
+          `subworkflow 节点 "${node.id}" 引用了未注册的模板 "${node.specRef}"（已注册：${Object.keys(templateMeta).join(', ')}）`,
         );
       } else if (node.specRef === spec.id) {
         push(`nodes[${index}].specRef`, `subworkflow 节点 "${node.id}" 不能直接引用自身 "${spec.id}"`);
@@ -1450,7 +1516,7 @@ export function validateWorkflowSpec(input: unknown): WorkflowSpecValidationResu
     const orch = spec.orchestration;
     const seenTemplates = new Set<string>();
     orch.allowedTemplates.forEach((template, index) => {
-      if (!Object.hasOwn(BUILTIN_TEMPLATE_META, template)) {
+      if (!isKnownTemplate(template)) {
         push(
           `orchestration.allowedTemplates[${index}]`,
           `allowedTemplates 引用了未注册的模板 "${template}"`,
@@ -1490,12 +1556,7 @@ export function validateWorkflowSpec(input: unknown): WorkflowSpecValidationResu
           return;
         }
         const [templateId, nodeId] = parts as [string, string];
-        const meta = Object.hasOwn(BUILTIN_TEMPLATE_META, templateId)
-          ? (BUILTIN_TEMPLATE_META as Record<
-              string,
-              { nodes: readonly { id: string; type: NodeType; role?: string }[] }
-            >)[templateId]
-          : undefined;
+        const meta = Object.hasOwn(templateMeta, templateId) ? templateMeta[templateId] : undefined;
         if (meta === undefined) {
           push(
             `orchestration.allowedNodes[${index}].ref`,
@@ -1608,10 +1669,27 @@ export function validateWorkflowSpec(input: unknown): WorkflowSpecValidationResu
   });
 
   for (const [name, ref] of Object.entries(spec.contracts ?? {})) {
-    if (typeof ref === 'string' && ref.trim().length === 0) {
-      push(`contracts.${name}`, '契约引用不能为空白字符串');
+    if (typeof ref === 'string') {
+      if (ref.trim().length === 0) {
+        push(`contracts.${name}`, '契约引用不能为空白字符串');
+      } else if (!knownContracts.has(ref) && !(BUILTIN_CONTRACT_IDS as readonly string[]).includes(ref)) {
+        push(`contracts.${name}`, `契约 "${name}" 引用了未定义的契约 "${ref}"`);
+      }
     }
   }
+  spec.nodes.forEach((node, index) => {
+    if (
+      node.type === 'agent' &&
+      node.contract !== undefined &&
+      !(BUILTIN_CONTRACT_IDS as readonly string[]).includes(node.contract) &&
+      (node.outputs ?? []).length === 0
+    ) {
+      push(
+        `nodes[${index}].outputs`,
+        `节点 "${node.id}" 使用自定义契约 "${node.contract}" 时必须声明至少一个 output 以承接结果`,
+      );
+    }
+  });
 
   return toResult(issues);
 }

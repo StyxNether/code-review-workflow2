@@ -26,6 +26,7 @@ import {
   parseWorkflowSpec,
   resolveStateDeclarations,
   WorkflowSpecError,
+  WorkflowSpecSchema,
   type NodeSpec,
   type ResolvedStateDeclaration,
   type WorkflowSpec,
@@ -53,6 +54,8 @@ export interface CompileWorkflowOptions {
     | ((node: NodeSpec) => NodeExecutor | undefined);
   /** Fallback executor for nodes without a registered executor. */
   readonly defaultExecutor?: NodeExecutor;
+  /** Registered templates (builtins + custom) for subworkflow/orchestration validation. */
+  readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
 }
 
 export interface WorkflowInterrupt {
@@ -127,9 +130,20 @@ interface DynamicCompiledGraph {
   getState(config: Record<string, unknown>): Promise<RawSnapshot>;
 }
 
-/** Computes the deterministic SHA-256 spec hash over canonical JSON of the validated spec. */
+/** Computes the deterministic SHA-256 spec hash over canonical JSON of the spec shape. */
 export function computeSpecHash(spec: WorkflowSpec): string {
-  const normalized = parseWorkflowSpec(spec);
+  // Hash only normalizes the schema shape; cross-workflow reference checks happen at compile/validate time.
+  let normalized: WorkflowSpec;
+  try {
+    normalized = WorkflowSpecSchema.parse(spec);
+  } catch (error) {
+    throw new WorkflowSpecError([
+      {
+        path: '(root)',
+        message: `Spec 形状无效：${error instanceof Error ? error.message : String(error)}`,
+      },
+    ]);
+  }
   const digest = createHash('sha256')
     .update(canonicalJson(normalized as unknown as Record<string, unknown>))
     .digest('hex');
@@ -167,7 +181,7 @@ function nodeMermaidLine(node: NodeSpec): string {
  * Includes spec metadata comments (orchestration whitelist, state reducers).
  */
 export function exportWorkflowMermaid(specInput: WorkflowSpec, specHash?: string): string {
-  const spec = parseWorkflowSpec(specInput);
+  const spec = WorkflowSpecSchema.parse(specInput);
   const lines: string[] = [];
   lines.push(`%% crw2 workflow: ${spec.id}`);
   if (specHash !== undefined) lines.push(`%% specHash: ${specHash}`);
@@ -337,7 +351,10 @@ export function compileWorkflow(
   input: unknown,
   options: CompileWorkflowOptions = {},
 ): CompiledWorkflow {
-  const spec = parseWorkflowSpec(input);
+  const spec = parseWorkflowSpec(
+    input,
+    options.knownTemplates !== undefined ? { knownTemplates: options.knownTemplates } : {},
+  );
   const specHash = computeSpecHash(spec);
   const declarations = resolveStateDeclarations(spec);
   const collisions = spec.nodes.filter((node) => declarations.has(node.id));

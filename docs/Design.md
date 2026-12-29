@@ -282,6 +282,8 @@ interface OrchestratorNodeConfig { mode: 'route' | 'plan'; planContract: 'Orches
 
 - 节点 `type`：`agent` | `tool` | `gate` | `merge` | `human_approval` | `subworkflow` | `orchestrator`。
 - `orchestrator` 节点：`role` 必须指向 orchestration-capable 角色（内置 `orchestrator` 或显式声明的 orchestrator 角色）；**不暴露任何工具注册表**（工具集为空）；只输出 Zod 校验的判别计划，计划只引用 `orchestration` 允许的已注册模板/节点/节点类型。
+- **自定义工作流可组合**：`subworkflow.specRef` 与 `orchestration.allowedTemplates/allowedNodes` 可引用内置模板或 `~/.crw2/workflows` 中已注册的自定义工作流（服务端两阶段加载并注入 resolver；CLI `--spec` / `--workflow` 解析同目录注册表）；`tool` 节点仅支持确定性工具白名单（`copy_version`/`compute_manifest`/`validate_contract`/`fingerprint`/`merge_findings`/`propose_spec_patch`），其余工具须用于 `agent` 节点；`contracts` 支持内置契约名或 JSON-Schema 子集对象（`type`/`enum`/`required`/`properties`/`additionalProperties`/`items`/长度/数值/数组范围），自定义契约在 agent 输出与 `validate_contract` 工具中统一校验；自定义角色只要声明 `memory_search`/`remember` 且节点策略与作用域允许即可使用角色记忆工具。
+- `RoleSpec.promptRef` 为 `prompt` 的**字面文本别名**（与 `prompt` 二选一，不读取外部文件；新 Spec 推荐直接使用 `prompt`）。
 - 条件边使用**命名条件**（`when: 'clean' | 'not_clean' | 'limit_reached' | 'needs_fix' | ...`，由引擎注册的条件函数表求值；或受控表达式 `state.fixRounds < state.maxIterations` 的安全求值器）；禁止任意 JS 代码。
 - 校验（编译前）：节点 id 唯一、边端点存在、entry 合法、必填 role 存在、节点 config 按类型严格校验、条件名已注册、循环必须有上限、并行分支写入 key 与 reducer 冲突检查（§5.3）、预算上限、契约存在性、工具子集合法（属于 core 注册工具且被角色允许）、orchestration 白名单/上限合法（`allowedTemplates`/`allowedNodeTypes`/`allowedNodes` 必须引用已注册项）；可读错误列表。
 - 编译输出：LangGraph `StateGraph`（按 key 声明的 reducer 的 `State`）+ 节点包装器（统一处理工作日志/重试/超时/取消/usage/预算）+ 条件路由函数 + checkpointer 配置；同时输出 mermaid 与编译产物哈希（`specHash`）。

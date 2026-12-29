@@ -32,8 +32,8 @@ import {
   listPlanRecords,
   listRunEventsForRun,
   migrateSqliteSchema,
+  parseWorkflowDocument,
   parseWorkflowSpec,
-  parseWorkflowSpecYaml,
   parseWorkLogRecord,
   readIndexedRunRecord,
   readJsonFileSafe,
@@ -44,6 +44,7 @@ import {
   resumeWorkflow,
   runWorkflow,
   subscribeRunEvents,
+  WorkflowSpecSchema,
   writeJsonAtomic,
   type ApprovalDto,
   type ApprovalRow,
@@ -333,13 +334,8 @@ function toApprovalDtoFromDeletion(row: DeletionApprovalRow): ApprovalDto {
   };
 }
 
-function workflowFromDisk(filePath: string): WorkflowSpec {
-  const text = fs.readFileSync(filePath, 'utf8');
-  const lower = filePath.toLowerCase();
-  if (lower.endsWith('.yaml') || lower.endsWith('.yml')) {
-    return parseWorkflowSpecYaml(text);
-  }
-  return parseWorkflowSpec(JSON.parse(text) as unknown);
+function workflowDocumentFromDisk(filePath: string): unknown {
+  return parseWorkflowDocument(fs.readFileSync(filePath, 'utf8'), filePath);
 }
 
 function nodeLabel(node: WorkflowSpec['nodes'][number]): string {
@@ -436,7 +432,11 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
   const corePort: CoreRuntimePort = core;
 
   const roleMemory = new RoleMemoryService({ rootDir: appHome, owner, now });
-  const specPatches = new SpecPatchService(owner, { now });
+  const knownTemplateRegistry: Record<string, WorkflowSpec> = {};
+  const specPatches = new SpecPatchService(owner, {
+    now,
+    knownTemplates: knownTemplateRegistry,
+  });
   const approvals = new ApprovalService(owner, now);
   const deletions = new DeletionApprovalService(owner, now);
   const broker = new RunEventBroker();
@@ -534,6 +534,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     autoApprovePlans: false,
     specPatchApprovalPolicy: 'explicit',
     autoApproveSpecPatches: false,
+    resolveTemplate: resolveWorkflowTemplate,
     roundsConfig: sessionSettings.rounds,
     defaultModelRef: options.defaultModelRef ?? sessionSettings.modelRef,
     ...(sessionSettings.thinking !== undefined ? { defaultThinking: sessionSettings.thinking } : {}),
@@ -568,6 +569,12 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
   // -------------------------------------------------------------------------
   const workflows = new Map<string, WorkflowEntry>();
 
+  /** Resolves builtin or registered custom workflows for subworkflow / plan child runs. */
+  function resolveWorkflowTemplate(id: string): WorkflowSpec | undefined {
+    const effective = getEffectiveWorkflowSpec(id);
+    return effective?.spec ?? getBuiltinTemplate(id);
+  }
+
   function registerBase(entry: WorkflowEntry): void {
     try {
       registerSpecRevision(owner, {
@@ -575,6 +582,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
         spec: entry.spec,
         actor: 'system',
         rationale: entry.source === 'builtin' ? 'builtin template base revision' : 'custom workflow base revision',
+        knownTemplates: knownTemplateRegistry,
         now,
       });
     } catch (error) {
@@ -588,9 +596,11 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
 
   function refreshWorkflows(): void {
     workflows.clear();
+    for (const key of Object.keys(knownTemplateRegistry)) delete knownTemplateRegistry[key];
     for (const id of listBuiltinTemplateIds()) {
       const spec = getBuiltinTemplate(id);
       if (spec === undefined) continue;
+      knownTemplateRegistry[id] = spec;
       const entry: WorkflowEntry = {
         id: spec.id,
         spec,
@@ -607,14 +617,29 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
       } catch (error) {
         logger.error('读取自定义工作流目录失败', error);
       }
+      const rawEntries: Array<{ entryName: string; filePath: string; raw: unknown }> = [];
       for (const entry of entries) {
         if (!entry.isFile()) continue;
         if (!/\.(json|ya?ml)$/i.test(entry.name)) continue;
         const filePath = path.join(workflowsDir, entry.name);
         try {
-          const spec = workflowFromDisk(filePath);
+          rawEntries.push({ entryName: entry.name, filePath, raw: workflowDocumentFromDisk(filePath) });
+        } catch (error) {
+          logger.error(`自定义工作流无效：${entry.name}`, sanitize(error instanceof Error ? error.message : String(error)));
+        }
+      }
+      // Two-pass validation so custom workflows may compose other custom workflows.
+      for (const item of rawEntries) {
+        const schemaParsed = WorkflowSpecSchema.safeParse(item.raw);
+        if (schemaParsed.success && !Object.hasOwn(knownTemplateRegistry, schemaParsed.data.id)) {
+          knownTemplateRegistry[schemaParsed.data.id] = schemaParsed.data;
+        }
+      }
+      for (const item of rawEntries) {
+        try {
+          const spec = parseWorkflowSpec(item.raw, { knownTemplates: knownTemplateRegistry });
           if (workflows.has(spec.id)) {
-            logger.error(`自定义工作流 id 冲突（已存在）：${spec.id}`, filePath);
+            logger.error(`自定义工作流 id 冲突（已存在）：${spec.id}`, item.filePath);
             continue;
           }
           const workflowEntry: WorkflowEntry = {
@@ -626,7 +651,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
           workflows.set(workflowEntry.id, workflowEntry);
           registerBase(workflowEntry);
         } catch (error) {
-          logger.error(`自定义工作流无效：${entry.name}`, sanitize(error instanceof Error ? error.message : String(error)));
+          logger.error(`自定义工作流无效：${item.entryName}`, sanitize(error instanceof Error ? error.message : String(error)));
         }
       }
     }
@@ -795,7 +820,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     if (!read.ok) {
       throw new ApiError(500, 'internal', `运行 ${runId} 的 Spec 快照缺失或损坏`);
     }
-    const spec = parseWorkflowSpec(read.data);
+    const spec = parseWorkflowSpec(read.data, { knownTemplates: knownTemplateRegistry });
     const specHash = computeSpecHash(spec);
     return {
       runId,
@@ -820,7 +845,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     let spec: WorkflowSpec;
     let specSnapshotWarning: string | undefined;
     if (specRead.ok) {
-      spec = parseWorkflowSpec(specRead.data);
+      spec = parseWorkflowSpec(specRead.data, { knownTemplates: knownTemplateRegistry });
     } else {
       const effective = getEffectiveWorkflowSpec(record.specId);
       if (effective === undefined) {
@@ -1019,12 +1044,16 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     autoApprovePlans: boolean;
     specPatchApprovalPolicy: 'explicit';
     autoApproveSpecPatches: boolean;
+    resolveTemplate: (id: string) => WorkflowSpec | undefined;
+    knownTemplates: Readonly<Record<string, WorkflowSpec>>;
   } {
     const runtimeSettings = safeSettings();
     return {
       owner,
       core: corePort,
       runsRoot,
+      resolveTemplate: resolveWorkflowTemplate,
+      knownTemplates: knownTemplateRegistry,
       ...(runtimeSettings.memory.enabled ? { roleMemory } : {}),
       ...(runtimeSettings.thinking !== undefined ? { defaultThinking: runtimeSettings.thinking } : {}),
       defaultPermissionMode: runtimeSettings.permissionMode,

@@ -4,6 +4,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   BUILTIN_ROLE_TOOLS,
+  BUILTIN_TEMPLATE_IDS,
+  BUILTIN_TEMPLATE_META,
   CrashSignalError,
   RoleMemoryService,
   RunLockService,
@@ -20,7 +22,9 @@ import {
   resumeWorkflow,
   runWorkflow,
   validateCodeResult,
+  validateJsonSchemaValue,
   validateReviewResult,
+  validateWorkflowSpec,
   type ChatMessage,
   type CoreRuntimePort,
   type WorkflowSpec,
@@ -347,7 +351,7 @@ describe('B-2: role memory tools require an available scope', () => {
       name: '记忆作用域',
       roles: [
         {
-          id: 'reviewer',
+          id: 'auditor',
           prompt: '审查',
           tools: ['memory_search', 'remember', 'read_file'],
           permissions: 'auto',
@@ -366,7 +370,7 @@ describe('B-2: role memory tools require an available scope', () => {
         {
           id: 'review',
           type: 'agent',
-          role: 'reviewer',
+          role: 'auditor',
           task: '审查',
           inputs: ['requirement'],
           outputs: ['review_result'],
@@ -406,6 +410,14 @@ describe('B-2: role memory tools require an available scope', () => {
     const messages = model.requests[1]!.map((message) => message.content).join('\n');
     expect(messages).toContain('节点未注册工具 "memory_search"');
     expect(messages).not.toContain('缺少角色记忆作用域');
+    expect(
+      log.decisions.some(
+        (decision) =>
+          decision.kind === 'memory.tools' &&
+          decision.outcome === 'filtered' &&
+          decision.reason === 'scope_required',
+      ),
+    ).toBe(true);
   });
 
   it('exposes memory tools and accepts remember when a project scope is bound', async () => {
@@ -880,5 +892,172 @@ describe('B-9: subworkflow and plan child run crash recovery', () => {
     expect(ref.sha256).toBeTruthy();
     const copied = path.join(env.runsRoot, 'r-20260101-a00f', 'workspace', ref.ref, 'src', 'child.ts');
     expect(fs.readFileSync(copied, 'utf8')).toContain('export const child = 1;');
+  });
+});
+
+describe('C-1/C-2/C-4: custom workflows, contracts and metadata consistency', () => {
+  const customChild: WorkflowSpec = parseWorkflowSpec({
+    specVersion: 1,
+    id: 'custom-child',
+    name: '自定义子流程',
+    roles: [{ id: 'worker', prompt: '执行', tools: [], permissions: 'auto' }],
+    state: {
+      requirement: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+      out: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+    },
+    nodes: [
+      {
+        id: 'work',
+        type: 'agent',
+        role: 'worker',
+        task: '回声',
+        inputs: ['requirement'],
+        outputs: ['out'],
+      },
+    ],
+    edges: [],
+    entry: 'work',
+    limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 5, maxTotalTokens: 100_000 },
+  });
+
+  it('accepts registered custom templates for subworkflow and orchestration references', () => {
+    const subParent = {
+      specVersion: 1,
+      id: 'custom-parent',
+      name: '自定义父流程',
+      roles: [],
+      state: {
+        requirement: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+        out: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+      },
+      nodes: [
+        {
+          id: 'sub',
+          type: 'subworkflow',
+          specRef: 'custom-child',
+          inputs: ['requirement'],
+          outputs: ['out'],
+        },
+      ],
+      edges: [],
+      entry: 'sub',
+      limits: { maxNodeExecutions: 10, maxSteps: 20, maxSubworkflowDepth: 2 },
+    };
+    expect(validateWorkflowSpec(subParent).valid).toBe(false);
+    expect(validateWorkflowSpec(subParent, { knownTemplates: { 'custom-child': customChild } }).valid).toBe(true);
+
+    const orchParent = structuredClone(getBuiltinTemplate('chat-session')!) as WorkflowSpec & {
+      orchestration?: NonNullable<WorkflowSpec['orchestration']>;
+    };
+    orchParent.roles = [...orchParent.roles, ...customChild.roles];
+    orchParent.orchestration = {
+      ...orchParent.orchestration!,
+      allowedTemplates: ['custom-child'],
+      allowedNodes: [{ ref: 'custom-child:work', type: 'agent', role: 'worker' }],
+    };
+    expect(validateWorkflowSpec(orchParent).valid).toBe(false);
+    expect(validateWorkflowSpec(orchParent, { knownTemplates: { 'custom-child': customChild } }).valid).toBe(true);
+  });
+
+  it('validates and retries custom contracts declared with JSON-Schema-like objects', async () => {
+    const env = setupEnv();
+    const spec = parseWorkflowSpec({
+      specVersion: 1,
+      id: 'custom-contract',
+      name: '自定义契约',
+      roles: [{ id: 'worker', prompt: '输出结果', tools: [], permissions: 'auto' }],
+      state: { result: { reducer: { kind: 'replace' }, type: 'json', initial: null } },
+      nodes: [
+        {
+          id: 'work',
+          type: 'agent',
+          role: 'worker',
+          task: '输出对象',
+          outputs: ['result'],
+          contract: 'special_result',
+        },
+      ],
+      edges: [],
+      entry: 'work',
+      limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 5, maxTotalTokens: 100_000 },
+      contracts: {
+        special_result: {
+          type: 'object',
+          required: ['ok', 'value'],
+          properties: { ok: { type: 'boolean' }, value: { type: 'string' } },
+          additionalProperties: false,
+        },
+      },
+    });
+    const model = new ScriptedChatModel([
+      { content: fence({ ok: 'yes', value: 1 }) },
+      { content: fence({ ok: true, value: 'done' }) },
+    ]);
+    const core: CoreRuntimePort = createFakeCoreRuntime({ llm: model, appHome: env.dir });
+    const result = await runWorkflow({
+      spec,
+      owner: env.owner,
+      core,
+      runsRoot: env.runsRoot,
+      runId: 'r-20260101-c001',
+    });
+    expect(result.status).toBe('completed');
+    expect(result.state.result).toEqual({ ok: true, value: 'done' });
+    const logs = result.workLogs.filter((log) => log.nodeId === 'work');
+    expect(logs.map((log) => log.outcome)).toEqual(['abandoned', 'completed']);
+    expect(logs[0]?.error?.category).toBe('contract');
+
+    expect(validateJsonSchemaValue({ type: 'object', required: ['ok'] }, { value: 1 }).ok).toBe(false);
+    expect(
+      validateJsonSchemaValue(
+        { type: 'object', properties: { ok: { type: 'boolean' } }, additionalProperties: false },
+        { ok: true, extra: 1 },
+      ).errors.join(' '),
+    ).toContain('未知字段');
+
+    const missingOutput = {
+      ...spec,
+      nodes: [{ id: 'work', type: 'agent', role: 'worker', task: '输出对象', contract: 'special_result' }],
+    };
+    const missingResult = validateWorkflowSpec(missingOutput);
+    expect(missingResult.valid).toBe(false);
+    expect(missingResult.errors.join(' ')).toContain('自定义契约');
+  });
+
+  it('rejects tool nodes using non-deterministic tools and keeps template metadata in sync', () => {
+    const invalidSpec = {
+      specVersion: 1,
+      id: 'bad-tool-node',
+      name: '非法 tool 节点',
+      roles: [],
+      state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+      nodes: [
+        { id: 't', type: 'tool', tool: 'glob', outputs: ['out'], config: { params: { pattern: '*' } } },
+      ],
+      edges: [],
+      entry: 't',
+      limits: { maxNodeExecutions: 5 },
+    };
+    const result = validateWorkflowSpec(invalidSpec);
+    expect(result.valid).toBe(false);
+    expect(result.errors.join(' ')).toContain('确定性工具节点仅支持');
+
+    for (const id of BUILTIN_TEMPLATE_IDS) {
+      const spec = getBuiltinTemplate(id)!;
+      const meta = BUILTIN_TEMPLATE_META[id];
+      expect(
+        meta.nodes.map((node) => ({
+          id: node.id,
+          type: node.type,
+          ...(node.role !== undefined ? { role: node.role } : {}),
+        })),
+      ).toEqual(
+        spec.nodes.map((node) => ({
+          id: node.id,
+          type: node.type,
+          ...('role' in node && typeof node.role === 'string' ? { role: node.role } : {}),
+        })),
+      );
+    }
   });
 });

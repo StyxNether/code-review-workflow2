@@ -335,6 +335,7 @@ export function materializePlanSpec(input: {
   readonly planRecordId: string;
   readonly depth: number;
   readonly resolveTemplate?: (id: string) => WorkflowSpec | undefined;
+  readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
 }): PlanMaterialization {
   const parent = input.parentSpec;
   const orchestration = parent.orchestration;
@@ -463,7 +464,9 @@ export function materializePlanSpec(input: {
     throw new NodeExecutionError('fatal', 'plan_not_runnable', `计划类型 ${input.plan.kind} 不可物化`);
   }
 
-  const validation = validateWorkflowSpec(childSpec);
+  const validationOptions =
+    input.knownTemplates !== undefined ? { knownTemplates: input.knownTemplates } : {};
+  const validation = validateWorkflowSpec(childSpec, validationOptions);
   if (!validation.valid) {
     throw new NodeExecutionError(
       'fatal',
@@ -472,7 +475,7 @@ export function materializePlanSpec(input: {
       { details: validation.errors },
     );
   }
-  const parsed = parseWorkflowSpec(childSpec);
+  const parsed = parseWorkflowSpec(childSpec, validationOptions);
   const nodeIds = new Set(parsed.nodes.map((node) => node.id));
   const collisions = Object.keys(parsed.state ?? {}).filter((key) => nodeIds.has(key));
   if (collisions.length > 0) {
@@ -718,6 +721,7 @@ export interface PlanExecutionHost {
   readonly approvals: ApprovalService;
   readonly approvalProvider: PlanDecisionProvider;
   readonly resolveTemplate?: (id: string) => WorkflowSpec | undefined;
+  readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
   readonly emitEvent: (type: string, data?: unknown) => void;
   readonly executeChildRun: (request: PlanChildRunRequest) => Promise<PlanChildRunResult>;
   /** Seed input/version sources attached to the child request (optional). */
@@ -991,6 +995,7 @@ export async function executePlan(
         planRecordId: record.id,
         depth: host.depth + 1,
         ...(host.resolveTemplate !== undefined ? { resolveTemplate: host.resolveTemplate } : {}),
+        ...(host.knownTemplates !== undefined ? { knownTemplates: host.knownTemplates } : {}),
       });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);

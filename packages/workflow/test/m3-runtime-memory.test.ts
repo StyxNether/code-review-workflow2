@@ -448,7 +448,7 @@ describe('M3 runtime role memory integration', () => {
     expect(prompt).not.toContain('检查边界时遵循项目级规则');
   });
 
-  it('enforces the role memory tool matrix and formats injection blocks', async () => {
+  it('allows custom roles to use memory hooks and formats injection blocks', async () => {
     const { service } = setupEnv();
     const hooks = createRoleMemoryHooks(service);
     expect(
@@ -465,7 +465,7 @@ describe('M3 runtime role memory integration', () => {
         role: 'auditor',
         candidate: {
           key: 'k',
-          content: 'c',
+          content: '边界规则自定义角色可用',
           evidence: [{ type: 'run', ref: 'r-1' }],
         },
         runId: 'r-20260301-0105',
@@ -474,7 +474,16 @@ describe('M3 runtime role memory integration', () => {
         attemptKey: 'n@1@1',
         projectId: 'proj-1',
       }),
-    ).toEqual({ accepted: false, reason: 'role_not_allowed' });
+    ).toMatchObject({ accepted: true });
+    expect(
+      await hooks.search({
+        role: 'auditor',
+        query: '边界',
+        runId: 'r-20260301-0105',
+        nodeId: 'n',
+        projectId: 'proj-1',
+      }),
+    ).toHaveLength(1);
     // Reviewer search works via the role memory wrapper.
     service.rememberCandidate({
       role: 'reviewer',

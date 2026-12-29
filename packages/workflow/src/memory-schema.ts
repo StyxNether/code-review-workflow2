@@ -360,17 +360,13 @@ export function resolveMemoryScope(input: {
   return { scope: 'project', scopeId: input.projectId, projectId: input.projectId };
 }
 
-export const ROLE_MEMORY_TOOL_MATRIX = {
-  encoder: { memory_search: true, remember: true },
-  reviewer: { memory_search: true, remember: true },
-  fixer: { memory_search: true, remember: true },
-  orchestrator: { memory_search: true, remember: true },
-} as const;
+export type RoleMemoryToolName = 'memory_search' | 'remember';
 
-export type RoleMemoryToolName = keyof (typeof ROLE_MEMORY_TOOL_MATRIX)['reviewer'];
-
-/** Explicit built-in role matrix for role-memory tool exposure (Design §7.4). */
-export function roleMayUseMemoryTool(role: string, tool: RoleMemoryToolName): boolean {
-  const row = (ROLE_MEMORY_TOOL_MATRIX as Record<string, Record<string, boolean>>)[role];
-  return row?.[tool] === true;
+/**
+ * Any role (built-in or custom) may use the memory tools when its declared
+ * tool subset includes them, node memory policy allows it and a scope exists.
+ * Per-role matrix gating was removed so custom roles are not silently filtered.
+ */
+export function roleMayUseMemoryTool(_role: string, tool: RoleMemoryToolName): boolean {
+  return tool === 'memory_search' || tool === 'remember';
 }

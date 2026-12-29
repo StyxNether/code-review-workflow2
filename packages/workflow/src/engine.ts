@@ -146,6 +146,8 @@ export interface WorkflowHostOptions {
   readonly testHooks?: RuntimeTestHooks;
   readonly resolveRole?: (roleId: string) => RoleSpec | undefined;
   readonly resolveTemplate?: (id: string) => WorkflowSpec | undefined;
+  /** Registered templates snapshot (builtins + custom) used for spec-patch validation. */
+  readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
   readonly executeChildRun?: (request: ChildRunRequest) => Promise<ChildRunResult>;
   readonly emitEvent?: (type: WorkflowEventType, data?: unknown) => void;
   readonly now?: () => Date;
@@ -293,6 +295,7 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
         : {}),
       ...(current?.resolveTemplate !== undefined ? { resolveTemplate: current.resolveTemplate } : {}),
       ...(current?.resolveRole !== undefined ? { resolveRole: current.resolveRole } : {}),
+      ...(current?.knownTemplates !== undefined ? { knownTemplates: current.knownTemplates } : {}),
     };
   };
   const executeChildRun =
@@ -436,6 +439,9 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
         ...(hostHolder.current?.resolveTemplate !== undefined
           ? { resolveTemplate: hostHolder.current!.resolveTemplate }
           : {}),
+        ...(hostHolder.current?.knownTemplates !== undefined
+          ? { knownTemplates: hostHolder.current!.knownTemplates }
+          : {}),
       });
       return {
         runId: result.runId,
@@ -505,6 +511,7 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
     ...(options.contextTokenBudget !== undefined
       ? { contextTokenBudget: options.contextTokenBudget }
       : {}),
+    ...(options.knownTemplates !== undefined ? { knownTemplates: options.knownTemplates } : {}),
     signal,
     ...(options.testHooks !== undefined ? { testHooks: options.testHooks } : {}),
     resolveRole,
@@ -819,7 +826,10 @@ function findInterrupt(snapshot: { readonly interrupts: ReadonlyArray<{ readonly
  */
 export async function runWorkflow(options: RunWorkflowOptions): Promise<RunWorkflowResult> {
   const now = options.now ?? (() => new Date());
-  const spec = parseWorkflowSpec(options.spec);
+  const spec = parseWorkflowSpec(
+    options.spec,
+    options.knownTemplates !== undefined ? { knownTemplates: options.knownTemplates } : {},
+  );
   const specHash = computeSpecHash(spec);
   if (options.specRevision !== undefined) {
     const revision = getSpecRevision(options.owner, options.specRevision);
@@ -959,6 +969,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<RunWorkf
     const compiled = compileWorkflow(spec, {
       checkpointer: createSqliteCheckpointer(options.owner),
       executors: createNodeExecutors(hostBundle.host) as unknown as Record<string, NodeExecutor>,
+      ...(options.knownTemplates !== undefined ? { knownTemplates: options.knownTemplates } : {}),
     });
     let finalState: Record<string, unknown>;
     let status: RunStatus;
@@ -1090,7 +1101,10 @@ export async function resumeWorkflow(options: ResumeWorkflowOptions): Promise<Ru
   const record = parsedRecord.data;
   const specRead = readJsonFileSafe<unknown>(path.join(runDir, 'spec.json'));
   if (!specRead.ok) throw new Error('无法读取 spec.json 快照');
-  const spec = parseWorkflowSpec(specRead.data);
+  const spec = parseWorkflowSpec(
+    specRead.data,
+    options.knownTemplates !== undefined ? { knownTemplates: options.knownTemplates } : {},
+  );
   const specHash = computeSpecHash(spec);
   if (record.specHash !== specHash) {
     throw new Error(`run 快照 specHash 不一致：记录 ${record.specHash}，重算 ${specHash}`);
@@ -1148,6 +1162,7 @@ export async function resumeWorkflow(options: ResumeWorkflowOptions): Promise<Ru
     const compiled = compileWorkflow(spec, {
       checkpointer: createSqliteCheckpointer(options.owner),
       executors: createNodeExecutors(hostBundle.host) as unknown as Record<string, NodeExecutor>,
+      ...(options.knownTemplates !== undefined ? { knownTemplates: options.knownTemplates } : {}),
     });
     let finalState: Record<string, unknown>;
     let status: RunStatus;
@@ -1265,7 +1280,11 @@ interface RunSnapshotForControl {
   readonly runDir: string;
 }
 
-function loadRunSnapshotForControl(runsRoot: string, runId: string): RunSnapshotForControl {
+function loadRunSnapshotForControl(
+  runsRoot: string,
+  runId: string,
+  knownTemplates?: Readonly<Record<string, WorkflowSpec>>,
+): RunSnapshotForControl {
   const runDir = path.join(runsRoot, runId);
   const recordRead = readJsonFileSafe<unknown>(path.join(runDir, 'run.json'));
   if (!recordRead.ok) {
@@ -1287,7 +1306,10 @@ function loadRunSnapshotForControl(runsRoot: string, runId: string): RunSnapshot
   }
   let spec: WorkflowSpec;
   try {
-    spec = parseWorkflowSpec(specRead.data);
+    spec = parseWorkflowSpec(
+      specRead.data,
+      knownTemplates !== undefined ? { knownTemplates } : {},
+    );
   } catch (error) {
     throw new RunControlError(
       'invalid_state',
@@ -1478,7 +1500,11 @@ export async function continueWorkflow(
 ): Promise<ContinueWorkflowResult> {
   const now = options.now ?? (() => new Date());
   const runsRoot = path.resolve(options.runsRoot);
-  const { record, spec, specHash, runDir } = loadRunSnapshotForControl(runsRoot, options.runId);
+  const { record, spec, specHash, runDir } = loadRunSnapshotForControl(
+    runsRoot,
+    options.runId,
+    options.knownTemplates,
+  );
   if (record.status !== 'interrupted' && record.status !== 'running') {
     throw new RunControlError(
       'conflict',
@@ -1523,6 +1549,7 @@ export async function continueWorkflow(
     const compiled = compileWorkflow(spec, {
       checkpointer: createSqliteCheckpointer(options.owner),
       executors: createNodeExecutors(hostBundle.host) as unknown as Record<string, NodeExecutor>,
+      ...(options.knownTemplates !== undefined ? { knownTemplates: options.knownTemplates } : {}),
     });
     const snapshot = await compiled.getState(options.runId);
     if (snapshot.interrupted) {
@@ -1843,7 +1870,7 @@ export async function restartFromVersion(
     ...rest
   } = options;
   void _ignoredSpecRevision;
-  const parent = loadRunSnapshotForControl(runsRoot, parentRunId);
+  const parent = loadRunSnapshotForControl(runsRoot, parentRunId, options.knownTemplates);
   // Verify artifact hashes for the parent run and every child run in its tree.
   for (const runId of collectRunTreeIds(options.owner, parentRunId)) {
     const runDir = path.join(runsRoot, runId);
@@ -1907,7 +1934,10 @@ export async function restartFromVersion(
       );
     }
     try {
-      nextSpec = parseWorkflowSpec(revision.spec);
+      nextSpec = parseWorkflowSpec(
+        revision.spec,
+        options.knownTemplates !== undefined ? { knownTemplates: options.knownTemplates } : {},
+      );
     } catch (error) {
       throw new RunControlError(
         'invalid_state',
@@ -1919,7 +1949,10 @@ export async function restartFromVersion(
     const revision = getLatestApprovedSpecRevision(options.owner, parent.spec.id);
     if (revision !== undefined) {
       try {
-        nextSpec = parseWorkflowSpec(revision.spec);
+        nextSpec = parseWorkflowSpec(
+        revision.spec,
+        options.knownTemplates !== undefined ? { knownTemplates: options.knownTemplates } : {},
+      );
       } catch (error) {
         throw new RunControlError(
           'invalid_state',
@@ -1979,7 +2012,10 @@ export async function restartFromVersion(
       if (thinkingOption !== undefined) config.thinking = thinkingOption;
       if (Object.keys(config).length > 0) node.config = config;
     }
-    nextSpec = parseWorkflowSpec(cloned);
+    nextSpec = parseWorkflowSpec(
+      cloned,
+      options.knownTemplates !== undefined ? { knownTemplates: options.knownTemplates } : {},
+    );
   }
   const declarations = resolveStateDeclarations(nextSpec);
   const input: Record<string, unknown> = {};

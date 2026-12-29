@@ -645,6 +645,125 @@ export function checkCodeResultAgainstFiles(
   return undefined;
 }
 
+/**
+ * Validates a value against a JSON-Schema-like contract object (supported
+ * subset: type, enum, required, properties, additionalProperties, items,
+ * minLength/maxLength, minimum/maximum, minItems/maxItems).
+ */
+export function validateJsonSchemaValue(
+  schema: unknown,
+  raw: unknown,
+): ContractValidationResult<unknown> {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const check = (node: unknown, value: unknown, path: string): void => {
+    if (node === true || node === undefined || node === null) return;
+    if (node === false) {
+      errors.push(`${path}: 不允许任何值`);
+      return;
+    }
+    if (typeof node !== 'object' || Array.isArray(node)) return;
+    const s = node as Record<string, unknown>;
+    if (
+      Array.isArray(s.enum) &&
+      !s.enum.some((candidate) => JSON.stringify(candidate) === JSON.stringify(value))
+    ) {
+      errors.push(`${path}: 必须是枚举值之一 ${JSON.stringify(s.enum)}`);
+    }
+    const type = s.type;
+    const types = Array.isArray(type)
+      ? type.filter((entry): entry is string => typeof entry === 'string')
+      : typeof type === 'string'
+        ? [type]
+        : [];
+    if (types.length > 0) {
+      const matches = types.some((entry) => {
+        switch (entry) {
+          case 'object':
+            return value !== null && typeof value === 'object' && !Array.isArray(value);
+          case 'array':
+            return Array.isArray(value);
+          case 'string':
+            return typeof value === 'string';
+          case 'number':
+            return typeof value === 'number' && Number.isFinite(value);
+          case 'integer':
+            return typeof value === 'number' && Number.isInteger(value);
+          case 'boolean':
+            return typeof value === 'boolean';
+          case 'null':
+            return value === null;
+          default:
+            return true;
+        }
+      });
+      if (!matches) {
+        errors.push(`${path}: 类型必须是 ${types.join(' | ')}`);
+        return;
+      }
+    }
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      const record = value as Record<string, unknown>;
+      if (Array.isArray(s.required)) {
+        for (const key of s.required) {
+          if (typeof key === 'string' && !Object.hasOwn(record, key)) {
+            errors.push(`${path}: 缺少必填字段 "${key}"`);
+          }
+        }
+      }
+      const properties =
+        s.properties !== undefined && typeof s.properties === 'object' && !Array.isArray(s.properties)
+          ? (s.properties as Record<string, unknown>)
+          : undefined;
+      if (properties !== undefined) {
+        for (const [key, sub] of Object.entries(properties)) {
+          if (Object.hasOwn(record, key)) check(sub, record[key], `${path}.${key}`);
+        }
+        if (s.additionalProperties === false) {
+          for (const key of Object.keys(record)) {
+            if (!Object.hasOwn(properties, key)) {
+              errors.push(`${path}: 不允许未知字段 "${key}"`);
+            }
+          }
+        }
+      } else if (s.additionalProperties === false && Object.keys(record).length > 0) {
+        errors.push(`${path}: 不允许额外字段`);
+      }
+    }
+    if (Array.isArray(value) && s.items !== undefined) {
+      value.forEach((entry, index) => check(s.items, entry, `${path}[${index}]`));
+    }
+    if (typeof value === 'string') {
+      if (typeof s.minLength === 'number' && value.length < s.minLength) {
+        errors.push(`${path}: 长度小于 ${s.minLength}`);
+      }
+      if (typeof s.maxLength === 'number' && value.length > s.maxLength) {
+        errors.push(`${path}: 长度大于 ${s.maxLength}`);
+      }
+    }
+    if (typeof value === 'number') {
+      if (typeof s.minimum === 'number' && value < s.minimum) {
+        errors.push(`${path}: 小于最小值 ${s.minimum}`);
+      }
+      if (typeof s.maximum === 'number' && value > s.maximum) {
+        errors.push(`${path}: 大于最大值 ${s.maximum}`);
+      }
+    }
+    if (Array.isArray(value)) {
+      if (typeof s.minItems === 'number' && value.length < s.minItems) {
+        errors.push(`${path}: 元素少于 ${s.minItems}`);
+      }
+      if (typeof s.maxItems === 'number' && value.length > s.maxItems) {
+        errors.push(`${path}: 元素多于 ${s.maxItems}`);
+      }
+    }
+  };
+  check(schema, raw, '结果');
+  return errors.length > 0
+    ? { ok: false, errors, warnings }
+    : { ok: true, value: raw, errors: [], warnings };
+}
+
 /** Dispatches built-in contract validation for the validate_contract tool. */
 export function validateBuiltinContract(
   contract: string,

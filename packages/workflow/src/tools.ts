@@ -229,3 +229,13 @@ export const MEMORY_TOOL_NAMES = ['memory_search', 'remember'] as const;
 
 /** Tools that require `--no-exec` to be enforced at runtime (not registered when disabled). */
 export const EXEC_TOOL_NAME = 'run_command' as const;
+
+/** Deterministic tools supported directly as `tool` nodes (no LLM tool loop). */
+export const DETERMINISTIC_TOOL_NODE_NAMES = [
+  'copy_version',
+  'compute_manifest',
+  'validate_contract',
+  'fingerprint',
+  'merge_findings',
+  'propose_spec_patch',
+] as const;

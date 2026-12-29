@@ -4,6 +4,8 @@ import {
   computeSpecHash,
   exportWorkflowMermaid,
   getBuiltinTemplate,
+  listBuiltinTemplateIds,
+  parseWorkflowDocument,
   parseWorkflowSpec,
   parseWorkflowSpecYaml,
   redactSecrets,
@@ -11,6 +13,7 @@ import {
   validateCliRoundRounds,
   validateThinkingSelector,
   validateWorkflowSpec,
+  WorkflowSpecSchema,
   type PermissionMode,
   type RoundsMode,
   type SeedFileVersion,
@@ -106,8 +109,46 @@ export function resolveModelRefOption(options: {
   return undefined;
 }
 
+/** Collects builtin + app-home custom workflow templates for cross-workflow references. */
+function knownWorkflowTemplates(
+  appHome: string,
+  extra: readonly WorkflowSpec[] = [],
+): Record<string, WorkflowSpec> {
+  const known: Record<string, WorkflowSpec> = {};
+  for (const id of listBuiltinTemplateIds()) {
+    const spec = getBuiltinTemplate(id);
+    if (spec !== undefined) known[id] = spec;
+  }
+  const workflowsDir = path.join(appHome, 'workflows');
+  try {
+    for (const entry of fs.readdirSync(workflowsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !/\.(json|ya?ml)$/i.test(entry.name)) continue;
+      try {
+        const raw = parseWorkflowDocument(
+          fs.readFileSync(path.join(workflowsDir, entry.name), 'utf8'),
+          entry.name,
+        );
+        const parsed = WorkflowSpecSchema.safeParse(raw);
+        if (parsed.success && !Object.hasOwn(known, parsed.data.id)) known[parsed.data.id] = parsed.data;
+      } catch {
+        // invalid custom files are reported when selected or by server refreshWorkflows
+      }
+    }
+  } catch {
+    // workflows directory may not exist
+  }
+  for (const spec of extra) {
+    if (!Object.hasOwn(known, spec.id)) known[spec.id] = spec;
+  }
+  return known;
+}
+
 /** Reads a JSON/YAML workflow spec file and validates it. */
-export function loadSpecFile(filePath: string, cwd: string): WorkflowSpec {
+export function loadSpecFile(
+  filePath: string,
+  cwd: string,
+  knownTemplates: Readonly<Record<string, WorkflowSpec>> = {},
+): WorkflowSpec {
   const absolute = path.resolve(cwd, filePath);
   let text: string;
   try {
@@ -117,16 +158,17 @@ export function loadSpecFile(filePath: string, cwd: string): WorkflowSpec {
   }
   let spec: WorkflowSpec;
   try {
+    const options = { knownTemplates };
     spec = /\.ya?ml$/i.test(absolute)
-      ? parseWorkflowSpecYaml(text)
-      : parseWorkflowSpec(JSON.parse(text) as unknown);
+      ? parseWorkflowSpecYaml(text, options)
+      : parseWorkflowSpec(JSON.parse(text) as unknown, options);
   } catch (error) {
     throw new CliError(
       `Spec 文件无效 ${filePath}：${error instanceof Error ? error.message : String(error)}`,
       2,
     );
   }
-  const validation = validateWorkflowSpec(spec);
+  const validation = validateWorkflowSpec(spec, { knownTemplates });
   if (!validation.valid) {
     throw new CliError(`Spec 校验失败 ${filePath}：${validation.errors.join('; ')}`, 2);
   }
@@ -156,7 +198,11 @@ export function resolveWorkflowChoice(
   const looksLikeFile =
     /\.(json|ya?ml)$/i.test(value) || value.includes('/') || value.includes('\\') || fs.existsSync(absolute);
   if (looksLikeFile && fs.existsSync(absolute)) {
-    const spec = loadSpecFile(absolute, runtime.io.cwd);
+    const known = knownWorkflowTemplates(
+      runtime.appHome,
+      ctx?.listWorkflows().map((entry) => entry.spec) ?? [],
+    );
+    const spec = loadSpecFile(absolute, runtime.io.cwd, known);
     return { spec, specHash: computeSpecHash(spec), sourceLabel: `Spec 文件 ${value}` };
   }
   if (ctx !== undefined) {
@@ -177,7 +223,8 @@ export function resolveWorkflowChoice(
     for (const ext of ['json', 'yaml', 'yml']) {
       const candidate = path.join(runtime.appHome, 'workflows', `${value}.${ext}`);
       if (fs.existsSync(candidate)) {
-        const spec = loadSpecFile(candidate, runtime.io.cwd);
+        const known = knownWorkflowTemplates(runtime.appHome);
+        const spec = loadSpecFile(candidate, runtime.io.cwd, known);
         return { spec, specHash: computeSpecHash(spec), sourceLabel: `自定义工作流 ${value}` };
       }
     }

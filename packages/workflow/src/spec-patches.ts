@@ -276,10 +276,13 @@ export function registerSpecRevision(
     readonly parentRevisionId?: string;
     readonly actor?: string;
     readonly rationale?: string;
+    readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
     readonly now?: () => Date;
   },
 ): SpecRevision {
-  const validation = validateWorkflowSpec(input.spec);
+  const validation = validateWorkflowSpec(input.spec, {
+    ...(input.knownTemplates !== undefined ? { knownTemplates: input.knownTemplates } : {}),
+  });
   if (!validation.valid) {
     throw new SpecPatchError(
       'invalid_input',
@@ -375,6 +378,7 @@ export interface ProposeSpecPatchOptions {
   readonly interactionMode?: 'interactive' | 'non_interactive';
   readonly approvalProvider?: SpecPatchApprovalProvider;
   readonly emitEvent?: SpecPatchEventSink;
+  readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
   readonly now?: () => Date;
 }
 
@@ -609,7 +613,9 @@ export async function proposeSpecPatch(
       });
     }
 
-    const validation = validateWorkflowSpec(patchedRaw);
+    const validation = validateWorkflowSpec(patchedRaw, {
+      ...(options.knownTemplates !== undefined ? { knownTemplates: options.knownTemplates } : {}),
+    });
     if (!validation.valid) {
       return rejectWithRecord({
         specForRow: patchedRaw,
@@ -624,7 +630,9 @@ export async function proposeSpecPatch(
     // Compile validation (graph compilation) — invalid revisions are rejected
     // and the previous approved revision stays in place.
     try {
-      compileWorkflow(patchedSpec);
+      compileWorkflow(patchedSpec, {
+        ...(options.knownTemplates !== undefined ? { knownTemplates: options.knownTemplates } : {}),
+      });
     } catch (error) {
       return rejectWithRecord({
         specForRow: patchedSpec,
@@ -775,6 +783,7 @@ export async function proposeSpecPatch(
 export interface DecideSpecPatchOptions {
   readonly emitEvent?: SpecPatchEventSink;
   readonly runId?: string;
+  readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
   readonly now?: () => Date;
 }
 
@@ -846,7 +855,9 @@ export function decideSpecPatch(
       };
     }
     try {
-      compileWorkflow(existing.spec);
+      compileWorkflow(existing.spec, {
+        ...(options.knownTemplates !== undefined ? { knownTemplates: options.knownTemplates } : {}),
+      });
     } catch (error) {
       const reason = `Spec 编译失败：${error instanceof Error ? error.message : String(error)}`;
       const rejected = decideRevisionRow(owner, revisionId, {
@@ -965,6 +976,11 @@ export class SpecPatchService {
     input: { readonly decision: 'approve' | 'deny'; readonly reason?: string; readonly actor?: string },
     options: DecideSpecPatchOptions = {},
   ): SpecPatchDecisionResult {
-    return decideSpecPatch(this.owner, revisionId, input, options);
+    return decideSpecPatch(this.owner, revisionId, input, {
+      ...(this.defaults.knownTemplates !== undefined
+        ? { knownTemplates: this.defaults.knownTemplates }
+        : {}),
+      ...options,
+    });
   }
 }

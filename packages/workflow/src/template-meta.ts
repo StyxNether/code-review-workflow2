@@ -36,7 +36,7 @@ export const BUILTIN_TEMPLATE_META: Record<
   },
   'parallel-review': {
     nodes: [
-      { id: 'prepare', type: 'tool' },
+      { id: 'prepare', type: 'gate' },
       { id: 'review_correctness', type: 'agent', role: 'reviewer' },
       { id: 'review_security', type: 'agent', role: 'reviewer' },
       { id: 'merge_reviews', type: 'merge' },

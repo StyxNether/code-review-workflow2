@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { interrupt as interruptHumanApproval, isGraphInterrupt } from '@langchain/langgraph';
 import { canonicalJson } from '@cra2/protocol';
 import {
+  BUILTIN_CONTRACT_IDS,
   BUILTIN_ROLE_IDS,
   BUILTIN_ROLE_TOOLS,
   resolveStateDeclarations,
@@ -66,8 +67,10 @@ import {
   validateBuiltinContract,
   validateCodeResult,
   validateFixResult,
+  validateJsonSchemaValue,
   validateReviewResult,
   type CodeResult,
+  type ContractValidationResult,
   type ResolvedRetryPolicy,
 } from './contracts.js';
 import {
@@ -312,6 +315,7 @@ export interface NodeRuntimeHost {
   readonly testHooks?: RuntimeTestHooks;
   readonly resolveRole: (roleId: string) => RoleSpec | undefined;
   readonly resolveTemplate: (id: string) => WorkflowSpec | undefined;
+  readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
   readonly executeChildRun: (request: ChildRunRequest) => Promise<ChildRunResult>;
   readonly emitEvent: (type: WorkflowEventType, data?: unknown) => void;
   readonly onBudgetExhausted: (error: BudgetExhaustedError) => void;
@@ -1448,6 +1452,29 @@ function resolveHookMemoryScope(
   return undefined;
 }
 
+/** Lists memory tools that would be exposed but are suppressed by missing scope. */
+function suppressedMemoryTools(
+  host: NodeRuntimeHost,
+  node: NodeSpec,
+  role: RoleSpec,
+): string[] {
+  if (node.type !== 'agent' || host.memoryHooks === undefined) return [];
+  if (resolveHookMemoryScope(host, role) !== undefined) return [];
+  const roleTools = new Set(roleAllowedTools(role));
+  const allow = node.tools?.allow;
+  const deny = new Set(node.tools?.deny ?? []);
+  const suppressed: string[] = [];
+  for (const name of MEMORY_TOOL_NAMES) {
+    if (!roleTools.has(name)) continue;
+    if (allow !== undefined && !allow.includes(name)) continue;
+    if (deny.has(name)) continue;
+    if (name === 'memory_search' && (!roleMayUseMemoryTool(role.id, 'memory_search') || !memoryReadAllowed(host, node, role))) continue;
+    if (name === 'remember' && (!roleMayUseMemoryTool(role.id, 'remember') || !memoryWriteAllowed(host, node, role))) continue;
+    suppressed.push(name);
+  }
+  return suppressed;
+}
+
 function selectAgentTools(
   host: NodeRuntimeHost,
   node: NodeSpec,
@@ -1921,6 +1948,7 @@ async function proposeSpecPatchTool(
           };
         },
         emitEvent: (type, data) => host.emitEvent(type, data),
+        ...(host.knownTemplates !== undefined ? { knownTemplates: host.knownTemplates } : {}),
       },
     );
     const details: Record<string, unknown> = {
@@ -2957,6 +2985,59 @@ function parseCodeContract(
   return delta;
 }
 
+/** Validates raw output against built-in contracts or spec-declared custom contracts. */
+function validateContractRaw(
+  spec: WorkflowSpec,
+  contract: string,
+  raw: unknown,
+  seen: Set<string> = new Set(),
+): ContractValidationResult<unknown> {
+  if ((BUILTIN_CONTRACT_IDS as readonly string[]).includes(contract)) {
+    return validateBuiltinContract(contract, raw);
+  }
+  if (seen.has(contract)) {
+    return { ok: false, errors: [`契约引用循环：${contract}`], warnings: [] };
+  }
+  seen.add(contract);
+  const ref = spec.contracts?.[contract];
+  if (ref === undefined) {
+    return { ok: false, errors: [`未定义的契约 "${contract}"`], warnings: [] };
+  }
+  if (typeof ref === 'string') {
+    return validateContractRaw(spec, ref, raw, seen);
+  }
+  return validateJsonSchemaValue(ref, raw);
+}
+
+function assignCustomContractOutputs(
+  host: NodeRuntimeHost,
+  node: NodeSpec,
+  value: unknown,
+): Record<string, unknown> {
+  const outputs = 'outputs' in node && node.outputs !== undefined ? node.outputs : [];
+  if (outputs.length === 0) return {};
+  const delta: Record<string, unknown> = {};
+  const coerce = (key: string, raw: unknown): unknown => {
+    const type = stateTypeOf(host, key);
+    return type === 'string' && typeof raw !== 'string' ? JSON.stringify(raw) : raw;
+  };
+  if (outputs.length === 1) {
+    const key = outputs[0]!;
+    delta[key] = coerce(key, value);
+    return delta;
+  }
+  if (!isRecord(value)) {
+    throw new ContractError(`节点 "${node.id}" 的自定义契约结果必须是对象才能映射到多个 outputs`);
+  }
+  for (const key of outputs) {
+    if (!(key in value)) {
+      throw new ContractError(`节点 "${node.id}" 的自定义契约结果缺少输出字段 "${key}"`);
+    }
+    delta[key] = coerce(key, value[key]);
+  }
+  return delta;
+}
+
 async function parseAgentResult(
   host: NodeRuntimeHost,
   node: NodeSpec,
@@ -2980,7 +3061,21 @@ async function parseAgentResult(
     return parseCodeContract(host, node, state, ctx, result.text, workspace);
   }
   if (contract !== undefined) {
-    throw new ContractError(`节点 "${node.id}" 引用了未知契约 "${contract}"`);
+    if (host.spec.contracts?.[contract] === undefined) {
+      throw new ContractError(`节点 "${node.id}" 引用了未知契约 "${contract}"`);
+    }
+    const fence = extractJsonFence(result.text);
+    if (!fence.ok) throw new ContractError(fence.error ?? `契约 ${contract} 解析失败`);
+    const validation = validateContractRaw(host.spec, contract, fence.value);
+    if (!validation.ok || validation.value === undefined) {
+      throw new ContractError(`契约 ${contract} 校验失败：${validation.errors.join('; ')}`);
+    }
+    for (const warning of validation.warnings) {
+      ctx.decisions.push({ kind: 'contract.warning', detail: warning });
+    }
+    const delta = assignCustomContractOutputs(host, node, validation.value);
+    ctx.decisions.push({ kind: 'contract.result', detail: `contract=${contract}`, outcome: 'validated' });
+    return delta;
   }
   // No contract: accept raw text or a JSON fence.
   const outputs = 'outputs' in node && node.outputs !== undefined ? node.outputs : [];
@@ -3121,6 +3216,7 @@ function buildPlanHostForOrchestrator(
     },
     ...(node.config?.maxPlanSteps !== undefined ? { maxPlanSteps: node.config.maxPlanSteps } : {}),
     resolveTemplate: host.resolveTemplate,
+    ...(host.knownTemplates !== undefined ? { knownTemplates: host.knownTemplates } : {}),
     emitEvent: (type, data) => {
       host.emitEvent(type as WorkflowEventType, data);
     },
@@ -3346,6 +3442,7 @@ async function executeAgentNode(
   const rolePrompt = rolePromptText(role);
   const rolePromptHash = rolePromptHashOf(role, rolePrompt);
   const selectedTools = selectAgentTools(host, node, role);
+  const memoryToolsSuppressed = suppressedMemoryTools(host, node, role);
   const toolSchemaHash = toolSchemaHashOf(selectedTools);
   const toolDefinitionsSkeleton = selectedTools.map((tool) => ({
     name: tool.definition.name,
@@ -3393,6 +3490,14 @@ async function executeAgentNode(
       policyOverride: policy,
     },
     async (ctx) => {
+      if (memoryToolsSuppressed.length > 0) {
+        ctx.decisions.push({
+          kind: 'memory.tools',
+          detail: `suppressed=${memoryToolsSuppressed.join(',')}`,
+          outcome: 'filtered',
+          reason: 'scope_required',
+        });
+      }
       const baseVersion = resolveBaseVersion(host, node, state);
       verifyBaseVersionStateRef(host, node, state, baseVersion);
       const workspace = new AttemptWorkspace(host.versions, ctx.executionKey, ctx.attemptKey, baseVersion);
@@ -3879,7 +3984,7 @@ function executeToolNode(
       } catch (error) {
         throw new ContractError(`产物不是合法 JSON：${error instanceof Error ? error.message : String(error)}`);
       }
-      const validation = validateBuiltinContract(contract, raw);
+      const validation = validateContractRaw(host.spec, contract, raw);
       if (!validation.ok) {
         throw new ContractError(`产物不符合契约 ${contract}：${validation.errors.join('; ')}`);
       }

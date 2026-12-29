@@ -119,7 +119,7 @@ describe('compiler graph execution', () => {
       roles: [],
       state: {
         route: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
-        steps: { reducer: { kind: 'append' }, type: 'array' },
+        steps: { reducer: { kind: 'replace' }, type: 'json', initial: [] },
         result: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
       },
       nodes: [
@@ -134,9 +134,9 @@ describe('compiler graph execution', () => {
         {
           id: 'right',
           type: 'tool',
-          tool: 'glob',
+          tool: 'fingerprint',
           outputs: ['steps'],
-          config: { params: { pattern: '**/*.ts' } },
+          config: { params: { manifestRef: 'right' } },
         },
       ],
       edges: [
@@ -500,9 +500,9 @@ describe('compiler graph execution', () => {
         {
           id: 'loop',
           type: 'tool',
-          tool: 'glob',
+          tool: 'fingerprint',
           outputs: ['status'],
-          config: { params: { pattern: '**/*' } },
+          config: { params: { manifestRef: 'm' } },
         },
       ],
       edges: [

@@ -64,7 +64,10 @@ export function registerWorkflowRoutes(app: Hono, ctx: ServerContext): void {
     }
     const revisions = ctx.specPatches.list(workflowId);
     const latest = ctx.specPatches.latestApproved(workflowId);
-    const validation = validateWorkflowSpec(effective.spec);
+    const knownTemplates = Object.fromEntries(
+      ctx.listWorkflows().map((entry) => [entry.id, entry.spec]),
+    );
+    const validation = validateWorkflowSpec(effective.spec, { knownTemplates });
     const response: WorkflowDetailResponseDto = {
       workflowId,
       name: effective.spec.name,

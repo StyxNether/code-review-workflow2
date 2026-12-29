@@ -76,8 +76,8 @@ describe('Spec validation extra review cases', () => {
       },
       nodes: [
         { id: 'start', type: 'gate', condition: 'always' },
-        { id: 'a', type: 'tool', tool: 'glob', outputs: ['out'], config: { params: { pattern: '*' } } },
-        { id: 'b', type: 'tool', tool: 'glob', outputs: ['out'], config: { params: { pattern: '*' } } },
+        { id: 'a', type: 'tool', tool: 'fingerprint', outputs: ['out'], config: { params: { manifestRef: 'a' } } },
+        { id: 'b', type: 'tool', tool: 'fingerprint', outputs: ['out'], config: { params: { manifestRef: 'b' } } },
       ],
       edges: [
         { from: 'start', to: 'a', when: "state.route === 'a'" },
@@ -94,8 +94,8 @@ describe('Spec validation extra review cases', () => {
       state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
       nodes: [
         { id: 'fork', type: 'gate', condition: 'always' },
-        { id: 'a', type: 'tool', tool: 'glob', outputs: ['out'], config: { params: { pattern: '*' } } },
-        { id: 'b', type: 'tool', tool: 'glob', outputs: ['out'], config: { params: { pattern: '*' } } },
+        { id: 'a', type: 'tool', tool: 'fingerprint', outputs: ['out'], config: { params: { manifestRef: 'a' } } },
+        { id: 'b', type: 'tool', tool: 'fingerprint', outputs: ['out'], config: { params: { manifestRef: 'b' } } },
       ],
       edges: [
         { from: 'fork', to: 'a' },
