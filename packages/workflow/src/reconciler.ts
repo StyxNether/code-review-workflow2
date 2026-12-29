@@ -19,6 +19,7 @@ import {
   type WorkLogRecord,
 } from './records.js';
 import { WorkflowEventTypeSchema } from './event-types.js';
+import { isRunLockOwnerDead } from './persistence.js';
 import { VersionStore } from './staging.js';
 
 export interface ReconcileReport {
@@ -381,10 +382,17 @@ export function reconcileRunsOnStartup(
     if (runDir === undefined) continue;
     try {
       const lockRow = owner
-        .prepare('SELECT heartbeat_at FROM run_locks WHERE run_id = ?')
-        .get(runId) as { heartbeat_at: string } | undefined;
+        .prepare('SELECT heartbeat_at, owner_pid, owner_host FROM run_locks WHERE run_id = ?')
+        .get(runId) as
+        | { heartbeat_at: string; owner_pid: number | null; owner_host: string | null }
+        | undefined;
       const lockAge = lockRow !== undefined ? Date.now() - Date.parse(lockRow.heartbeat_at) : Number.POSITIVE_INFINITY;
-      if (lockRow !== undefined && Number.isFinite(lockAge) && lockAge <= 30 * 60 * 1000) {
+      const lockFresh = lockRow !== undefined && Number.isFinite(lockAge) && lockAge <= 30 * 60 * 1000;
+      if (
+        lockRow !== undefined &&
+        lockFresh &&
+        !isRunLockOwnerDead(lockRow.owner_pid, lockRow.owner_host)
+      ) {
         continue;
       }
       const store = new VersionStore({ runDir, runId, owner });

@@ -9,6 +9,7 @@ import {
   DeletionApprovalService,
   RoleMemoryService,
   RunLockService,
+  isRunLockOwnerDead,
   RunRecordSchema,
   SessionService,
   SettingsStore,
@@ -1161,7 +1162,10 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     const lock = new RunLockService(owner, now).get(`session:${input.sessionId}`);
     if (lock !== undefined) {
       const heartbeat = Date.parse(lock.heartbeatAt);
-      const stale = !Number.isFinite(heartbeat) || now().getTime() - heartbeat > 30 * 60 * 1000;
+      const stale =
+        !Number.isFinite(heartbeat) ||
+        now().getTime() - heartbeat > 30 * 60 * 1000 ||
+        isRunLockOwnerDead(lock.ownerPid, lock.ownerHost);
       if (!stale) {
         throw new ApiError(409, 'conflict', `会话 ${input.sessionId} 正在运行另一轮`);
       }

@@ -949,7 +949,12 @@ export class SpecPatchService {
   ) {}
 
   registerBase(input: Parameters<typeof registerSpecRevision>[1]): SpecRevision {
-    return registerSpecRevision(this.owner, input);
+    return registerSpecRevision(this.owner, {
+      ...(this.defaults.knownTemplates !== undefined && input.knownTemplates === undefined
+        ? { knownTemplates: this.defaults.knownTemplates }
+        : {}),
+      ...input,
+    });
   }
 
   get(revisionId: string): SpecRevision | undefined {

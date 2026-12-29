@@ -124,6 +124,7 @@ import {
 import {
   AttemptWorkspace,
   StagingError,
+  VersionStore,
   computeManifestFromEntries,
   manifestArtifactRef,
   normalizeVersionPath,
@@ -131,7 +132,6 @@ import {
   sha256Buffer,
   type SeededVersionSpec,
   type VersionManifest,
-  type VersionStore,
 } from './staging.js';
 import {
   createReducer,
@@ -1655,6 +1655,28 @@ function materializeChildVersionOutput(
   if (existingParent !== undefined) {
     if (expectedSha === undefined || existingParent.manifest.fingerprint === expectedSha) {
       return { ...value, sha256: existingParent.manifest.fingerprint };
+    }
+  }
+  // Crash replay after copying under another name: reuse any parent version with the same content.
+  let sourceFingerprint = expectedSha;
+  if (sourceFingerprint === undefined) {
+    try {
+      const sourceStore = new VersionStore({
+        runDir: path.join(host.runsRoot, child.runId),
+        runId: child.runId,
+        owner: host.owner,
+      });
+      sourceFingerprint = sourceStore.readVersion(sourceVersion)?.manifest.fingerprint;
+    } catch {
+      sourceFingerprint = undefined;
+    }
+  }
+  if (sourceFingerprint !== undefined) {
+    const sameContent = host.versions
+      .listVersions()
+      .find((row) => row.fingerprint === sourceFingerprint);
+    if (sameContent !== undefined) {
+      return { ...value, ref: sameContent.versionName, sha256: sameContent.fingerprint };
     }
   }
   let targetName = sourceVersion;

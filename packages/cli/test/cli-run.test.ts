@@ -519,4 +519,70 @@ describe('CLI run command', () => {
       true,
     );
   });
+
+  it('runs composed custom workflows with CLI overrides', async () => {
+    const ws = makeWorkspace();
+    const workflowsDir = path.join(ws.appHome, 'workflows');
+    fs.mkdirSync(workflowsDir, { recursive: true });
+    const child = {
+      specVersion: 1,
+      id: 'custom-child',
+      name: '自定义子流程',
+      roles: [{ id: 'worker', prompt: '执行', tools: [], permissions: 'auto' }],
+      state: {
+        requirement: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+        out: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+      },
+      nodes: [
+        {
+          id: 'work',
+          type: 'agent',
+          role: 'worker',
+          task: '回声',
+          inputs: ['requirement'],
+          outputs: ['out'],
+        },
+      ],
+      edges: [],
+      entry: 'work',
+      limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 5, maxTotalTokens: 100_000 },
+    };
+    const parent = {
+      specVersion: 1,
+      id: 'custom-parent',
+      name: '自定义父流程',
+      roles: [],
+      state: {
+        requirement: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+        out: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+      },
+      nodes: [
+        {
+          id: 'sub',
+          type: 'subworkflow',
+          specRef: 'custom-child',
+          inputs: ['requirement'],
+          outputs: ['out'],
+        },
+      ],
+      edges: [],
+      entry: 'sub',
+      limits: { maxNodeExecutions: 10, maxSteps: 20, maxSubworkflowDepth: 2 },
+    };
+    fs.writeFileSync(path.join(workflowsDir, 'child.json'), JSON.stringify(child), 'utf8');
+    fs.writeFileSync(path.join(workflowsDir, 'parent.json'), JSON.stringify(parent), 'utf8');
+    const core = fakeCore(ws.appHome, [{ content: 'ECHO_CLI' }]);
+    const result = await invokeCli(
+      ['run', '写一个回声', '--workflow', 'custom-parent', '--model', 'test/model'],
+      {
+        appHome: ws.appHome,
+        homeDir: ws.homeDir,
+        cwd: ws.cwd,
+        core: core.core,
+      },
+    );
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('运行');
+    expect(result.stdout).toContain('结束：completed');
+  });
 });

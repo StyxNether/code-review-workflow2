@@ -44,6 +44,16 @@ describe('B-4: server startup runs the reconciler', () => {
     const orphanPath = path.join(runDir, 'worklogs', 'ghost@1', 'ghost@1@1.jsonl');
     fs.mkdirSync(path.dirname(orphanPath), { recursive: true });
     fs.writeFileSync(orphanPath, '{"orphan":true}\n', 'utf8');
+    const orphanStaging = path.join(runDir, '.staging', 'dead@1', 'dead@1@1');
+    fs.mkdirSync(orphanStaging, { recursive: true });
+    fs.writeFileSync(path.join(orphanStaging, 'partial.txt'), 'x', 'utf8');
+    // Fresh-heartbeat lock owned by a dead same-host process must not block cleanup.
+    const nowIso = new Date().toISOString();
+    owner
+      .prepare(
+        'INSERT INTO run_locks (run_id, owner_id, acquired_at, heartbeat_at, owner_pid, owner_host) VALUES (?,?,?,?,?,?)',
+      )
+      .run(runId, 'dead-owner', nowIso, nowIso, 999999, os.hostname());
 
     const infos: string[] = [];
     const errors: string[] = [];
@@ -61,10 +71,12 @@ describe('B-4: server startup runs the reconciler', () => {
       expect(runJson.ok).toBe(true);
       expect(runJson.ok && runJson.data !== undefined ? runJson.data.id : undefined).toBe(runId);
       expect(fs.existsSync(orphanPath)).toBe(false);
+      expect(fs.existsSync(orphanStaging)).toBe(false);
       const quarantineDir = path.join(appHome, 'runs', '.reconcile-quarantine');
       expect(fs.existsSync(quarantineDir)).toBe(true);
       expect(infos.join(' ')).toContain('启动对账完成');
       expect(infos.join(' ')).toContain('重建 run.json=1');
+      expect(infos.join(' ')).toContain('staging=1');
       expect(errors).toEqual([]);
     } finally {
       await ctx.close();

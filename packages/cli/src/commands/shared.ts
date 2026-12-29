@@ -259,7 +259,8 @@ export function applySpecOverrides(spec: WorkflowSpec, options: SpecOverrideOpti
     if (Object.keys(config).length > 0) node.config = config;
   }
   try {
-    return parseWorkflowSpec(clone);
+    // Shape-normalize only; cross-workflow template references are validated with the registry at run time.
+    return WorkflowSpecSchema.parse(clone);
   } catch (error) {
     throw new CliError(`应用 CLI 覆盖后 Spec 无效：${error instanceof Error ? error.message : String(error)}`, 2);
   }

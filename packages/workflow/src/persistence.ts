@@ -1493,11 +1493,18 @@ function isProcessAlive(pid: number): boolean {
  * when its heartbeat is recent (hard crash / power loss), while locks from
  * another host or legacy rows without PID fall back to the heartbeat TTL.
  */
+export function isRunLockOwnerDead(
+  ownerPid: number | null | undefined,
+  ownerHost: string | null | undefined,
+): boolean {
+  if (ownerPid === null || ownerPid === undefined) return false;
+  if (ownerHost === null || ownerHost === undefined) return false;
+  if (ownerHost !== os.hostname()) return false;
+  return !isProcessAlive(ownerPid);
+}
+
 function isDeadSameHostOwner(row: StoredRunLockRow): boolean {
-  if (row.owner_pid === null || row.owner_pid === undefined) return false;
-  if (row.owner_host === null || row.owner_host === undefined) return false;
-  if (row.owner_host !== os.hostname()) return false;
-  return !isProcessAlive(row.owner_pid);
+  return isRunLockOwnerDead(row.owner_pid, row.owner_host);
 }
 
 function storedLockToRow(row: StoredRunLockRow): RunLockRow {
