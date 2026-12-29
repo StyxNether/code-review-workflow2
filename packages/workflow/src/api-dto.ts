@@ -392,8 +392,36 @@ export interface WorkflowCatalogSummaryDto {
   pendingPatches: number;
 }
 
+/** Invalid custom workflow file under `<appHome>/workflows` (file name only, no host paths). */
+export interface WorkflowFileIssueDto {
+  file: string;
+  errors: string[];
+}
+
 export interface WorkflowListResponseDto {
   workflows: WorkflowCatalogSummaryDto[];
+  /** Invalid workflow files discovered during the latest scan (visible to Web/CLI). */
+  errors?: WorkflowFileIssueDto[];
+}
+
+export const WorkflowValidateRequestSchema = z
+  .strictObject({
+    /** Raw JSON or YAML workflow document text. */
+    content: z.string().min(1).max(500_000).optional(),
+    /** Parsed workflow document object. */
+    spec: z.record(z.string(), z.unknown()).optional(),
+  })
+  .refine((value) => (value.content !== undefined) !== (value.spec !== undefined), {
+    message: '必须且只能提供 content 或 spec 之一',
+  });
+export type WorkflowValidateRequest = z.infer<typeof WorkflowValidateRequestSchema>;
+
+export interface WorkflowValidateResponseDto {
+  valid: boolean;
+  errors: string[];
+  specId?: string;
+  specHash?: string;
+  mermaid?: string;
 }
 
 export interface SpecRevisionDto {

@@ -40,7 +40,11 @@ function readCaseFile(filePath: string): EvalCaseDefinition {
     throw new CliError(`无法读取评测用例 ${filePath}：${formatErrorMessage(error)}`, 2);
   }
   try {
-    return parseEvalCase(raw, path.basename(filePath));
+    const definition = parseEvalCase(raw, path.basename(filePath));
+    if (definition.spec !== undefined && !path.isAbsolute(definition.spec)) {
+      return { ...definition, spec: path.resolve(path.dirname(filePath), definition.spec) };
+    }
+    return definition;
   } catch (error) {
     throw new CliError(formatErrorMessage(error), 2);
   }

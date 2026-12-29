@@ -448,10 +448,17 @@ describe('M6 real vendored core adapter', () => {
     expect(encodeLogs.map((log) => log.outcome)).toEqual(['abandoned', 'completed']);
     expect(encodeLogs[0]?.error?.category).toBe('contract');
     expect(scripted.requests).toHaveLength(6);
-    // state.usage only aggregates completed attempts (the abandoned first attempt stays in WorkLog/budget).
-    expect((result.state.usage as { calls: number }).calls).toBe(4);
+    // Unified usage: state.usage, run.json.usage and cache.calls all include
+    // every attempt (the abandoned first attempt stays in WorkLog/budget too).
+    expect((result.state.usage as { calls: number }).calls).toBe(6);
     const workLogUsageCalls = result.workLogs.reduce((sum, log) => sum + log.usage.length, 0);
     expect(workLogUsageCalls).toBe(6);
+    const runJson = JSON.parse(fs.readFileSync(path.join(result.runDir, 'run.json'), 'utf8')) as {
+      usage?: { calls?: number };
+      cache?: { calls?: number };
+    };
+    expect(runJson.usage?.calls).toBe(6);
+    expect(runJson.cache?.calls).toBe(6);
     const reviewLog = result.workLogs.find((log) => log.nodeId === 'review');
     expect(reviewLog?.toolEvents.map((event) => `${event.name}:${event.status}`)).toEqual([
       'read_file:ok',

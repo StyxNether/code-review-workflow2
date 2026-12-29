@@ -1,0 +1,42 @@
+{
+  "id": "human-approval-approve",
+  "title": "human_approval 交互中断→批准→approved 分支（自定义 Spec）",
+  "kind": "workflow",
+  "spec": "../specs/human-approval-demo.json",
+  "input": {},
+  "approvalDecisions": [{ "decision": "approve", "reason": "演示批准" }],
+  "model": {
+    "steps": [
+      {
+        "content": "APPROVED_RESULT",
+        "usage": { "inputTokens": 6, "outputTokens": 2, "cachedTokens": 2 }
+      }
+    ]
+  },
+  "expect": {
+    "status": "completed",
+    "state": {
+      "result": "APPROVED_RESULT",
+      "approvalDecision": "approve"
+    },
+    "contracts": {
+      "stateKeys": ["result", "approvalDecision"]
+    },
+    "trajectory": {
+      "modelCalls": 1,
+      "allowedTools": [],
+      "forbiddenTools": ["read_file", "write_file", "edit_file"],
+      "nodeWorkLogs": { "approve": 2, "approved_path": 1 },
+      "noDuplicateConsecutiveModelCalls": true,
+      "deniedApprovalDecisions": 0
+    },
+    "usage": {
+      "calls": 1,
+      "inputTokens": 6,
+      "outputTokens": 2,
+      "cachedTokens": 2,
+      "minCacheHitRate": 0.33,
+      "maxCacheHitRate": 0.34
+    }
+  }
+}

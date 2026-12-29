@@ -14,7 +14,7 @@ const REVIEWER_ROLE: RoleSpec = {
 const FIXER_ROLE: RoleSpec = {
   id: 'fixer',
   prompt:
-    '你是修复工程师。根据审查 findings 修改代码，只写 staging；最终回答只包含唯一 ```json 围栏，符合 fix_result 契约（fixes 覆盖全部 finding_id）。',
+    '你是修复工程师。根据审查 findings 修改代码，只写 staging；最终回答只包含唯一 ```json 围栏，符合 fix_result 契约（fixes 覆盖所需 finding_id：up-to 至少覆盖全部阻断 findings，exact 覆盖全部 findings）。',
   tools: ['read_file', 'write_file', 'edit_file', 'apply_patch', 'glob', 'grep', 'run_command', 'memory_search', 'remember'],
   permissions: 'auto',
   memory: { scope: 'project', enabled: true },
@@ -202,7 +202,6 @@ export const parallelReviewTemplate: WorkflowSpec = {
     maxTotalTokens: 260_000,
     maxSteps: 120,
     maxDepth: 2,
-    maxParallelBranches: 2,
   },
   memory: { enabled: true, read: 'role', write: 'role', topK: 6 },
   metadata: { tags: ['builtin', 'parallel'], templateOf: 'parallel-review' },

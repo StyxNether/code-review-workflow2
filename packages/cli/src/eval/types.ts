@@ -95,16 +95,38 @@ export const EvalExpectSchema = z.strictObject({
   usage: UsageExpectationSchema.optional(),
 });
 
-export const EvalCaseSchema = z.strictObject({
-  id: z.string().regex(/^[a-z0-9][a-z0-9-_]{0,63}$/),
-  title: z.string().min(1).max(200),
-  kind: z.literal('workflow').default('workflow'),
-  workflow: z.string().min(1).max(100),
-  input: z.record(z.string(), z.unknown()).default({}),
-  files: z.record(z.string(), z.string()).optional(),
-  model: z.strictObject({ steps: z.array(ModelStepSchema).min(1) }),
-  expect: EvalExpectSchema,
+const ApprovalDecisionStepSchema = z.strictObject({
+  decision: z.enum(['approve', 'deny']),
+  reason: z.string().max(500).optional(),
 });
+
+export const EvalCaseSchema = z
+  .strictObject({
+    id: z.string().regex(/^[a-z0-9][a-z0-9-_]{0,63}$/),
+    title: z.string().min(1).max(200),
+    kind: z.literal('workflow').default('workflow'),
+    /** Built-in template id (mutually exclusive with `spec`). */
+    workflow: z.string().min(1).max(100).optional(),
+    /** Path to a JSON/YAML Spec file (relative to the case file directory). */
+    spec: z.string().min(1).max(300).optional(),
+    input: z.record(z.string(), z.unknown()).default({}),
+    files: z.record(z.string(), z.string()).optional(),
+    /** Scripted approval decisions for interactive human_approval interrupts. */
+    approvalDecisions: z.array(ApprovalDecisionStepSchema).optional(),
+    model: z.strictObject({ steps: z.array(ModelStepSchema).min(1) }),
+    expect: EvalExpectSchema,
+  })
+  .superRefine((value, ctx) => {
+    const hasWorkflow = value.workflow !== undefined;
+    const hasSpec = value.spec !== undefined;
+    if (hasWorkflow === hasSpec) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['workflow'],
+        message: '必须且只能提供 workflow（内置模板）或 spec（Spec 文件）之一',
+      });
+    }
+  });
 
 export type EvalCaseDefinition = z.infer<typeof EvalCaseSchema>;
 export type EvalFileExpectation = z.infer<typeof FileExpectationSchema>;

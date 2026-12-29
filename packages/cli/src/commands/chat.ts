@@ -1,6 +1,7 @@
 import {
   resolveChatExitCode,
   type SessionRoundResult,
+  type WorkflowSpec,
 } from '@crw2/workflow';
 import { flagSet, optionValue, parseArgs, type FlagSpec } from '../args.js';
 import { CliError, CliUsageError, formatErrorMessage } from '../errors.js';
@@ -14,7 +15,10 @@ import {
   parseRoundsMode,
   parseThinkingFlag,
   resolveModelRefOption,
+  resolveWorkflowChoice,
   sanitizeCliText,
+  stateHas,
+  stateHasType,
 } from './shared.js';
 import { blockingCountFromState, startEventPrinter } from './run-common.js';
 
@@ -25,6 +29,7 @@ export const CHAT_HELP = `用法：crw2 chat [消息...] [选项]
 选项：
   -f, --file <文件>          以既有代码开始会话（与 --resume 互斥）
       --resume <sessionId>   恢复会话（恢复设置/版本起点/记忆作用域）
+      --spec <id|file>       会话工作流 Spec（须声明 user_message 与 orchestrator_route；默认 chat-session）
       --max-iter <n>         CLI 轮次 0–10
       --rounds-mode <m>      up-to | exact
       --severe-only          仅严重 findings 阻塞
@@ -38,6 +43,7 @@ export const CHAT_HELP = `用法：crw2 chat [消息...] [选项]
 const CHAT_FLAGS: readonly FlagSpec[] = [
   { name: 'file', alias: 'f', takesValue: true },
   { name: 'resume', takesValue: true },
+  { name: 'spec', takesValue: true },
   { name: 'max-iter', takesValue: true },
   { name: 'rounds-mode', takesValue: true },
   { name: 'severe-only' },
@@ -72,6 +78,7 @@ export async function runChat(argv: readonly string[], runtime: CliRuntime): Pro
   }
   const fileArg = optionValue(parsed, 'file');
   const resumeArg = optionValue(parsed, 'resume');
+  const specArg = optionValue(parsed, 'spec');
   if (fileArg !== undefined && resumeArg !== undefined) {
     throw new CliUsageError('chat 的 -f/--file 与 --resume 互斥，不能同时使用');
   }
@@ -108,6 +115,22 @@ export async function runChat(argv: readonly string[], runtime: CliRuntime): Pro
       throw new CliError(`settings.json 无效：${snapshot.errors.join('; ')}`, 2);
     }
     const settings = snapshot.settings;
+    let customSpec: WorkflowSpec | undefined;
+    if (specArg !== undefined) {
+      customSpec = resolveWorkflowChoice(runtime, specArg, ctx).spec;
+      if (!stateHas(customSpec, 'user_message')) {
+        throw new CliError('chat --spec 工作流必须声明 state.user_message（用户消息）', 2);
+      }
+      if (!stateHasType(customSpec, 'user_message', ['string'])) {
+        throw new CliError('chat --spec 工作流 state.user_message 类型应为 string', 2);
+      }
+      if (!stateHas(customSpec, 'orchestrator_route')) {
+        throw new CliError('chat --spec 工作流必须声明 state.orchestrator_route（编排路由输出）', 2);
+      }
+      if (!stateHasType(customSpec, 'orchestrator_route', ['route', 'json', 'object'])) {
+        throw new CliError('chat --spec 工作流 state.orchestrator_route 类型应为 route（或 json/object）', 2);
+      }
+    }
     let sessionId: string | undefined;
     if (resumeArg !== undefined) {
       try {
@@ -162,6 +185,7 @@ export async function runChat(argv: readonly string[], runtime: CliRuntime): Pro
           ...(modelRefFlag !== undefined ? { modelRef: modelRefFlag } : {}),
           ...(flagSet(parsed, 'no-exec') ? { disableExec: true } : {}),
           ...(firstRound && seedFilesInput !== undefined ? { seedFiles: [seedFilesInput] } : {}),
+          ...(customSpec !== undefined ? { spec: customSpec } : {}),
         });
         firstRound = false;
         unsubscribe();

@@ -530,7 +530,7 @@ export interface NodeContextStore {
     epochNo: number,
     options?: { includeAbandoned?: boolean; attemptKey?: string },
   ): NodeMessageRow[];
-  getPromptMessages(contextKey: string, epochNo: number, currentAttemptKey?: string): NodeMessageRow[];
+  getPromptMessages(contextKey: string, epochNo: number): NodeMessageRow[];
   compactContext(params: CompactContextParams): CompactionResult;
 }
 
@@ -969,9 +969,8 @@ export class SqliteNodeContextStore implements NodeContextStore {
     return rows.map(rowToMessage);
   }
 
-  getPromptMessages(contextKey: string, epochNo: number, currentAttemptKey?: string): NodeMessageRow[] {
+  getPromptMessages(contextKey: string, epochNo: number): NodeMessageRow[] {
     parseContextKey(contextKey);
-    if (currentAttemptKey !== undefined) parseAttemptKey(currentAttemptKey);
     const rows = this.owner
       .prepare(
         `SELECT * FROM node_messages

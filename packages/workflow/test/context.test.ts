@@ -394,19 +394,14 @@ describe('epoch binding and SQLite NodeContext store stub', () => {
       'attempt3-in-progress',
     ]);
 
-    const prompt = store.getPromptMessages(contextKey, 1, 'review@1@3');
-    expect(prompt.map((message) => message.contentRef)).toEqual(['attempt1', 'attempt3-in-progress']);
-    const promptNewAttempt = store.getPromptMessages(contextKey, 1, 'review@1@4');
-    expect(promptNewAttempt.map((message) => message.contentRef)).toEqual([
-      'attempt1',
-      'attempt3-in-progress',
-    ]);
-    expect(store.getPromptMessages(contextKey, 1, 'review@1@2').map((m) => m.contentRef)).toEqual([
+    // getPromptMessages only returns committed rows of the epoch; callers that
+    // need a specific attempt filter by attemptKey themselves.
+    expect(store.getPromptMessages(contextKey, 1).map((message) => message.contentRef)).toEqual([
       'attempt1',
       'attempt3-in-progress',
     ]);
     expect(store.markAttemptAbandoned(contextKey, 1, 'review@1@3')).toBe(1);
-    expect(store.getPromptMessages(contextKey, 1, 'review@1@3').map((m) => m.contentRef)).toEqual([
+    expect(store.getPromptMessages(contextKey, 1).map((m) => m.contentRef)).toEqual([
       'attempt1',
     ]);
   });

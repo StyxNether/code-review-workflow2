@@ -2,7 +2,10 @@ import type { Context, Hono } from 'hono';
 import {
   SpecPatchDecisionRequestSchema,
   SpecPatchProposeRequestSchema,
+  WorkflowValidateRequestSchema,
+  compileWorkflow,
   exportWorkflowMermaid,
+  parseWorkflowDocument,
   validateWorkflowSpec,
   type SpecRevision,
   type SpecRevisionDto,
@@ -10,10 +13,21 @@ import {
   type WorkflowCatalogSummaryDto,
   type WorkflowDetailResponseDto,
   type WorkflowListResponseDto,
+  type WorkflowSpec,
+  type WorkflowValidateResponseDto,
 } from '@crw2/workflow';
 import type { ServerContext } from '../context.js';
 import { ApiError } from '../errors.js';
 import { parseWith, readJsonBody, requireParam } from '../http.js';
+
+/** Known templates for cross-workflow validation: effective approved revisions, not raw files. */
+function knownTemplatesFor(ctx: ServerContext): Record<string, WorkflowSpec> {
+  const known: Record<string, WorkflowSpec> = {};
+  for (const entry of ctx.listWorkflows()) {
+    known[entry.id] = ctx.specPatches.latestApproved(entry.id)?.spec ?? entry.spec;
+  }
+  return known;
+}
 
 function toRevisionDto(revision: SpecRevision, includeSpec = false): SpecRevisionDto {
   return {
@@ -52,7 +66,49 @@ export function registerWorkflowRoutes(app: Hono, ctx: ServerContext): void {
         pendingPatches: revisions.filter((revision) => revision.status === 'proposed').length,
       };
     });
-    const response: WorkflowListResponseDto = { workflows };
+    const errors = ctx.getWorkflowFileErrors();
+    const response: WorkflowListResponseDto = { workflows, ...(errors.length > 0 ? { errors } : {}) };
+    return c.json(response);
+  });
+
+  app.post('/api/workflows/validate', async (c: Context) => {
+    const raw = await readJsonBody(c);
+    const body = parseWith(WorkflowValidateRequestSchema, raw, '工作流校验参数不正确');
+    const knownTemplates = knownTemplatesFor(ctx);
+    const errors: string[] = [];
+    let parsed: unknown = body.spec;
+    if (body.content !== undefined) {
+      const trimmed = body.content.trimStart();
+      const fileName = trimmed.startsWith('{') || trimmed.startsWith('[') ? 'workflow.json' : 'workflow.yaml';
+      try {
+        parsed = parseWorkflowDocument(body.content, fileName);
+      } catch (error) {
+        errors.push(ctx.sanitize(error instanceof Error ? error.message : String(error)));
+      }
+    }
+    let response: WorkflowValidateResponseDto = { valid: false, errors };
+    if (errors.length === 0) {
+      const validation = validateWorkflowSpec(parsed, { knownTemplates });
+      if (!validation.valid) {
+        response = { valid: false, errors: validation.errors.map((message) => ctx.sanitize(message)) };
+      } else {
+        try {
+          const compiled = compileWorkflow(parsed, { knownTemplates });
+          response = {
+            valid: true,
+            errors: [],
+            specId: compiled.spec.id,
+            specHash: compiled.specHash,
+            mermaid: compiled.mermaid,
+          };
+        } catch (error) {
+          response = {
+            valid: false,
+            errors: [ctx.sanitize(error instanceof Error ? error.message : String(error))],
+          };
+        }
+      }
+    }
     return c.json(response);
   });
 
@@ -64,9 +120,7 @@ export function registerWorkflowRoutes(app: Hono, ctx: ServerContext): void {
     }
     const revisions = ctx.specPatches.list(workflowId);
     const latest = ctx.specPatches.latestApproved(workflowId);
-    const knownTemplates = Object.fromEntries(
-      ctx.listWorkflows().map((entry) => [entry.id, entry.spec]),
-    );
+    const knownTemplates = knownTemplatesFor(ctx);
     const validation = validateWorkflowSpec(effective.spec, { knownTemplates });
     const response: WorkflowDetailResponseDto = {
       workflowId,

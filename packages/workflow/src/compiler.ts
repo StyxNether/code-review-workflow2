@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { Annotation, Command, END, START, StateGraph, interrupt } from '@langchain/langgraph';
 import type { BaseCheckpointSaver } from '@langchain/langgraph-checkpoint';
 import { canonicalJson } from '@cra2/protocol';
-import { BudgetExhaustedError } from './contracts.js';
+import { BudgetExhaustedError, computeBlockingCount } from './contracts.js';
 import {
   compileCondition,
   evaluateCondition,
@@ -14,11 +14,10 @@ import {
   createInitialState,
   createReducer,
   assertJsonSerializable,
-  mergeFindingsReducer,
-  sumUsageReducer,
+  mergeFixesStates,
+  mergeFindingsStates,
+  mergeUsageStates,
   validateStateUpdate,
-  type FindingsState,
-  type FixesState,
   type WorkflowState,
 } from './state.js';
 import {
@@ -238,56 +237,6 @@ function normalizeApprovalResume(value: unknown): 'approve' | 'deny' {
   );
 }
 
-function mergeFixesValues(values: readonly unknown[]): FixesState {
-  const fixes = new Map<string, FixesState['fixes'][number]>();
-  const deleted = new Set<string>();
-  for (const value of values) {
-    if (value === null || value === undefined) continue;
-    if (typeof value !== 'object' || Array.isArray(value)) {
-      throw new TypeError('merge(fixes): 输入必须是 { fixes: [...] } 对象');
-    }
-    const record = value as { fixes?: unknown; deleted?: unknown };
-    if (Array.isArray(record.fixes)) {
-      for (const item of record.fixes) {
-        if (item === null || typeof item !== 'object' || Array.isArray(item)) {
-          throw new TypeError('merge(fixes): fix item 必须是对象');
-        }
-        const fix = item as FixesState['fixes'][number];
-        if (typeof fix.finding_id !== 'string' || fix.finding_id.length === 0) {
-          throw new TypeError('merge(fixes): fix item 缺少 finding_id');
-        }
-        fixes.set(fix.finding_id, fix);
-      }
-    }
-    if (Array.isArray(record.deleted)) {
-      for (const path of record.deleted) {
-        if (typeof path === 'string') deleted.add(path);
-      }
-    }
-  }
-  const result: FixesState = { fixes: [...fixes.values()] };
-  if (deleted.size > 0) result.deleted = [...deleted].sort();
-  return result;
-}
-
-function mergeFindingsValues(values: readonly unknown[]): FindingsState {
-  let accumulator: unknown = null;
-  for (const value of values) {
-    accumulator = mergeFindingsReducer(accumulator, value);
-  }
-  return accumulator === null
-    ? { findings: [], summary: '' }
-    : (accumulator as FindingsState);
-}
-
-function mergeUsageValues(values: readonly unknown[]): unknown {
-  let accumulator: unknown = null;
-  for (const value of values) {
-    accumulator = sumUsageReducer(accumulator, value);
-  }
-  return accumulator;
-}
-
 function createDefaultExecutor(node: NodeSpec): NodeExecutor {
   switch (node.type) {
     case 'gate':
@@ -300,18 +249,19 @@ function createDefaultExecutor(node: NodeSpec): NodeExecutor {
       return ({ state }) => {
         if (node.outputs.length === 0) return {};
         if (node.strategy === 'findings') {
-          const merged = mergeFindingsValues(node.inputs.map((key) => state[key] ?? null));
+          const merged = mergeFindingsStates(node.inputs.map((key) => state[key] ?? null));
           const update: Record<string, unknown> = {};
           for (const output of node.outputs) update[output] = merged;
+          update.blockingCount = computeBlockingCount(merged.findings, state.severeOnly === true);
           return update;
         }
         if (node.strategy === 'usage') {
-          const merged = mergeUsageValues(node.inputs.map((key) => state[key] ?? null));
+          const merged = mergeUsageStates(node.inputs.map((key) => state[key] ?? null));
           const update: Record<string, unknown> = {};
           for (const output of node.outputs) update[output] = merged;
           return update;
         }
-        const merged = mergeFixesValues(node.inputs.map((key) => state[key] ?? null));
+        const merged = mergeFixesStates(node.inputs.map((key) => state[key] ?? null));
         const update: Record<string, unknown> = {};
         for (const output of node.outputs) update[output] = merged;
         return update;

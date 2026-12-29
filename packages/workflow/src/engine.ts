@@ -593,6 +593,28 @@ function usageFromState(state: Record<string, unknown>): RunRecord['usage'] {
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
+function byModelFromWorkLogs(
+  workLogs: readonly WorkLogRecord[],
+): Record<string, { calls: number; inputTokens: number; outputTokens: number; cachedTokens?: number }> | undefined {
+  const byModel: Record<
+    string,
+    { calls: number; inputTokens: number; outputTokens: number; cachedTokens?: number }
+  > = {};
+  for (const log of workLogs) {
+    for (const entry of log.usage) {
+      const model = byModel[entry.model] ?? { calls: 0, inputTokens: 0, outputTokens: 0 };
+      model.calls += 1;
+      model.inputTokens += entry.input;
+      model.outputTokens += entry.output;
+      if (entry.cachedTokens !== undefined) {
+        model.cachedTokens = (model.cachedTokens ?? 0) + entry.cachedTokens;
+      }
+      byModel[entry.model] = model;
+    }
+  }
+  return Object.keys(byModel).length > 0 ? byModel : undefined;
+}
+
 function usageFromWorkLogs(workLogs: readonly WorkLogRecord[]): RunRecord['usage'] {
   let calls = 0;
   let inputTokens = 0;
@@ -721,16 +743,7 @@ function finalizeRun(input: {
   readonly interrupt?: { readonly nodeId: string; readonly value: unknown };
   readonly now: () => Date;
 }): RunWorkflowResult {
-  const finalState: Record<string, unknown> = {
-    ...input.state,
-    status: input.status,
-    error:
-      input.error !== undefined
-        ? input.error
-        : (input.state.error ?? null),
-  };
-  const validated = finalState as WorkflowState;
-  writeStateSnapshot(input.runDir, finalState, { specHash: input.specHash });
+  const validatedState = { ...input.state } as Record<string, unknown>;
   const workLogs: WorkLogRecord[] = listIndexedWorkLogs(input.owner, input.runId)
     .map((row) => {
       try {
@@ -740,9 +753,27 @@ function finalizeRun(input: {
       }
     })
     .filter((record): record is WorkLogRecord => record !== undefined);
-  const usage = usageFromWorkLogs(workLogs) ?? usageFromState(finalState);
-  const cacheLogs = [...workLogs, ...listDescendantWorkLogs(input.owner, input.runId)];
-  const cache = cacheFromWorkLogs(cacheLogs);
+  // Unified usage accounting: run.json usage/cache and final state.usage all
+  // cover the whole run tree (own run + descendant runs/calls) across every
+  // attempt (including abandoned retries) so sessions summing state.usage and
+  // reports comparing run.json.usage/cache see identical call totals.
+  const treeWorkLogs = [...workLogs, ...listDescendantWorkLogs(input.owner, input.runId)];
+  const usage = usageFromWorkLogs(treeWorkLogs) ?? usageFromState(validatedState);
+  if (usage !== undefined) {
+    const byModel = byModelFromWorkLogs(treeWorkLogs);
+    validatedState.usage = { ...usage, ...(byModel !== undefined ? { byModel } : {}) };
+  }
+  const cache = cacheFromWorkLogs(treeWorkLogs);
+  const finalState: Record<string, unknown> = {
+    ...validatedState,
+    status: input.status,
+    error:
+      input.error !== undefined
+        ? input.error
+        : (validatedState.error ?? null),
+  };
+  const validated = finalState as WorkflowState;
+  writeStateSnapshot(input.runDir, finalState, { specHash: input.specHash });
   const budget = budgetFromSnapshot(input.hostBundle.budget.snapshot());
   const finishedAt = input.now().toISOString();
   const record = createRunRecord({

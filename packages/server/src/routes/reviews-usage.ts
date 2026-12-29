@@ -77,6 +77,9 @@ export function registerReviewsAndUsageRoutes(app: Hono, ctx: ServerContext): vo
     const summaries = ctx.listRunSummaries();
     const runs: UsageRunSummaryDto[] = [];
     const totals = { runs: 0, calls: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+    // RunRecord.usage/cache and state.usage now cover the whole run tree, so
+    // child subworkflow/plan runs must not be summed again at the top level.
+    const TREE_CHILD_KINDS = new Set(['subworkflow', 'plan']);
     for (const item of summaries) {
       const record = item.record;
       if (
@@ -86,6 +89,7 @@ export function registerReviewsAndUsageRoutes(app: Hono, ctx: ServerContext): vo
       ) {
         continue;
       }
+      if (TREE_CHILD_KINDS.has(record.kind)) continue;
       runs.push({
         runId: record.id,
         ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),

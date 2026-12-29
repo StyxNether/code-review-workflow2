@@ -9,7 +9,10 @@ import {
   getBuiltinTemplate,
   getSqliteOwner,
   migrateSqliteSchema,
+  parseWorkflowDocument,
+  parseWorkflowSpec,
   resolveStateDeclarations,
+  resumeWorkflow,
   runWorkflow,
   validateFixResult,
   validateReviewResult,
@@ -140,7 +143,10 @@ function collectTrace(
       toolEventCount += 1;
     }
     for (const decision of log.decisions) {
-      if (decision.kind === 'approval' && decision.outcome === 'denied') {
+      if (
+        (decision.kind === 'approval' || decision.kind === 'human_approval') &&
+        (decision.outcome === 'deny' || decision.outcome === 'denied')
+      ) {
         deniedApprovalDecisions += 1;
       }
     }
@@ -445,13 +451,17 @@ function evaluateCaseChecks(
       }
     }
     if (trajectory.maxAttemptsPerNode !== undefined) {
-      const attemptsByExecution = new Map<string, number>();
+      // Count distinct attemptKey values; an interrupted human_approval attempt
+      // has an interrupted + final WorkLog record for the same attemptKey.
+      const attemptsByExecution = new Map<string, Set<string>>();
       for (const log of workLogs) {
         const key = `${log.nodeId}|${log.executionKey}`;
-        attemptsByExecution.set(key, (attemptsByExecution.get(key) ?? 0) + 1);
+        const attempts = attemptsByExecution.get(key) ?? new Set<string>();
+        attempts.add(log.attemptKey);
+        attemptsByExecution.set(key, attempts);
       }
       const offenders = [...attemptsByExecution.entries()].filter(
-        ([, count]) => count > trajectory.maxAttemptsPerNode!,
+        ([, attempts]) => attempts.size > trajectory.maxAttemptsPerNode!,
       );
       addCheck(
         checks,
@@ -459,7 +469,7 @@ function evaluateCaseChecks(
         offenders.length === 0,
         offenders.length === 0
           ? `每节点单次执行尝试数 <= ${String(trajectory.maxAttemptsPerNode)}`
-          : `超过上限：${offenders.map(([key, count]) => `${key}=${String(count)}`).join(', ')}`,
+          : `超过上限：${offenders.map(([key, attempts]) => `${key}=${String(attempts.size)}`).join(', ')}`,
       );
     }
     if (trajectory.noDuplicateConsecutiveModelCalls === true) {
@@ -549,7 +559,29 @@ interface EvalRunOptions {
   readonly clock?: () => Date;
 }
 
-function resolveCaseSpec(workflow: string): WorkflowSpec {
+function resolveCaseSpec(definition: EvalCaseDefinition): WorkflowSpec {
+  if (definition.spec !== undefined) {
+    const filePath = path.resolve(definition.spec);
+    let text: string;
+    try {
+      text = fs.readFileSync(filePath, 'utf8');
+    } catch (error) {
+      throw new Error(
+        `无法读取 Spec 文件 ${definition.spec}：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    let raw: unknown;
+    try {
+      raw = parseWorkflowDocument(text, filePath);
+      return parseWorkflowSpec(raw);
+    } catch (error) {
+      throw new Error(
+        `Spec 文件无效 ${definition.spec}：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  const workflow = definition.workflow;
+  if (workflow === undefined) throw new Error('评测用例缺少 workflow/spec');
   const template = getBuiltinTemplate(workflow);
   if (template === undefined) {
     throw new Error(`工作流不存在：${workflow}`);
@@ -577,8 +609,9 @@ async function runOneCase(
         definition.model.steps as unknown as readonly ScriptedModelEntry[],
       );
       const core = createFakeCoreRuntime({ llm: model, appHome: tempDir });
-      const spec = resolveCaseSpec(definition.workflow);
+      const spec = resolveCaseSpec(definition);
       const input: Record<string, unknown> = { ...definition.input };
+      const declarations = resolveStateDeclarations(spec);
       let seedFiles: { targetName: string; files: { path: string; content: string }[] }[] | undefined;
       if (definition.files !== undefined) {
         const files = Object.entries(definition.files).map(([filePath, content]) => ({
@@ -586,21 +619,55 @@ async function runOneCase(
           content,
         }));
         seedFiles = [{ targetName: 'code_base', files }];
-        if (input.input_kind === undefined) input.input_kind = 'existing';
-        if (input.code_ref === undefined && resolveStateDeclarations(spec).has('code_ref')) {
+        if (input.input_kind === undefined && declarations.has('input_kind')) {
+          input.input_kind = 'existing';
+        }
+        if (input.code_ref === undefined && declarations.has('code_ref')) {
           input.code_ref = { kind: 'version', ref: 'code_base' };
         }
       }
-      const result = await runWorkflow({
+      const approvalDecisions = definition.approvalDecisions ?? [];
+      const interactive = approvalDecisions.length > 0;
+      let result = await runWorkflow({
         owner,
         core,
         runsRoot,
         spec,
         input,
         ...(seedFiles !== undefined ? { seedFiles } : {}),
+        ...(interactive ? { interactionMode: 'interactive' as const } : {}),
         defaultModelRef: 'fake:scripted',
         now: options.clock ?? (() => new Date('2026-01-01T00:00:00.000Z')),
       });
+      let decisionIndex = 0;
+      while (result.status === 'interrupted' && decisionIndex < approvalDecisions.length) {
+        const step = approvalDecisions[decisionIndex]!;
+        result = await resumeWorkflow({
+          owner,
+          core,
+          runsRoot,
+          runId: result.runId,
+          resumeValue: {
+            decision: step.decision,
+            ...(step.reason !== undefined ? { reason: step.reason } : {}),
+          },
+          interactionMode: 'interactive',
+          now: options.clock ?? (() => new Date('2026-01-01T00:00:00.000Z')),
+        });
+        decisionIndex += 1;
+      }
+      if (approvalDecisions.length > 0) {
+        if (result.status === 'interrupted') {
+          throw new Error(
+            `human_approval 仍处于 interrupted（已消费 ${decisionIndex}/${approvalDecisions.length} 个 approvalDecisions）`,
+          );
+        }
+        if (decisionIndex < approvalDecisions.length) {
+          throw new Error(
+            `approvalDecisions 未全部消费（${decisionIndex}/${approvalDecisions.length}）`,
+          );
+        }
+      }
       const evaluated = evaluateCaseChecks(definition, result, model, owner);
       checks = evaluated.checks;
       usage = evaluated.usage;

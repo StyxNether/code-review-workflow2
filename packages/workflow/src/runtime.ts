@@ -135,7 +135,9 @@ import {
 } from './staging.js';
 import {
   createReducer,
-  mergeFindingsReducer,
+  mergeFixesStates,
+  mergeFindingsStates,
+  mergeUsageStates,
   sumUsageReducer,
   validateStateValue,
   type ArtifactRef,
@@ -359,7 +361,7 @@ const DEFAULT_ROLE_PROMPTS: Record<string, string> = {
   reviewer:
     '你是代码审查员。使用只读工具检查当前代码版本，只报告可定位的问题；最终回答给出唯一 ```json 围栏，符合 review_result 契约（findings 可为空数组，但空时必须说明检查过什么）。',
   fixer:
-    '你是修复工程师。根据审查 findings 修改 staging 工作根代码；最终回答给出唯一 ```json 围栏，符合 fix_result 契约（fixes 覆盖全部 finding_id）。',
+    '你是修复工程师。根据审查 findings 修改 staging 工作根代码；最终回答给出唯一 ```json 围栏，符合 fix_result 契约（fixes 覆盖所需 finding_id：up-to 至少覆盖全部阻断 findings，exact 覆盖全部 findings）。',
   orchestrator:
     '你是会话编排器。不调用任何工具，只输出结构化路由或受限计划；最终回答给出唯一 ```json 围栏。',
 };
@@ -876,8 +878,10 @@ function writeAttemptWorkLog(
   outcome: WorkLogOutcome,
   error?: unknown,
   durationMs?: number,
+  recordIdOverride?: string,
 ): void {
-  const recordId = `wl_${sha256Hex(`${host.runId}|${ctx.attemptKey}`).slice(0, 20)}`;
+  const recordId =
+    recordIdOverride ?? `wl_${sha256Hex(`${host.runId}|${ctx.attemptKey}`).slice(0, 20)}`;
   const existing = host.owner
     .prepare('SELECT id FROM work_logs WHERE record_id = ?')
     .get(recordId) as { id: number } | undefined;
@@ -1154,6 +1158,22 @@ async function runNodeWithAttempts(
       if (isGraphInterrupt(error)) {
         // LangGraph interrupt bubbles to the checkpointer; keep the attempt
         // 'started' so resume continues the same execution without replays.
+        // Record an immutable interrupted WorkLog now; resume appends the
+        // final outcome record for the same attempt (distinct recordId).
+        try {
+          const interruptRecordId = `wl_${sha256Hex(`${host.runId}|${ctx.attemptKey}|interrupted`).slice(0, 20)}`;
+          writeAttemptWorkLog(
+            host,
+            node,
+            ctx,
+            'interrupted',
+            undefined,
+            Math.max(0, Date.now() - ctx.startedAtMs),
+            interruptRecordId,
+          );
+        } catch {
+          // Interrupt must propagate even if the audit record cannot be written.
+        }
         throw error;
       }
       if (error instanceof CrashSignalError) {
@@ -1254,7 +1274,7 @@ function readAttemptHistory(
   attemptKey: string,
 ): ChatMessage[] {
   return host.contextStore
-    .getPromptMessages(contextKey, epochNo, attemptKey)
+    .getPromptMessages(contextKey, epochNo)
     .filter((row) => row.attemptKey !== attemptKey)
     .map(decodeMessageRow);
 }
@@ -1532,6 +1552,16 @@ function truncateText(text: string, max = 20000): string {
 }
 
 function resolveBaseVersion(host: NodeRuntimeHost, node: NodeSpec, state: WorkflowState): string | undefined {
+  if (node.type === 'agent' && node.config?.baseVersion !== undefined) {
+    const key = node.config.baseVersion;
+    const explicit = readVersionRef(state[key]);
+    if (explicit === undefined) {
+      throw new ContractError(
+        `节点 "${node.id}" 的 config.baseVersion state.${key} 未提供版本引用`,
+      );
+    }
+    return explicit;
+  }
   const refs: string[] = [];
   const inputs = 'inputs' in node && node.inputs !== undefined ? node.inputs : [];
   for (const key of inputs) {
@@ -1564,7 +1594,15 @@ function verifyBaseVersionStateRef(
 ): void {
   if (baseVersion === undefined) return;
   const inputs = 'inputs' in node && node.inputs !== undefined ? node.inputs : [];
-  for (const key of inputs) {
+  const keys = [...inputs];
+  if (
+    node.type === 'agent' &&
+    node.config?.baseVersion !== undefined &&
+    !keys.includes(node.config.baseVersion)
+  ) {
+    keys.push(node.config.baseVersion);
+  }
+  for (const key of keys) {
     const value = state[key];
     if (
       isRecord(value) &&
@@ -1742,14 +1780,10 @@ function findFindingsInput(
   node: NodeSpec,
   state: WorkflowState,
 ): FindingsState | undefined {
+  // Only declared node inputs are considered; never guess by state key name.
   const inputs = 'inputs' in node && node.inputs !== undefined ? node.inputs : [];
   for (const key of inputs) {
     if (isFindingsState(state[key])) return state[key] as FindingsState;
-  }
-  for (const key of Object.keys(state)) {
-    if (isFindingsState(state[key]) && (key.includes('review') || key.includes('finding'))) {
-      return state[key] as FindingsState;
-    }
   }
   return undefined;
 }
@@ -2651,8 +2685,24 @@ async function parseFixContract(
   const fence = extractJsonFence(text);
   if (!fence.ok) throw new ContractError(fence.error ?? 'fix_result 解析失败');
   const findingsState = findFindingsInput(node, state);
-  const requiredIds = findingsState?.findings.map((finding) => finding.id).filter((id): id is string => id !== undefined) ?? [];
-  const validation = validateFixResult(fence.value, { requiredFindingIds: requiredIds });
+  const allFindings = findingsState?.findings ?? [];
+  const allIds = allFindings
+    .map((finding) => finding.id)
+    .filter((id): id is string => id !== undefined);
+  // up-to only requires blocking findings (severe+general, or severe only);
+  // exact/polish rounds cover every finding from the latest review.
+  const severeOnly = state.severeOnly === true;
+  const blockingIds = allFindings
+    .filter((finding) =>
+      severeOnly ? finding.severity === '严重' : finding.severity !== '建议',
+    )
+    .map((finding) => finding.id)
+    .filter((id): id is string => id !== undefined);
+  const requiredIds = state.roundsMode === 'exact' ? allIds : blockingIds;
+  const validation = validateFixResult(fence.value, {
+    requiredFindingIds: requiredIds,
+    allowedFindingIds: allIds,
+  });
   if (!validation.ok || validation.value === undefined) {
     throw new ContractError(`fix_result 契约校验失败：${validation.errors.join('; ')}`);
   }
@@ -4039,17 +4089,16 @@ function executeToolNode(
     }
     case 'merge_findings': {
       const inputs = args.inputs as string[];
-      let accumulator: unknown = null;
-      for (const input of inputs) {
+      const values = inputs.map((input) => {
         let value: unknown = state[input];
         if (value === undefined) {
           // Accept an artifact path relative to runDir.
           const filePath = resolveArtifactPath(host, input);
           if (fs.existsSync(filePath)) value = JSON.parse(fs.readFileSync(filePath, 'utf8'));
         }
-        accumulator = mergeFindingsReducer(accumulator, value);
-      }
-      const merged = (accumulator ?? { findings: [], summary: '' }) as FindingsState;
+        return value;
+      });
+      const merged = mergeFindingsStates(values);
       return {
         value: merged,
         findings: merged,
@@ -4232,29 +4281,6 @@ function executeGateNode(
   );
 }
 
-function mergeFixesValues(values: readonly unknown[]): FixesState {
-  const fixes = new Map<string, FixesState['fixes'][number]>();
-  const deleted = new Set<string>();
-  for (const value of values) {
-    if (value === null || value === undefined) continue;
-    if (!isRecord(value)) throw new ContractError('merge(fixes): 输入必须是 { fixes: [...] }');
-    if (Array.isArray(value.fixes)) {
-      for (const item of value.fixes) {
-        if (!isRecord(item) || typeof item.finding_id !== 'string') {
-          throw new ContractError('merge(fixes): fix item 必须包含 finding_id');
-        }
-        fixes.set(item.finding_id, item as unknown as FixesState['fixes'][number]);
-      }
-    }
-    if (Array.isArray(value.deleted)) {
-      for (const item of value.deleted) if (typeof item === 'string') deleted.add(item);
-    }
-  }
-  const result: FixesState = { fixes: [...fixes.values()] };
-  if (deleted.size > 0) result.deleted = [...deleted].sort();
-  return result;
-}
-
 function executeMergeNode(
   host: NodeRuntimeHost,
   node: Extract<NodeSpec, { type: 'merge' }>,
@@ -4276,18 +4302,21 @@ function executeMergeNode(
     async (ctx) => {
       const inputs = node.inputs.map((key) => state[key] ?? null);
       const delta: Record<string, unknown> = {};
-      if (node.strategy === 'findings') {
-        let accumulator: unknown = null;
-        for (const input of inputs) accumulator = mergeFindingsReducer(accumulator, input);
-        const merged = (accumulator ?? { findings: [], summary: '' }) as FindingsState;
-        for (const output of node.outputs) delta[output] = merged;
-        delta.blockingCount = computeBlockingCount(merged.findings, state.severeOnly === true);
-      } else if (node.strategy === 'fixes') {
-        const merged = mergeFixesValues(inputs);
-        for (const output of node.outputs) delta[output] = merged;
-      } else {
-        const usage = addUsageEntriesFromUsageValues(inputs);
-        for (const output of node.outputs) delta[output] = usage;
+      try {
+        if (node.strategy === 'findings') {
+          const merged = mergeFindingsStates(inputs);
+          for (const output of node.outputs) delta[output] = merged;
+          delta.blockingCount = computeBlockingCount(merged.findings, state.severeOnly === true);
+        } else if (node.strategy === 'fixes') {
+          const merged = mergeFixesStates(inputs);
+          for (const output of node.outputs) delta[output] = merged;
+        } else {
+          const usage = mergeUsageStates(inputs);
+          for (const output of node.outputs) delta[output] = usage;
+        }
+      } catch (error) {
+        if (error instanceof TypeError) throw new ContractError(error.message);
+        throw error;
       }
       ctx.decisions.push({
         kind: 'merge',
@@ -4297,32 +4326,6 @@ function executeMergeNode(
       return { delta };
     },
   );
-}
-
-function addUsageEntriesFromUsageValues(values: readonly unknown[]): UsageTotals {
-  let accumulator: UsageTotals = emptyUsageTotals();
-  for (const value of values) {
-    if (value === null || value === undefined) continue;
-    if (!isRecord(value)) throw new ContractError('merge(usage): 输入必须是 usage 对象');
-    const other = value as unknown as UsageTotals;
-    accumulator = {
-      calls: accumulator.calls + (other.calls ?? 0),
-      inputTokens: accumulator.inputTokens + (other.inputTokens ?? 0),
-      outputTokens: accumulator.outputTokens + (other.outputTokens ?? 0),
-    };
-    const cached = (accumulator.cachedTokens ?? 0) + (other.cachedTokens ?? 0);
-    if (accumulator.cachedTokens !== undefined || other.cachedTokens !== undefined) {
-      accumulator.cachedTokens = cached;
-    }
-    const reasoning = (accumulator.reasoningTokens ?? 0) + (other.reasoningTokens ?? 0);
-    if (accumulator.reasoningTokens !== undefined || other.reasoningTokens !== undefined) {
-      accumulator.reasoningTokens = reasoning;
-    }
-  }
-  if (accumulator.cachedTokens !== undefined && accumulator.inputTokens > 0) {
-    accumulator.cacheHitRate = Math.min(1, accumulator.cachedTokens / accumulator.inputTokens);
-  }
-  return accumulator;
 }
 
 function normalizeApprovalResumeValue(value: unknown): {

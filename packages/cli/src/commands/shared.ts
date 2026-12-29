@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  BUILTIN_STATE_KEYS,
   computeSpecHash,
+  createInitialState,
   exportWorkflowMermaid,
   getBuiltinTemplate,
   listBuiltinTemplateIds,
@@ -17,6 +19,7 @@ import {
   type PermissionMode,
   type RoundsMode,
   type SeedFileVersion,
+  type StateValueType,
   type WorkflowSpec,
 } from '@crw2/workflow';
 import type { ServerContext } from '@crw2/server';
@@ -80,6 +83,63 @@ export function parsePermissionMode(value: string | undefined): PermissionMode |
   return value;
 }
 
+const ALLOWED_CONTROL_INPUTS = new Set(['maxIterations', 'roundsMode', 'severeOnly']);
+
+/**
+ * Parses `--input <json>` into a raw state input object. Built-in engine
+ * control keys may not be overridden (except the safe round/mode/severe keys
+ * with range validation), mirroring the server's run input guard.
+ */
+export function parseCliInputJson(value: string | undefined): Record<string, unknown> | undefined {
+  if (value === undefined) return undefined;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(value) as unknown;
+  } catch (error) {
+    throw new CliUsageError(
+      `--input 必须是合法 JSON 对象：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new CliUsageError('--input 必须是 JSON 对象（键值对）');
+  }
+  const result: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if ((BUILTIN_STATE_KEYS as readonly string[]).includes(key)) {
+      if (!ALLOWED_CONTROL_INPUTS.has(key)) {
+        throw new CliUsageError(`--input 不能覆盖内置控制键：${key}`);
+      }
+      if (key === 'maxIterations') {
+        if (typeof val !== 'number' || !Number.isInteger(val) || val < 0 || val > 10) {
+          throw new CliUsageError('--input.maxIterations 必须是 0–10 的整数');
+        }
+      } else if (key === 'roundsMode') {
+        if (val !== 'up-to' && val !== 'exact') {
+          throw new CliUsageError('--input.roundsMode 只支持 up-to 或 exact');
+        }
+      } else if (key === 'severeOnly' && typeof val !== 'boolean') {
+        throw new CliUsageError('--input.severeOnly 必须是布尔值');
+      }
+    }
+    result[key] = val;
+  }
+  return result;
+}
+
+/** Validates merged run input against the resolved Spec's declared state keys/types. */
+export function validateInputForSpec(
+  spec: WorkflowSpec,
+  input: Record<string, unknown>,
+): void {
+  try {
+    createInitialState(spec, input);
+  } catch (error) {
+    throw new CliUsageError(
+      `运行输入无效：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 export function resolveModelRefOption(options: {
   readonly model?: string;
   readonly provider?: string;
@@ -120,6 +180,7 @@ function knownWorkflowTemplates(
     if (spec !== undefined) known[id] = spec;
   }
   const workflowsDir = path.join(appHome, 'workflows');
+  const candidates: Record<string, WorkflowSpec> = {};
   try {
     for (const entry of fs.readdirSync(workflowsDir, { withFileTypes: true })) {
       if (!entry.isFile() || !/\.(json|ya?ml)$/i.test(entry.name)) continue;
@@ -129,13 +190,28 @@ function knownWorkflowTemplates(
           entry.name,
         );
         const parsed = WorkflowSpecSchema.safeParse(raw);
-        if (parsed.success && !Object.hasOwn(known, parsed.data.id)) known[parsed.data.id] = parsed.data;
+        if (parsed.success && !Object.hasOwn(known, parsed.data.id) && !Object.hasOwn(candidates, parsed.data.id)) {
+          candidates[parsed.data.id] = parsed.data;
+        }
       } catch {
         // invalid custom files are reported when selected or by server refreshWorkflows
       }
     }
   } catch {
     // workflows directory may not exist
+  }
+  // Iteratively drop custom files that fail semantic validation or depend on
+  // another dropped custom workflow; registry mirrors the server two-pass load.
+  for (const [id, spec] of Object.entries(candidates)) known[id] = spec;
+  let pruned = true;
+  while (pruned) {
+    pruned = false;
+    for (const [id, spec] of Object.entries(candidates)) {
+      if (validateWorkflowSpec(spec, { knownTemplates: known }).valid) continue;
+      delete known[id];
+      delete candidates[id];
+      pruned = true;
+    }
   }
   for (const spec of extra) {
     if (!Object.hasOwn(known, spec.id)) known[spec.id] = spec;
@@ -200,7 +276,7 @@ export function resolveWorkflowChoice(
   if (looksLikeFile && fs.existsSync(absolute)) {
     const known = knownWorkflowTemplates(
       runtime.appHome,
-      ctx?.listWorkflows().map((entry) => entry.spec) ?? [],
+      ctx?.listWorkflows().map((entry) => ctx.specPatches.latestApproved(entry.id)?.spec ?? entry.spec) ?? [],
     );
     const spec = loadSpecFile(absolute, runtime.io.cwd, known);
     return { spec, specHash: computeSpecHash(spec), sourceLabel: `Spec 文件 ${value}` };
@@ -428,6 +504,16 @@ export function buildSeedFileVersion(files: readonly CollectedSeedFile[]): SeedF
 
 export function stateHas(spec: WorkflowSpec, key: string): boolean {
   return resolveStateDeclarations(spec).has(key);
+}
+
+/** True when `key` is declared with one of the allowed state value types. */
+export function stateHasType(
+  spec: WorkflowSpec,
+  key: string,
+  allowed: readonly StateValueType[],
+): boolean {
+  const declaration = resolveStateDeclarations(spec).get(key);
+  return declaration !== undefined && allowed.includes(declaration.type);
 }
 
 /** Mermaid export helper shared by `graph` and `run` summaries. */

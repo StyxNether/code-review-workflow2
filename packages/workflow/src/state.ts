@@ -443,6 +443,53 @@ export function sumUsageReducer(left: unknown, right: unknown): UsageTotals {
   return summed;
 }
 
+/**
+ * Deterministic findings merge over an ordered list of inputs (shared by the
+ * compiler's default merge executor and NodeRuntime so both stay identical).
+ */
+export function mergeFindingsStates(values: readonly unknown[]): FindingsState {
+  let accumulator: unknown = null;
+  for (const value of values) accumulator = mergeFindingsReducer(accumulator, value);
+  return accumulator === null ? { findings: [], summary: '' } : (accumulator as FindingsState);
+}
+
+/**
+ * Deterministic fixes merge over ordered inputs: last item per finding_id wins
+ * and deleted paths are unioned + sorted (shared by compiler/runtime).
+ */
+export function mergeFixesStates(values: readonly unknown[]): FixesState {
+  const fixes = new Map<string, FixItem>();
+  const deleted = new Set<string>();
+  for (const value of values) {
+    if (value === null || value === undefined) continue;
+    if (!isRecord(value)) throw new TypeError('merge(fixes): 输入必须是 { fixes: [...] } 对象');
+    if (Array.isArray(value.fixes)) {
+      for (const item of value.fixes) {
+        if (!isRecord(item)) throw new TypeError('merge(fixes): fix item 必须是对象');
+        if (typeof item.finding_id !== 'string' || item.finding_id.length === 0) {
+          throw new TypeError('merge(fixes): fix item 缺少 finding_id');
+        }
+        fixes.set(item.finding_id, item as unknown as FixItem);
+      }
+    }
+    if (Array.isArray(value.deleted)) {
+      for (const path of value.deleted) if (typeof path === 'string') deleted.add(path);
+    }
+  }
+  const result: FixesState = { fixes: [...fixes.values()] };
+  if (deleted.size > 0) result.deleted = [...deleted].sort();
+  return result;
+}
+
+/** Deterministic usage summation over ordered inputs (shared by compiler/runtime). */
+export function mergeUsageStates(values: readonly unknown[]): UsageTotals {
+  let accumulator: unknown = null;
+  for (const value of values) accumulator = sumUsageReducer(accumulator, value);
+  return accumulator === null
+    ? { calls: 0, inputTokens: 0, outputTokens: 0 }
+    : (accumulator as UsageTotals);
+}
+
 /** First fatal error wins; siblings aborting later never overwrite the latched error. */
 export function errorLatchReducer(left: unknown, right: unknown): LatchedError | null {
   if (left !== null && left !== undefined) return left as LatchedError;

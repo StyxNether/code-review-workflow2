@@ -29,14 +29,18 @@ describe('CLI eval command', () => {
         usage: { calls: number };
       }>;
     };
-    expect(report.total).toBe(3);
-    expect(report.passed).toBe(3);
+    expect(report.total).toBe(7);
+    expect(report.passed).toBe(7);
     expect(report.failed).toBe(0);
-    expect(report.totals.calls).toBe(20);
-    expect(report.totals.cachedTokens).toBe(44);
+    expect(report.totals.calls).toBe(29);
+    expect(report.totals.cachedTokens).toBe(62);
     expect(report.cases.map((item) => item.id)).toEqual([
+      'chat-session-ask',
       'contract-retry',
       'existing-code-fix',
+      'human-approval-approve',
+      'human-approval-deny',
+      'parallel-review',
       'review-fix-loop',
     ]);
     expect(report.cases.every((item) => item.status === 'pass')).toBe(true);
@@ -49,7 +53,7 @@ describe('CLI eval command', () => {
     });
     expect(markdown.code).toBe(0);
     expect(markdown.stdout).toContain('# crw2 eval 报告');
-    expect(markdown.stdout).toContain('3 / 3 通过');
+    expect(markdown.stdout).toContain('7 / 7 通过');
 
     const single = await invokeCli(['eval', '--json', '--fixture', 'review-fix-loop'], {
       appHome: ws.appHome,
@@ -58,6 +62,23 @@ describe('CLI eval command', () => {
     });
     expect(single.code).toBe(0);
     expect((JSON.parse(single.stdout) as { total: number }).total).toBe(1);
+
+    const customSpecCase = await invokeCli(
+      ['eval', '--json', '--fixture', 'human-approval-approve'],
+      {
+        appHome: ws.appHome,
+        homeDir: ws.homeDir,
+        cwd: ws.cwd,
+      },
+    );
+    expect(customSpecCase.code).toBe(0);
+    const customReport = JSON.parse(customSpecCase.stdout) as {
+      total: number;
+      passed: number;
+      cases: Array<{ id: string; status: string }>;
+    };
+    expect(customReport).toMatchObject({ total: 1, passed: 1 });
+    expect(customReport.cases[0]?.id).toBe('human-approval-approve');
 
     const outFile = path.join(ws.base, 'eval', 'report.json');
     const written = await invokeCli(['eval', '--json', '--fixture', 'contract-retry', '-o', outFile], {

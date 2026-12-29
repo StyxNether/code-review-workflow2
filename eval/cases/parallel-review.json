@@ -1,0 +1,98 @@
+{
+  "id": "parallel-review",
+  "title": "parallel-review 双视角并行审查→去重 merge→修复→复审干净（产物/契约/轨迹/成本）",
+  "kind": "workflow",
+  "workflow": "parallel-review",
+  "input": {
+    "requirement": "实现安全除法并修复问题\n```ts\nexport function div(a: number, b: number) { return a * b; }\n```",
+    "maxIterations": 1,
+    "roundsMode": "up-to"
+  },
+  "files": {
+    "src/a.ts": "export function div(a: number, b: number) {\n  return a * b;\n}\n"
+  },
+  "model": {
+    "steps": [
+      {
+        "content": "```json\n{\"findings\":[{\"severity\":\"严重\",\"location\":\"src/a.ts:2\",\"issue\":\"除法返回乘法\",\"suggestion\":\"改为 a / b\",\"views\":[\"correctness\"]}],\"summary\":\"初始双视角审查\"}\n```\n",
+        "usage": { "inputTokens": 6, "outputTokens": 1, "cachedTokens": 2 }
+      },
+      {
+        "content": "```json\n{\"findings\":[{\"severity\":\"一般\",\"location\":\"src/a.ts:2\",\"issue\":\"除法返回乘法\",\"suggestion\":\"改为 a / b\",\"views\":[\"security\"]},{\"severity\":\"一般\",\"location\":\"src/a.ts:1\",\"issue\":\"缺少入参校验\",\"suggestion\":\"校验除数\",\"views\":[\"security\"]}],\"summary\":\"初始双视角审查\"}\n```\n",
+        "usage": { "inputTokens": 6, "outputTokens": 1, "cachedTokens": 2 }
+      },
+      {
+        "toolCalls": [
+          {
+            "id": "c1",
+            "name": "edit_file",
+            "arguments": {
+              "path": "src/a.ts",
+              "oldText": "return a * b;",
+              "newText": "return a / b;"
+            }
+          }
+        ],
+        "usage": { "inputTokens": 6, "outputTokens": 1, "cachedTokens": 2 }
+      },
+      {
+        "content": "```json\n{\"fixes\":[{\"finding_id\":\"f-1\",\"status\":\"fixed\",\"note\":\"已处理合并后的 finding f-1\"},{\"finding_id\":\"f-2\",\"status\":\"fixed\",\"note\":\"已处理合并后的 finding f-2\"}]}\n```\n",
+        "usage": { "inputTokens": 6, "outputTokens": 1, "cachedTokens": 2 }
+      },
+      {
+        "content": "```json\n{\"findings\":[],\"summary\":\"复审通过\"}\n```\n",
+        "usage": { "inputTokens": 6, "outputTokens": 1, "cachedTokens": 2 }
+      },
+      {
+        "content": "```json\n{\"findings\":[],\"summary\":\"复审通过\"}\n```\n",
+        "usage": { "inputTokens": 6, "outputTokens": 1, "cachedTokens": 2 }
+      }
+    ]
+  },
+  "expect": {
+    "status": "completed",
+    "blockingCount": 0,
+    "state": {
+      "fixRounds": 1,
+      "review": { "findings": [], "summary": "复审通过" }
+    },
+    "versions": ["code_base", "code_v1"],
+    "findingsCount": 0,
+    "fixesCount": 2,
+    "files": {
+      "code_v1": {
+        "src/a.ts": { "exists": true, "contains": "return a / b;", "notContains": "return a * b;" }
+      }
+    },
+    "contracts": {
+      "fixResult": true,
+      "stateKeys": ["code_ref", "review", "fixes", "blockingCount"]
+    },
+    "trajectory": {
+      "modelCalls": 6,
+      "requiredTools": ["edit_file"],
+      "allowedTools": ["edit_file"],
+      "forbiddenTools": ["read_file", "write_file", "run_command"],
+      "toolEventCount": 1,
+      "nodeWorkLogs": {
+        "prepare": 1,
+        "review_correctness": 2,
+        "review_security": 2,
+        "merge_reviews": 2,
+        "gate": 2,
+        "fix": 1
+      },
+      "maxAttemptsPerNode": 1,
+      "noDuplicateConsecutiveModelCalls": true,
+      "deniedApprovalDecisions": 0
+    },
+    "usage": {
+      "calls": 6,
+      "inputTokens": 36,
+      "outputTokens": 6,
+      "cachedTokens": 12,
+      "minCacheHitRate": 0.33,
+      "maxCacheHitRate": 0.34
+    }
+  }
+}

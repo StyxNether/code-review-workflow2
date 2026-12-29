@@ -21,6 +21,7 @@
 - [功能特性](#功能特性)
 - [快速开始（从零跑通真实 LLM）](#快速开始从零跑通真实-llm)
 - [工作流图（mermaid）](#工作流图mermaid)
+- [自定义工作流与角色（扩展指南）](#自定义工作流与角色扩展指南)
 - [Web 使用](#web-使用)
 - [CLI 使用示例](#cli-使用示例)
 - [评测（eval）](#评测eval)
@@ -92,7 +93,7 @@ flowchart LR
 - **节点（Node）**：工作流图中的执行单元，按 `type` 判别：`agent` / `tool` / `gate` / `merge` / `human_approval` / `subworkflow` / `orchestrator`。
 - **记忆按角色**：同一角色跨节点共享角色记忆——canonical append-only 事件日志 `memory/roles/<roleId>/events.jsonl` + 可重建 SQLite FTS5 投影 + 只读 `MEMORY.md`；键 `(roleId, scope, sessionId|projectId)`；不同角色隔离。
 - **上下文按节点**：每个节点以 `contextKey` 持久标识（`executionKey = nodeId@executionNo`、`attemptKey = executionKey@attemptNo`），消息只追加并标注 `committed`/`abandoned`；Spec/提示词/工具哈希漂移或压缩会开启新纪元（epoch）；节点间不共享消息历史。
-- **节点工作日志**：每次节点尝试落一条不可变、版本化 `WorkLogRecord`（三层标识、输入/输出引用、前缀指纹、决策、工具事件、审批、记忆、usage/缓存、预算变化、耗时、错误/重试）。
+- **节点工作日志**：每次节点尝试落一条不可变、版本化 `WorkLogRecord`（三层标识、输入/输出引用、前缀指纹、决策、工具事件、审批、记忆、usage/缓存、预算变化、耗时、错误/重试）；`human_approval` 中断时额外写一条 `outcome: interrupted` 记录，恢复后为同一尝试追加最终 outcome 记录。
 - **工作流规格（Spec）**：JSON/YAML 声明式定义（`roles` / `nodes` / `edges` / `entry` / `limits` / `orchestration` / `state` / `metadata`），Zod 校验后编译为 `StateGraph`；修改只能经 `propose_spec_patch` 提案 → 校验/diff → 审批 → 不可变修订 → 编译。
 
 ## 功能特性
@@ -210,7 +211,7 @@ workspace/code_v1/manifest.json
 pnpm crw2 eval
 ```
 
-预期末尾出现 `3 / 3 通过`（`contract-retry`、`existing-code-fix`、`review-fix-loop`，全程使用 fake port + 脚本化模型，不联网）。
+预期末尾出现 `7 / 7 通过`（`chat-session-ask`、`contract-retry`、`existing-code-fix`、`human-approval-approve`、`human-approval-deny`、`parallel-review`、`review-fix-loop`，全程使用 fake port + 脚本化模型，不联网；其中人工审批用例通过 `approvalDecisions` 驱动交互批准/拒绝，并支持 `spec` 指向自定义 Spec 文件）。
 
 ```bash
 pnpm crw2 graph --spec review-fix-loop
@@ -269,9 +270,77 @@ flowchart TD
 
 数据流与调用栈详见 [docs/Design.md](docs/Design.md)（§3.2 运行拓扑、§5 编译器、§8 上下文、§10 记录）。
 
-![Web 运行详情页（工作流图、节点面板、findings/fixes、版本 diff）](docs/images/run-detail.png)
+## 自定义工作流与角色（扩展指南）
+
+工作流完全由**声明式 Spec（JSON/YAML）**定义，新增流程/角色/条件分支/人工审批只需写 Spec 文件，不用改源码或重新编译。
+
+### 最小示例（YAML）
+
+```yaml
+specVersion: 1
+id: my-review
+name: 我的审查流程
+roles:
+  - id: helper
+    prompt: 你是审查助手，只输出 review_result JSON 契约。
+    tools: [read_file, glob, grep, memory_search, remember]
+    permissions: auto
+    memory: { scope: project, enabled: true }
+state:
+  requirement: { reducer: { kind: replace }, type: string, initial: "" }
+  review_result:
+    reducer: { kind: replace }
+    type: findings
+    initial: { findings: [], summary: "" }
+nodes:
+  - id: review
+    type: agent
+    role: helper
+    task: 审查输入代码
+    inputs: [requirement]
+    outputs: [review_result]
+    contract: review_result
+edges: []
+entry: review
+limits: { maxNodeExecutions: 5, maxToolRounds: 10, maxTotalTokens: 80000 }
+```
+
+等价 JSON 使用相同字段（`specVersion`/`id`/`name`/`roles`/`state`/`nodes`/`edges`/`entry`/`limits`，可选 `orchestration`/`contracts`/`memory`/`metadata`）；YAML 由 `yaml` 解析，节点 `config`、`state` reducer/type 与 `limits` 都会做严格校验。自定义角色与内置角色（`encoder`/`reviewer`/`fixer`/`orchestrator`）可混合使用，同一角色跨节点共享角色记忆。
+
+### 校验、运行与放置位置
+
+```bash
+pnpm crw2 graph --spec ./my-review.yaml        # 校验 + 导出 mermaid（无效 Spec 退出 2 并列出错误）
+pnpm crw2 run --spec ./my-review.yaml --input '{"requirement":"审查代码\n```ts\nconst a = 1;\n```"}' --no-stream
+pnpm crw2 review a.js --spec ./my-review.yaml  # 自定义单审查流程（须声明 requirement/review_result，整项目还须 code_ref）
+pnpm crw2 chat "你好" --spec ./my-review.yaml  # 自定义会话流程（须声明 user_message/orchestrator_route）
+```
+
+- 把文件放进数据目录 `~/.crw2/workflows/<id>.json|.yaml`（设置 `CRW2_HOME` 时为其 `workflows/`），服务端会热扫描注册：可用 `--workflow <id>`、Web 运行记录页选择或 `pnpm crw2 graph --spec <id>`。
+- 无效自定义文件不会注册，但错误会通过 `GET /api/workflows`（`errors[]`，仅文件名与消息）返回并显示在 Web “工作流与补丁”页；也可用 `POST /api/workflows/validate`（Web 页“校验 Spec”表单）粘贴 JSON/YAML 正文，返回 `{valid, errors, specId, specHash, mermaid}`，不注册、不运行。
+- `subworkflow.specRef` 与 `orchestration.allowedTemplates/allowedNodes` 可引用内置模板或已注册的自定义工作流（服务端两阶段加载；CLI `--spec` 文件校验同样使用 `~/.crw2/workflows` 注册表）。
+
+### 支持范围与限制
+
+- **节点类型固定 7 类**：`agent` / `tool` / `gate` / `merge` / `human_approval` / `subworkflow` / `orchestrator`；`tool` 节点仅支持确定性工具白名单（`copy_version` / `compute_manifest` / `validate_contract` / `fingerprint` / `merge_findings` / `propose_spec_patch`），其他工具请用于 `agent` 节点。
+- **契约**：内置 `review_result` / `fix_result` / `code_result`（及编排器 `orchestrator_route` / `orchestrator_plan`）；`contracts` 可声明 JSON-Schema 子集对象（`type`/`enum`/`required`/`properties`/`additionalProperties`/`items`/长度、数值、数组范围），在 agent 输出与 `validate_contract` 中统一校验。
+- **角色与记忆**：角色声明 `tools` 包含 `memory_search`/`remember` 且节点 `memory.read/write`、`memory.enabled` 与作用域（会话/`--workspace` 项目）允许时即可使用；无作用域时运行时隐藏记忆工具并记录一次 `memory.tools` 决策。`promptRef` 只是 `prompt` 的字面文本别名（不读取外部文件，推荐直接用 `prompt`）。
+- **显式基础版本**：agent 节点 `config.baseVersion` 指定一个类型为 `ref` 的已声明 state key，优先于按 inputs 自动推断 base 版本。
+- **并行**：无条件多出边 fan-out、条件路由用 `when`（命名条件或受控表达式 `state.fixRounds < state.maxIterations`）；并行分支若同时写同一 replace 控制键（`blockingCount`/`fixRounds`/`approvalDecision` 等）会在校验期报错，必须改为独立 key 或经 `merge` 汇聚。限额不提供 `maxParallelBranches`，并发开销由预算/步数/节点执行上限约束。
+- **修复契约覆盖范围**：`up-to` 模式只要求覆盖阻断 findings（严重+一般，`--severe-only` 时仅严重）；`exact` 模式覆盖全部 findings；无 inputs 声明的 findings 不会被按 key 名猜测。
+- **编排器**：`orchestrator` 节点角色必须为内置 `orchestrator` 或声明 `orchestration: true` 且工具集为空；`mode: plan` 需要 `orchestration` 白名单；自定义会话 Spec 不自动获得并行审查能力。
+- **eval**：用例可写 `"spec": "../specs/my-workflow.json"`（相对用例文件所在目录）评测自定义 Spec；`approvalDecisions` 可为 `human_approval` 用例提供交互批准/拒绝序列（全程 fake port，不联网）。
+
+### 作者模式与补丁审批
+
+- **工作流文件 = 作者模式的真源**：直接修改 `~/.crw2/workflows/<id>.json|yaml`（或修改内置模板源码并重新构建）后，扫描会把该内容注册为新的已批准基础修订（`actor: author`、`rationale` 含 `author-mode`）并立即生效；即使此前存在已批准的补丁修订，也会被文件新内容覆盖（改回旧内容同样重新提升为最新基础修订；扫描到的文件哈希持久化在数据目录 `workflow-author-state.json`，跨进程重启同样生效，状态文件缺失时以当前文件初始化）。
+- **补丁生命周期**仍是 Agent/Web 修改流程的受控通道：`propose_spec_patch`/Web 补丁提案 → 校验/diff → 明确批准 → 不可变 `spec_revisions` → 编译；文件未变时最新已批准补丁修订保持生效；运行中的 run 始终使用自身 `spec.json` 快照，新修订只影响后续 run 或显式 `restart`。本地单用户下文件直改绕过补丁审批是明确的设计取舍（作者可信）。
 
 ## Web 使用
+
+![Web 运行详情页（工作流图、节点面板、findings/fixes、版本 diff）](docs/images/run-detail.png)
+
+▶ [Web 演示录屏（约 14 秒，WebM；fake 模型注入：运行 `review-fix-loop` → 时间线/节点/版本 diff → 工作流页校验自定义 Spec）](docs/demo/demo.webm)
 
 1. 启动服务并自动打开浏览器：
 
@@ -293,7 +362,7 @@ flowchart TD
    - **操作**：`continue`（续跑中断运行）、`restart`（从版本新建运行）、取消；
    - **审批**：人工确认、删除文件审批（path/hash/size/reason）与高风险命令审批弹窗。
 4. **会话页**：新建会话（可绑定工作区启用项目级角色记忆），输入消息由 `orchestrator` 路由到 `code` / `review` / `review_fix` / `ask`；每轮生成独立运行记录，跨轮版本连续；可恢复历史会话。
-5. **工作流与补丁页**：查看内置/自定义 Spec、mermaid、修订历史；提交 JSON Patch 提案并审批/拒绝。
+5. **工作流与补丁页**：查看内置/自定义 Spec、mermaid、修订历史；提交 JSON Patch 提案并审批/拒绝；查看无效 `workflows/` 文件错误，并用“校验 Spec”表单粘贴 JSON/YAML 校验并返回 mermaid。
 6. **角色记忆页**：按角色/作用域查看条目、搜索、追加 `correct` 编辑、触发整理、回滚整理批次。
 
 安全边界：服务只绑定 `127.0.0.1`；所有 `/api/*` 需要 cookie（或 `Authorization: Bearer <token>`）；静态资源带严格 CSP；默认非交互 CLI 的所有审批请求 fail-closed 拒绝并记录原因。
@@ -306,10 +375,13 @@ pnpm crw2 run -f path/to/source.py
 pnpm crw2 run "需求…" --max-iter 2 --rounds-mode exact --parallel-review --out ./out --no-stream
 pnpm crw2 run "需求…" --no-exec --permission-mode ask --thinking high --model <name> --provider <provider>
 pnpm crw2 run "需求…" --workspace .      # 绑定工作区（项目级角色记忆作用域）
+pnpm crw2 run --spec ./my-workflow.yaml --input '{"requirement":"审查…","topic":"自定义 key"}'  # 自定义 Spec 初始 state（按声明校验）
 pnpm crw2 review src/                       # 整项目一次会话审查
 pnpm crw2 review a.py --json                # 内联快审 + 结构化输出（严重才退出 1）
+pnpm crw2 review a.py --spec ./single.yaml  # 自定义单审查工作流（须声明 review_result 等）
 pnpm crw2 review a.py b.py --per-file -o r.md
 pnpm crw2 chat -f path/to/source.py         # 以既有代码开始会话
+pnpm crw2 chat "你好" --spec ./chat.yaml    # 自定义会话工作流（须声明 user_message/orchestrator_route）
 pnpm crw2 chat --resume <sessionId> "继续"  # 恢复会话（新轮为独立 run）
 pnpm crw2 sessions / pnpm crw2 runs / pnpm crw2 show <id>
 pnpm crw2 continue <runId>                  # 续跑被中断的同一 run（checkpoint + 步骤日志）
@@ -337,7 +409,7 @@ pnpm crw2 serve                             # 本地 Web 服务
 - **轨迹约束**：模型调用次数上下限、必需/允许/禁用工具、工具事件数、节点工作日志数、单次执行最大尝试数、相邻重复请求检测、拒绝审批决策数；
 - **成本与缓存**：模型调用次数、输入/输出/缓存 token、缓存命中率上下限。
 
-报告支持 Markdown（默认）与 JSON（`--json`），也可用 `-o` 写文件。仓库内置 3 个用例：`review-fix-loop`、`existing-code-fix`、`contract-retry`。
+报告支持 Markdown（默认）与 JSON（`--json`），也可用 `-o` 写文件。仓库内置 7 个用例：`review-fix-loop`、`existing-code-fix`、`contract-retry`、`parallel-review`（并行 fan-out + 去重 merge + fix）、`human-approval-approve` / `human-approval-deny`（自定义 Spec 文件 + 交互审批批准/拒绝分支）、`chat-session-ask`（orchestrator 路由）。用例字段：`workflow`（内置模板 id）或 `spec`（相对用例文件目录的 JSON/YAML Spec 路径）二选一，可选 `approvalDecisions: [{decision, reason?}]` 为 `human_approval` 节点提供交互决定序列。
 
 ## 配置与数据
 
@@ -387,6 +459,7 @@ pnpm -r build
 pnpm verify:vendor        # 校验 vendor/agent-core 与 VENDOR.json 一致
 pnpm crw2 eval            # 运行确定性评测用例
 node scripts/sync-agent-core.mjs --from ../code-review-agent2 --ref <commit>  # H1 里程碑后同步 vendor
+pnpm --filter @crw2/server record:demo  # 重新录制 docs/demo/demo.webm（需先 pnpm build 并安装 Playwright chromium/ffmpeg）
 ```
 
 测试内禁止真实网络（LLM 一律 mock/fake port）。`AGENTS.md` 与 `docs/PROGRESS.md` 为本地开发辅助文档，不随仓库分发。

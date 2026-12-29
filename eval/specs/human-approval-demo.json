@@ -1,0 +1,44 @@
+{
+  "specVersion": 1,
+  "id": "human-approval-demo",
+  "name": "人工审批演示",
+  "description": "human_approval 节点（批准→approved_path；拒绝→denied_path）用于 eval 交互审批用例。",
+  "roles": [],
+  "state": {
+    "result": { "reducer": { "kind": "replace" }, "type": "string", "initial": "" }
+  },
+  "nodes": [
+    {
+      "id": "approve",
+      "type": "human_approval",
+      "prompt": "是否继续演示？",
+      "onDeny": "denied_path",
+      "config": { "approvalKind": "manual", "autoPolicy": "never" }
+    },
+    {
+      "id": "approved_path",
+      "type": "agent",
+      "role": "reviewer",
+      "task": "批准分支输出",
+      "outputs": ["result"],
+      "memory": { "read": "none", "write": "none" }
+    },
+    {
+      "id": "denied_path",
+      "type": "agent",
+      "role": "reviewer",
+      "task": "拒绝分支输出",
+      "outputs": ["result"],
+      "memory": { "read": "none", "write": "none" }
+    }
+  ],
+  "edges": [{ "from": "approve", "to": "approved_path", "when": "approved", "label": "批准继续" }],
+  "entry": "approve",
+  "limits": {
+    "maxNodeExecutions": 10,
+    "maxSteps": 20,
+    "maxToolRounds": 5,
+    "maxTotalTokens": 100000
+  },
+  "metadata": { "tags": ["eval", "approval"] }
+}

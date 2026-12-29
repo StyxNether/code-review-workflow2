@@ -4,6 +4,8 @@ import type {
   SpecRevisionDto,
   WorkflowCatalogSummaryDto,
   WorkflowDetailResponseDto,
+  WorkflowFileIssueDto,
+  WorkflowValidateResponseDto,
 } from '@crw2/workflow/protocol';
 import { api, errorMessage } from '../api';
 import { JsonView } from '../components/JsonView';
@@ -33,6 +35,7 @@ function formatPatch(revision: SpecRevisionDto): string {
 /** Workflow templates/Spec/mermaid view, revision history and patch approval. */
 export function WorkflowsPage(): React.JSX.Element {
   const [workflows, setWorkflows] = useState<WorkflowCatalogSummaryDto[]>([]);
+  const [fileErrors, setFileErrors] = useState<WorkflowFileIssueDto[]>([]);
   const [selectedId, setSelectedId] = useState<string>('review-fix-loop');
   const [detail, setDetail] = useState<WorkflowDetailResponseDto | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -43,12 +46,19 @@ export function WorkflowsPage(): React.JSX.Element {
   const [proposeResult, setProposeResult] = useState<SpecPatchProposeResponseDto | null>(null);
   const [reasonByRevision, setReasonByRevision] = useState<Record<string, string>>({});
   const [busyRevision, setBusyRevision] = useState<string | null>(null);
+  const [validateText, setValidateText] = useState('');
+  const [validating, setValidating] = useState(false);
+  const [validateResult, setValidateResult] = useState<WorkflowValidateResponseDto | null>(null);
   const detailSeq = useRef(0);
 
   const loadList = useCallback(async (): Promise<void> => {
     try {
-      const data = await api<{ workflows: WorkflowCatalogSummaryDto[] }>('/api/workflows');
+      const data = await api<{
+        workflows: WorkflowCatalogSummaryDto[];
+        errors?: WorkflowFileIssueDto[];
+      }>('/api/workflows');
       setWorkflows(data.workflows);
+      setFileErrors(data.errors ?? []);
     } catch (caught) {
       setError(errorMessage(caught));
     }
@@ -85,6 +95,30 @@ export function WorkflowsPage(): React.JSX.Element {
     }, 3000);
     return () => clearInterval(timer);
   }, [selectedId, loadList, loadDetail]);
+
+  const validateSpec = async (event: React.FormEvent): Promise<void> => {
+    event.preventDefault();
+    setError(null);
+    setNotice(null);
+    setValidateResult(null);
+    if (validateText.trim().length === 0) {
+      setError('请粘贴工作流 Spec 文本（JSON 或 YAML）');
+      return;
+    }
+    setValidating(true);
+    try {
+      const result = await api<WorkflowValidateResponseDto>('/api/workflows/validate', {
+        method: 'POST',
+        body: { content: validateText },
+      });
+      setValidateResult(result);
+    } catch (caught) {
+      setValidateResult(null);
+      setError(errorMessage(caught));
+    } finally {
+      setValidating(false);
+    }
+  };
 
   const propose = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
@@ -197,6 +231,73 @@ export function WorkflowsPage(): React.JSX.Element {
               ))}
             </ul>
           </div>
+          {fileErrors.length > 0 && (
+            <div className="card" data-testid="workflow-file-errors">
+              <h2>自定义工作流文件错误（{fileErrors.length}）</h2>
+              <p className="muted small">
+                以下文件位于数据目录 workflows/，未注册为可用工作流；修正后刷新即可生效：
+              </p>
+              {fileErrors.map((item) => (
+                <div key={item.file} className="notice notice-error">
+                  <div>
+                    <code>{item.file}</code>
+                  </div>
+                  {item.errors.map((message, index) => (
+                    <div key={index}>{message}</div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+          <form className="card form-grid" onSubmit={(event) => void validateSpec(event)}>
+            <h2>校验 Spec（JSON / YAML）</h2>
+            <p className="muted small">
+              粘贴自定义工作流 Spec 正文，校验并编译返回 specHash 与 mermaid；不会注册或运行工作流。
+            </p>
+            <label className="field">
+              <span>Spec 文本</span>
+              <textarea
+                data-testid="workflow-validate-textarea"
+                rows={6}
+                value={validateText}
+                onChange={(event) => {
+                  setValidateText(event.target.value);
+                  setValidateResult(null);
+                }}
+                placeholder="specVersion: 1\nid: my-workflow\n..."
+              />
+            </label>
+            <div className="form-actions">
+              <button
+                type="submit"
+                className="btn btn-primary"
+                data-testid="workflow-validate-btn"
+                disabled={validating}
+              >
+                {validating ? '校验中…' : '校验 Spec'}
+              </button>
+            </div>
+            {validateResult !== null && (
+              <div
+                className={`notice ${validateResult.valid ? 'notice-ok' : 'notice-error'}`}
+                data-testid="workflow-validate-result"
+              >
+                {validateResult.valid ? (
+                  <>
+                    <div>
+                      校验通过：<code>{validateResult.specId}</code> · specHash{' '}
+                      <code>{validateResult.specHash}</code>
+                    </div>
+                    {validateResult.mermaid !== undefined && (
+                      <pre className="code-block">{validateResult.mermaid}</pre>
+                    )}
+                  </>
+                ) : (
+                  validateResult.errors.map((message, index) => <div key={index}>{message}</div>)
+                )}
+              </div>
+            )}
+          </form>
         </div>
 
         <div className="col col-grow">

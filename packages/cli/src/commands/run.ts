@@ -17,9 +17,11 @@ import {
   parsePermissionMode,
   parseRoundsMode,
   parseThinkingFlag,
+  parseCliInputJson,
   resolveModelRefOption,
   resolveWorkflowChoice,
   stateHas,
+  validateInputForSpec,
 } from './shared.js';
 import {
   blockingCountFromState,
@@ -41,6 +43,7 @@ export const RUN_HELP = `用法：crw2 run [需求...] [选项]
       --parallel-review      使用并行双视角审查模板
       --workflow <id|path>   内置模板/自定义工作流 id 或 Spec 文件
       --spec <file>          Spec JSON/YAML 文件
+      --input <json>         自定义 Spec 的初始 state 输入 JSON 对象（按 Spec state 声明校验）
       --model <m>            模型名（可带 Provider/ 前缀）
       --provider <p>         供应商名（与 --model 组合）
       --thinking <level>     思考挡位（共享 core 挡位表或 budget:<n>）
@@ -61,6 +64,7 @@ const RUN_FLAGS: readonly FlagSpec[] = [
   { name: 'parallel-review' },
   { name: 'workflow', takesValue: true },
   { name: 'spec', takesValue: true },
+  { name: 'input', takesValue: true },
   { name: 'model', takesValue: true },
   { name: 'provider', takesValue: true },
   { name: 'thinking', takesValue: true },
@@ -92,6 +96,7 @@ export async function runRun(argv: readonly string[], runtime: CliRuntime): Prom
   const workflowArg = optionValue(parsed, 'workflow');
   const specArg = optionValue(parsed, 'spec');
   const workspaceArg = optionValue(parsed, 'workspace');
+  const explicitInput = parseCliInputJson(optionValue(parsed, 'input')) ?? {};
   if (workflowArg !== undefined && specArg !== undefined) {
     throw new CliUsageError('--workflow 与 --spec 不能同时使用');
   }
@@ -121,9 +126,6 @@ export async function runRun(argv: readonly string[], runtime: CliRuntime): Prom
       ...(thinkingFlag !== undefined ? { thinking: thinkingFlag } : {}),
       ...(permissionModeFlag !== undefined ? { permissionMode: permissionModeFlag } : {}),
     });
-    if (requirement.length === 0 && fileArg === undefined && stateHas(spec, 'requirement')) {
-      throw new CliUsageError('run 需要需求描述（例如 crw2 run "实现 ..."）或 -f <文件>');
-    }
     const overridden = resolved.specHash !== computeSpecHash(spec);
     const specRevision = overridden ? undefined : resolved.specRevision;
 
@@ -137,25 +139,43 @@ export async function runRun(argv: readonly string[], runtime: CliRuntime): Prom
         rounds = validateCliRoundRounds(configured);
       }
     }
-    const roundsMode = roundsModeFlag ?? 'up-to';
-    const severeOnly = flagSet(parsed, 'severe-only') || settings.severeOnly === true;
-
-    const input: Record<string, unknown> = {};
+    const input: Record<string, unknown> = { ...explicitInput };
     if (stateHas(spec, 'requirement')) {
-      input.requirement =
-        requirement.length > 0
-          ? requirement
-          : `请审查/处理既有代码文件：${fileArg ?? '（未命名）'}`;
+      if (requirement.length > 0) input.requirement = requirement;
+      else if (fileArg !== undefined && input.requirement === undefined) {
+        input.requirement = `请审查/处理既有代码文件：${fileArg}`;
+      }
+    }
+    const hasRequirement =
+      typeof input.requirement === 'string' && input.requirement.trim().length > 0;
+    if (!hasRequirement && fileArg === undefined && stateHas(spec, 'requirement')) {
+      throw new CliUsageError(
+        'run 需要需求描述（例如 crw2 run "实现 ..."）、-f <文件> 或 --input 中的 requirement',
+      );
     }
     if (stateHas(spec, 'input_kind')) {
-      input.input_kind = seedFilesInput !== undefined ? 'existing' : 'requirement';
+      if (seedFilesInput !== undefined) input.input_kind = 'existing';
+      else if (input.input_kind === undefined) input.input_kind = 'requirement';
     }
     if (seedFilesInput !== undefined && stateHas(spec, 'code_ref')) {
       input.code_ref = { kind: 'version', ref: seedFilesInput.targetName };
     }
-    if (stateHas(spec, 'maxIterations')) input.maxIterations = rounds;
-    if (stateHas(spec, 'roundsMode')) input.roundsMode = roundsMode;
-    if (stateHas(spec, 'severeOnly')) input.severeOnly = severeOnly;
+    if (stateHas(spec, 'maxIterations')) {
+      if (maxIterFlag !== undefined || input.maxIterations === undefined) {
+        input.maxIterations = rounds;
+      }
+    }
+    if (stateHas(spec, 'roundsMode')) {
+      if (roundsModeFlag !== undefined || input.roundsMode === undefined) {
+        input.roundsMode = roundsModeFlag ?? 'up-to';
+      }
+    }
+    if (stateHas(spec, 'severeOnly')) {
+      if (flagSet(parsed, 'severe-only') || input.severeOnly === undefined) {
+        input.severeOnly = flagSet(parsed, 'severe-only') || settings.severeOnly === true;
+      }
+    }
+    validateInputForSpec(spec, input);
 
     const streaming = !flagSet(parsed, 'no-stream');
     const unsubscribe = streaming ? startEventPrinter(runtime, io) : () => undefined;

@@ -45,6 +45,7 @@ import {
   resumeWorkflow,
   runWorkflow,
   subscribeRunEvents,
+  validateWorkflowSpec,
   WorkflowSpecSchema,
   writeJsonAtomic,
   type ApprovalDto,
@@ -78,6 +79,7 @@ import {
   type UserApprovalRequest,
   type VersionSummaryDto,
   type WorkLogRecord,
+  type WorkflowFileIssueDto,
   type WorkflowSpec,
 } from '@crw2/workflow';
 import { ApiError, sanitizeText } from './errors.js';
@@ -207,6 +209,7 @@ export interface ServerContext {
 
   settingsSnapshot(): SettingsSnapshotDto;
   refreshWorkflows(): void;
+  getWorkflowFileErrors(): WorkflowFileIssueDto[];
   getWorkflow(workflowId: string): WorkflowEntry | undefined;
   listWorkflows(): WorkflowEntry[];
   getEffectiveWorkflowSpec(workflowId: string): EffectiveWorkflowSpec | undefined;
@@ -536,6 +539,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     specPatchApprovalPolicy: 'explicit',
     autoApproveSpecPatches: false,
     resolveTemplate: resolveWorkflowTemplate,
+    knownTemplates: knownTemplateRegistry,
     roundsConfig: sessionSettings.rounds,
     defaultModelRef: options.defaultModelRef ?? sessionSettings.modelRef,
     ...(sessionSettings.thinking !== undefined ? { defaultThinking: sessionSettings.thinking } : {}),
@@ -565,10 +569,52 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     }
   });
 
-  // -------------------------------------------------------------------------
-  // Workflow registry
-  // -------------------------------------------------------------------------
+  // Workflow registry. Workflow files are the author-mode source of truth:
+  // direct file edits register/promote an approved base revision (actor
+  // "author") and take effect immediately; agents/users still change specs
+  // through the propose_spec_patch lifecycle.
   const workflows = new Map<string, WorkflowEntry>();
+  const observedWorkflowHashes = new Map<string, string>();
+  const workflowFileErrors: Array<{ file: string; errors: string[] }> = [];
+  const authorStatePath = path.join(appHome, 'workflow-author-state.json');
+  let authorStateDirty = false;
+  const persistedAuthorState = readJsonFileSafe<unknown>(authorStatePath);
+  const hadAuthorState = persistedAuthorState.ok && isPlainObject(persistedAuthorState.data);
+  if (hadAuthorState) {
+    for (const [id, hash] of Object.entries(persistedAuthorState.data as Record<string, unknown>)) {
+      if (typeof hash === 'string') observedWorkflowHashes.set(id, hash);
+    }
+  }
+
+  function addWorkflowFileError(file: string, message: string): void {
+    const cleaned = sanitize(message);
+    let entry = workflowFileErrors.find((item) => item.file === file);
+    if (entry === undefined) {
+      entry = { file, errors: [] };
+      workflowFileErrors.push(entry);
+    }
+    if (!entry.errors.includes(cleaned)) entry.errors.push(cleaned);
+  }
+
+  /** Records the current author-file hash; true when it changed since the last observation. */
+  function observeWorkflowHash(entry: WorkflowEntry): boolean {
+    const previous = observedWorkflowHashes.get(entry.id);
+    if (previous === entry.specHash) return false;
+    observedWorkflowHashes.set(entry.id, entry.specHash);
+    authorStateDirty = true;
+    return previous !== undefined;
+  }
+
+  function persistAuthorState(): void {
+    if (!authorStateDirty) return;
+    try {
+      const sorted = [...observedWorkflowHashes.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      writeJsonAtomic(authorStatePath, Object.fromEntries(sorted));
+      authorStateDirty = false;
+    } catch (error) {
+      logger.error('写入工作流作者状态失败', error);
+    }
+  }
 
   /** Resolves builtin or registered custom workflows for subworkflow / plan child runs. */
   function resolveWorkflowTemplate(id: string): WorkflowSpec | undefined {
@@ -576,19 +622,27 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     return effective?.spec ?? getBuiltinTemplate(id);
   }
 
-  function registerBase(entry: WorkflowEntry): void {
+  function registerBase(
+    entry: WorkflowEntry,
+    options: { readonly promote?: boolean; readonly file?: string } = {},
+  ): void {
     try {
       registerSpecRevision(owner, {
         workflowId: entry.id,
         spec: entry.spec,
-        actor: 'system',
-        rationale: entry.source === 'builtin' ? 'builtin template base revision' : 'custom workflow base revision',
+        actor: 'author',
+        rationale:
+          entry.source === 'builtin'
+            ? 'author-mode: builtin template source'
+            : 'author-mode: workflow file content',
         knownTemplates: knownTemplateRegistry,
+        ...(options.promote === true ? { promote: true } : {}),
         now,
       });
     } catch (error) {
       if (error instanceof SpecPatchError) {
         logger.error(`注册工作流基础修订失败：${entry.id}`, error);
+        if (options.file !== undefined) addWorkflowFileError(options.file, error.message);
       } else {
         throw error;
       }
@@ -597,6 +651,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
 
   function refreshWorkflows(): void {
     workflows.clear();
+    workflowFileErrors.length = 0;
     for (const key of Object.keys(knownTemplateRegistry)) delete knownTemplateRegistry[key];
     for (const id of listBuiltinTemplateIds()) {
       const spec = getBuiltinTemplate(id);
@@ -609,7 +664,8 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
         specHash: computeSpecHash(spec),
       };
       workflows.set(entry.id, entry);
-      registerBase(entry);
+      const changed = observeWorkflowHash(entry);
+      registerBase(entry, changed ? { promote: true } : {});
     }
     if (fs.existsSync(workflowsDir)) {
       let entries: fs.Dirent[] = [];
@@ -617,6 +673,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
         entries = fs.readdirSync(workflowsDir, { withFileTypes: true });
       } catch (error) {
         logger.error('读取自定义工作流目录失败', error);
+        addWorkflowFileError('(workflows)', error instanceof Error ? error.message : String(error));
       }
       const rawEntries: Array<{ entryName: string; filePath: string; raw: unknown }> = [];
       for (const entry of entries) {
@@ -626,36 +683,87 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
         try {
           rawEntries.push({ entryName: entry.name, filePath, raw: workflowDocumentFromDisk(filePath) });
         } catch (error) {
-          logger.error(`自定义工作流无效：${entry.name}`, sanitize(error instanceof Error ? error.message : String(error)));
+          const message = sanitize(error instanceof Error ? error.message : String(error));
+          logger.error(`自定义工作流无效：${entry.name}`, message);
+          addWorkflowFileError(entry.name, message);
         }
       }
       // Two-pass validation so custom workflows may compose other custom workflows.
+      const firstPassIds = new Set<string>();
       for (const item of rawEntries) {
         const schemaParsed = WorkflowSpecSchema.safeParse(item.raw);
         if (schemaParsed.success && !Object.hasOwn(knownTemplateRegistry, schemaParsed.data.id)) {
           knownTemplateRegistry[schemaParsed.data.id] = schemaParsed.data;
+          firstPassIds.add(schemaParsed.data.id);
         }
       }
+      const candidates = new Map<string, { entry: WorkflowEntry; file: string }>();
       for (const item of rawEntries) {
+        const schemaParsed = WorkflowSpecSchema.safeParse(item.raw);
+        const firstPassId = schemaParsed.success ? schemaParsed.data.id : undefined;
         try {
           const spec = parseWorkflowSpec(item.raw, { knownTemplates: knownTemplateRegistry });
-          if (workflows.has(spec.id)) {
+          if (workflows.has(spec.id) || candidates.has(spec.id)) {
             logger.error(`自定义工作流 id 冲突（已存在）：${spec.id}`, item.filePath);
+            addWorkflowFileError(item.entryName, `工作流 id "${spec.id}" 与已注册工作流冲突`);
             continue;
           }
-          const workflowEntry: WorkflowEntry = {
-            id: spec.id,
-            spec,
-            source: 'custom',
-            specHash: computeSpecHash(spec),
-          };
-          workflows.set(workflowEntry.id, workflowEntry);
-          registerBase(workflowEntry);
+          candidates.set(spec.id, {
+            entry: { id: spec.id, spec, source: 'custom', specHash: computeSpecHash(spec) },
+            file: item.entryName,
+          });
         } catch (error) {
-          logger.error(`自定义工作流无效：${item.entryName}`, sanitize(error instanceof Error ? error.message : String(error)));
+          if (firstPassId !== undefined && firstPassIds.has(firstPassId)) {
+            delete knownTemplateRegistry[firstPassId];
+            firstPassIds.delete(firstPassId);
+          }
+          const message = sanitize(error instanceof Error ? error.message : String(error));
+          logger.error(`自定义工作流无效：${item.entryName}`, message);
+          addWorkflowFileError(item.entryName, message);
         }
       }
+      // Drop candidates whose dependencies failed validation (cascade until stable).
+      let pruned = true;
+      while (pruned) {
+        pruned = false;
+        for (const [id, candidate] of [...candidates.entries()]) {
+          const validation = validateWorkflowSpec(candidate.entry.spec, {
+            knownTemplates: knownTemplateRegistry,
+          });
+          if (validation.valid) continue;
+          candidates.delete(id);
+          if (Object.hasOwn(knownTemplateRegistry, id)) delete knownTemplateRegistry[id];
+          const message = sanitize(validation.errors.join('; '));
+          logger.error(`自定义工作流无效：${candidate.file}`, message);
+          addWorkflowFileError(candidate.file, message);
+          pruned = true;
+        }
+      }
+      for (const candidate of candidates.values()) {
+        const workflowEntry = candidate.entry;
+        workflows.set(workflowEntry.id, workflowEntry);
+        const previous = observedWorkflowHashes.get(workflowEntry.id);
+        const changed = observeWorkflowHash(workflowEntry);
+        // With a persisted scan state, a file that reappears after removal is
+        // also author intent and re-promotes its existing base revision.
+        const reAdded = previous === undefined && hadAuthorState;
+        registerBase(workflowEntry, {
+          ...(changed || reAdded ? { promote: true } : {}),
+          file: candidate.file,
+        });
+      }
     }
+    for (const id of [...observedWorkflowHashes.keys()]) {
+      if (!workflows.has(id)) {
+        observedWorkflowHashes.delete(id);
+        authorStateDirty = true;
+      }
+    }
+    persistAuthorState();
+  }
+
+  function getWorkflowFileErrors(): WorkflowFileIssueDto[] {
+    return workflowFileErrors.map((item) => ({ file: item.file, errors: [...item.errors] }));
   }
 
   function getWorkflow(workflowId: string): WorkflowEntry | undefined {
@@ -669,10 +777,8 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
   }
 
   function getEffectiveWorkflowSpec(workflowId: string): EffectiveWorkflowSpec | undefined {
-    const entry = getWorkflow(workflowId);
-    if (entry === undefined) {
-      refreshWorkflows();
-    }
+    // Rescan before resolving so direct author edits are visible to detail/run APIs.
+    refreshWorkflows();
     const current = workflows.get(workflowId);
     if (current === undefined) return undefined;
     const latest = getLatestApprovedSpecRevision(owner, workflowId);
@@ -954,7 +1060,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
         entry: spec.entry === node.id,
         status,
         executions,
-        attempts: logs.length,
+        attempts: new Set(logs.map((log) => log.attemptKey)).size,
         ...(lastLog !== undefined
           ? {
               lastOutcome: lastLog.outcome,
@@ -1526,6 +1632,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     trackSse,
     settingsSnapshot: settingsDto,
     refreshWorkflows,
+    getWorkflowFileErrors,
     getWorkflow,
     listWorkflows,
     getEffectiveWorkflowSpec,

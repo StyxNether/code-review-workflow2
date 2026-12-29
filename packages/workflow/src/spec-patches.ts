@@ -278,6 +278,12 @@ export function registerSpecRevision(
     readonly rationale?: string;
     readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
     readonly now?: () => Date;
+    /**
+     * Author-mode file edit: when this content hash already exists as an
+     * approved base revision, bump its decided_at so it becomes the latest
+     * approved head again (direct file edits bypass patch approval).
+     */
+    readonly promote?: boolean;
   },
 ): SpecRevision {
   const validation = validateWorkflowSpec(input.spec, {
@@ -316,6 +322,18 @@ export function registerSpecRevision(
   if (!/^rev_[A-Za-z0-9_-]{4,64}$/.test(revisionId)) {
     throw new SpecPatchError('invalid_input', `无效的 revisionId：${JSON.stringify(revisionId)}`);
   }
+  const nowDate = (input.now ?? (() => new Date()))();
+  const now = nowDate.toISOString();
+  const nextDecidedAt = (): string => {
+    const head = getLatestApprovedSpecRevision(owner, input.workflowId);
+    if (head?.decidedAt !== undefined) {
+      const headMs = Date.parse(head.decidedAt);
+      if (Number.isFinite(headMs) && headMs >= nowDate.getTime()) {
+        return new Date(headMs + 1).toISOString();
+      }
+    }
+    return now;
+  };
   const existing = getSpecRevision(owner, revisionId);
   if (existing !== undefined) {
     if (
@@ -328,9 +346,15 @@ export function registerSpecRevision(
         `revision ${revisionId} 已存在但状态、内容或 workflow 不一致`,
       );
     }
+    if (input.promote === true) {
+      const decidedAt = nextDecidedAt();
+      owner
+        .prepare('UPDATE spec_revisions SET decided_at = ?, decided_by = ? WHERE id = ?')
+        .run(decidedAt, input.actor ?? 'author', existing.id);
+      return getSpecRevision(owner, existing.id)!;
+    }
     return existing;
   }
-  const now = (input.now ?? (() => new Date()))().toISOString();
   return insertRevisionRow(owner, {
     id: revisionId,
     workflowId: input.workflowId,
@@ -341,7 +365,7 @@ export function registerSpecRevision(
     rationale: input.rationale ?? 'base revision',
     status: 'approved',
     createdAt: now,
-    decidedAt: now,
+    decidedAt: nextDecidedAt(),
     decidedBy: input.actor ?? 'system',
   });
 }

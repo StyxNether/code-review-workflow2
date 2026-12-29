@@ -1,10 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import {
-  getBuiltinTemplate,
-  resolveReviewExitCode,
-  type RunWorkflowResult,
-} from '@crw2/workflow';
+import { resolveReviewExitCode, type RunWorkflowResult } from '@crw2/workflow';
 import { flagSet, optionValue, parseArgs, type FlagSpec } from '../args.js';
 import { CliError, CliUsageError, formatErrorMessage } from '../errors.js';
 import type { CliRuntime } from '../runtime.js';
@@ -17,8 +13,11 @@ import {
   parsePermissionMode,
   parseThinkingFlag,
   resolveModelRefOption,
+  resolveWorkflowChoice,
   sanitizeCliText,
   sanitizeCliValue,
+  stateHas,
+  stateHasType,
 } from './shared.js';
 
 export const REVIEW_HELP = `用法：crw2 review <路径...> | - [选项]
@@ -29,6 +28,7 @@ export const REVIEW_HELP = `用法：crw2 review <路径...> | - [选项]
   - --per-file：回退逐文件隔离审查
 
 选项：
+      --spec <id|file>       审查工作流（内置模板/自定义工作流 id 或 Spec 文件；默认 single-review）
       --per-file             逐文件隔离审查
       --json                 输出 JSON（仅 --json 且存在【严重】时退出 1）
   -o, --out <file>           将报告写入文件（Markdown 或 JSON）
@@ -40,6 +40,7 @@ export const REVIEW_HELP = `用法：crw2 review <路径...> | - [选项]
 退出码：0 完成；1 仅 --json 模式下存在【严重】finding；2 运行/参数/配置错误。`;
 
 const REVIEW_FLAGS: readonly FlagSpec[] = [
+  { name: 'spec', takesValue: true },
   { name: 'per-file' },
   { name: 'json' },
   { name: 'out', alias: 'o', takesValue: true },
@@ -200,6 +201,7 @@ export async function runReview(argv: readonly string[], runtime: CliRuntime): P
   const perFile = flagSet(parsed, 'per-file');
   const jsonMode = flagSet(parsed, 'json');
   const outPath = optionValue(parsed, 'out');
+  const specArg = optionValue(parsed, 'spec');
   const noExec = flagSet(parsed, 'no-exec');
   const thinking = parseThinkingFlag(optionValue(parsed, 'thinking'));
   const permissionMode = parsePermissionMode(optionValue(parsed, 'permission-mode'));
@@ -220,9 +222,6 @@ export async function runReview(argv: readonly string[], runtime: CliRuntime): P
   if (usesStdin && perFile) {
     throw new CliUsageError('review --per-file 不支持标准输入（-）');
   }
-
-  const template = getBuiltinTemplate('single-review');
-  if (template === undefined) throw new CliError('内置工作流 single-review 不存在', 2);
 
   let tasks: ReviewTaskInput[];
   let mode: ReviewReport['mode'];
@@ -294,6 +293,23 @@ export async function runReview(argv: readonly string[], runtime: CliRuntime): P
     if (!snapshot.valid) {
       throw new CliError(`settings.json 无效：${snapshot.errors.join('; ')}`, 2);
     }
+    const resolved = resolveWorkflowChoice(runtime, specArg ?? 'single-review', ctx);
+    const template = resolved.spec;
+    if (!stateHas(template, 'review_result')) {
+      throw new CliError('review 使用的 --spec 工作流必须声明 state.review_result（审查报告输出）', 2);
+    }
+    if (!stateHasType(template, 'review_result', ['findings', 'json'])) {
+      throw new CliError('review 使用的 --spec 工作流 state.review_result 类型应为 findings（或 json）', 2);
+    }
+    if (!stateHasType(template, 'requirement', ['string'])) {
+      throw new CliError('review 使用的 --spec 工作流必须声明 string 类型的 state.requirement（审查输入文本）', 2);
+    }
+    if (stateHas(template, 'code_ref') && !stateHasType(template, 'code_ref', ['ref'])) {
+      throw new CliError('review 使用的 --spec 工作流 state.code_ref 类型应为 ref', 2);
+    }
+    if (mode === 'project' && !stateHas(template, 'code_ref')) {
+      throw new CliError('review 整项目模式使用的 --spec 工作流必须声明 state.code_ref', 2);
+    }
     const spec = applySpecOverrides(template, {
       ...(modelRef !== undefined ? { modelRef } : {}),
       ...(thinking !== undefined ? { thinking } : {}),
@@ -325,7 +341,9 @@ export async function runReview(argv: readonly string[], runtime: CliRuntime): P
           kind: 'review',
           input: {
             requirement,
-            code_ref: { kind: 'version', ref: 'code_base' },
+            ...(stateHas(spec, 'code_ref')
+              ? { code_ref: { kind: 'version', ref: 'code_base' } }
+              : {}),
           },
           seedFiles: [buildSeedFileVersion(files)],
           ...(modelRef !== undefined ? { modelRef } : {}),

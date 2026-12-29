@@ -4,7 +4,12 @@ import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { IsoDateTimeSchema } from '@cra2/protocol';
 import { getBuiltinTemplate } from './templates.js';
-import { parseWorkflowSpec, type RoleSpec, type WorkflowSpec } from './spec.js';
+import {
+  parseWorkflowSpec,
+  resolveStateDeclarations,
+  type RoleSpec,
+  type WorkflowSpec,
+} from './spec.js';
 import { computeBlockingCount } from './contracts.js';
 import {
   findLatestVersionLocation,
@@ -237,6 +242,7 @@ export interface SessionServiceOptions {
   readonly severeOnly?: boolean;
   readonly resolveRole?: (roleId: string) => RoleSpec | undefined;
   readonly resolveTemplate?: (id: string) => WorkflowSpec | undefined;
+  readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
   readonly executeChildRun?: (request: ChildRunRequest) => Promise<ChildRunResult>;
   readonly emitEvent?: (type: WorkflowEventType, data?: unknown) => void;
   readonly signal?: AbortSignal;
@@ -292,6 +298,8 @@ export interface RunRoundOptions {
   readonly modelRef?: string;
   /** Per-round disable-exec override (CLI `--no-exec`). */
   readonly disableExec?: boolean;
+  /** Per-round session workflow Spec override (CLI `chat --spec`). */
+  readonly spec?: WorkflowSpec;
 }
 
 export interface SessionRoundResult {
@@ -675,6 +683,7 @@ export class SessionService {
     }
     if (options.resolveRole !== undefined) extra.resolveRole = options.resolveRole;
     if (options.resolveTemplate !== undefined) extra.resolveTemplate = options.resolveTemplate;
+    if (options.knownTemplates !== undefined) extra.knownTemplates = options.knownTemplates;
     if (options.executeChildRun !== undefined) extra.executeChildRun = options.executeChildRun;
     if (options.emitEvent !== undefined) extra.emitEvent = options.emitEvent;
     if (input.signal !== undefined && options.signal !== undefined) {
@@ -843,26 +852,29 @@ export class SessionService {
         : {}),
       config: { default: config.default, limit: config.limit },
     };
-    const runInput: Record<string, unknown> = {
-      user_message: options.message,
-      requirement: options.message,
-      input_kind: base !== undefined || initialSeedName !== undefined ? 'existing' : 'requirement',
-      round_context: roundContext,
-      maxIterations: baseline.rounds,
-      roundsMode: baseline.roundsMode,
-      severeOnly,
-      ...(base !== undefined
-        ? {
-            code_ref: {
-              kind: 'version',
-              ref: base.versionName,
-              sha256: base.fingerprint,
-            },
-          }
-        : initialSeedName !== undefined
-          ? { code_ref: { kind: 'version', ref: initialSeedName } }
-          : {}),
-    };
+    const chatSpec = options.spec ?? this.chatSpec;
+    const chatDeclarations = resolveStateDeclarations(chatSpec);
+    const runInput: Record<string, unknown> = {};
+    if (chatDeclarations.has('user_message')) runInput.user_message = options.message;
+    if (chatDeclarations.has('requirement')) runInput.requirement = options.message;
+    if (chatDeclarations.has('input_kind')) {
+      runInput.input_kind = base !== undefined || initialSeedName !== undefined ? 'existing' : 'requirement';
+    }
+    if (chatDeclarations.has('round_context')) runInput.round_context = roundContext;
+    if (chatDeclarations.has('maxIterations')) runInput.maxIterations = baseline.rounds;
+    if (chatDeclarations.has('roundsMode')) runInput.roundsMode = baseline.roundsMode;
+    if (chatDeclarations.has('severeOnly')) runInput.severeOnly = severeOnly;
+    if (chatDeclarations.has('code_ref')) {
+      if (base !== undefined) {
+        runInput.code_ref = {
+          kind: 'version',
+          ref: base.versionName,
+          sha256: base.fingerprint,
+        };
+      } else if (initialSeedName !== undefined) {
+        runInput.code_ref = { kind: 'version', ref: initialSeedName };
+      }
+    }
     const runId = options.runId ?? generateRunId(now);
     const previousRound = session.rounds[session.rounds.length - 1];
     const modelRef =
@@ -876,7 +888,7 @@ export class SessionService {
     const projectId = session.settings.projectId ?? this.options.projectId;
     const run = await runWorkflow(
       this.buildRunOptions({
-        spec: this.chatSpec,
+        spec: chatSpec,
         runId,
         sessionId: session.id,
         ...(previousRound !== undefined ? { parentRunId: previousRound.runId } : {}),

@@ -1,0 +1,43 @@
+{
+  "id": "chat-session-ask",
+  "title": "chat-session orchestrator 路由 ask（无工具/契约/成本）",
+  "kind": "workflow",
+  "workflow": "chat-session",
+  "input": {
+    "user_message": "你好，介绍一下你能做什么"
+  },
+  "model": {
+    "steps": [
+      {
+        "content": "```json\n{\"intent\":\"ask\",\"reply\":\"你好，我是编排器\"}\n```\n",
+        "usage": { "inputTokens": 6, "outputTokens": 2, "cachedTokens": 2 }
+      }
+    ]
+  },
+  "expect": {
+    "status": "completed",
+    "state": {
+      "orchestrator_route": { "intent": "ask", "reply": "你好，我是编排器" }
+    },
+    "contracts": {
+      "stateKeys": ["orchestrator_route", "user_message"]
+    },
+    "trajectory": {
+      "modelCalls": 1,
+      "allowedTools": [],
+      "forbiddenTools": ["read_file", "write_file", "edit_file", "run_command"],
+      "nodeWorkLogs": { "orchestrator": 1 },
+      "maxAttemptsPerNode": 1,
+      "noDuplicateConsecutiveModelCalls": true,
+      "deniedApprovalDecisions": 0
+    },
+    "usage": {
+      "calls": 1,
+      "inputTokens": 6,
+      "outputTokens": 2,
+      "cachedTokens": 2,
+      "minCacheHitRate": 0.33,
+      "maxCacheHitRate": 0.34
+    }
+  }
+}

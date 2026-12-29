@@ -444,7 +444,11 @@ const FIX_ALLOWED_ITEM_KEYS = new Set(['finding_id', 'status', 'note']);
 
 export function validateFixResult(
   raw: unknown,
-  options: { readonly requiredFindingIds?: readonly string[] } = {},
+  options: {
+    readonly requiredFindingIds?: readonly string[];
+    /** Known finding ids; when omitted, requiredFindingIds doubles as the known set. */
+    readonly allowedFindingIds?: readonly string[];
+  } = {},
 ): ContractValidationResult<ParsedFixResult> {
   const warnings: string[] = [];
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -507,12 +511,13 @@ export function validateFixResult(
 
   if (errors.length > 0) return { ok: false, errors, warnings };
 
-  if (options.requiredFindingIds !== undefined) {
-    const required = new Set(options.requiredFindingIds);
+  if (options.requiredFindingIds !== undefined || options.allowedFindingIds !== undefined) {
+    const allowed = new Set(options.allowedFindingIds ?? options.requiredFindingIds ?? []);
+    const required = new Set(options.requiredFindingIds ?? []);
     const seen = new Map<string, number>();
     for (const fix of fixes) {
       seen.set(fix.finding_id, (seen.get(fix.finding_id) ?? 0) + 1);
-      if (!required.has(fix.finding_id)) {
+      if (!allowed.has(fix.finding_id)) {
         errors.push(`fix_result 包含未知 finding_id "${fix.finding_id}"`);
       }
     }
@@ -520,7 +525,7 @@ export function validateFixResult(
       if (count > 1) errors.push(`fix_result 重复覆盖 finding_id "${findingId}"（${count} 次）`);
     }
     for (const id of required) {
-      if (!seen.has(id)) errors.push(`fix_result 缺少 finding_id "${id}"（必须覆盖上一轮全部 findings）`);
+      if (!seen.has(id)) errors.push(`fix_result 缺少 finding_id "${id}"（必须覆盖全部必需 findings）`);
     }
   }
   if (errors.length > 0) return { ok: false, errors, warnings };

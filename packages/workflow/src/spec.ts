@@ -187,6 +187,8 @@ export const AgentNodeConfigSchema = z.strictObject({
   thinking: z.string().min(1).optional(),
   compactionThreshold: z.number().gt(0).max(1).optional(),
   memoryWrite: z.boolean().optional(),
+  /** Explicit base version state key (must be declared with type ref); overrides input inference. */
+  baseVersion: z.string().min(1).optional(),
 });
 export type AgentNodeConfig = z.infer<typeof AgentNodeConfigSchema>;
 
@@ -351,7 +353,6 @@ export const WorkflowLimitsSchema = z.strictObject({
   maxTotalTokens: z.number().int().positive().optional(),
   maxSteps: z.number().int().positive().optional(),
   maxDepth: z.number().int().min(1).max(5).optional(),
-  maxParallelBranches: z.number().int().positive().optional(),
   maxSubworkflowDepth: z.number().int().min(1).max(2).optional(),
   timeoutMs: z.number().int().positive().optional(),
 });
@@ -1047,6 +1048,20 @@ export function validateWorkflowSpec(
       if (node.contract !== undefined && !knownContracts.has(node.contract)) {
         push(`nodes[${index}].contract`, `节点 "${node.id}" 引用了未定义的契约 "${node.contract}"`);
       }
+      if (node.config?.baseVersion !== undefined) {
+        const declaration = stateDeclarations.get(node.config.baseVersion);
+        if (declaration === undefined) {
+          push(
+            `nodes[${index}].config.baseVersion`,
+            `节点 "${node.id}" 的 baseVersion 引用了未声明的 state key "${node.config.baseVersion}"`,
+          );
+        } else if (declaration.type !== 'ref') {
+          push(
+            `nodes[${index}].config.baseVersion`,
+            `节点 "${node.id}" 的 baseVersion "${node.config.baseVersion}" 必须是 ref 类型（当前为 ${declaration.type}）`,
+          );
+        }
+      }
       const nodeBudget = node.budget;
       const budgetPairs: Array<[number | undefined, number | undefined, string]> = [
         [nodeBudget?.maxTokens, spec.limits.maxTotalTokens, 'budget.maxTokens'],
@@ -1435,12 +1450,41 @@ export function validateWorkflowSpec(
     }
   }
   const nodesById = new Map(spec.nodes.map((node) => [node.id, node]));
+  // Dynamic control keys are not declared node outputs but are written at
+  // runtime (review→blockingCount, fix→fixRounds, findings merge→blockingCount,
+  // human_approval→approvalDecision); account for them in parallel conflicts.
+  const effectiveParallelWriteKeys = (node: NodeSpec): string[] => {
+    const keys = new Set<string>(nodeOutputKeys(node));
+    if (node.type === 'agent') {
+      if (node.contract === 'review_result') {
+        const outputs = nodeOutputKeys(node);
+        const feedsFindingsMerge = spec.nodes.some(
+          (candidate) =>
+            candidate.type === 'merge' &&
+            candidate.strategy === 'findings' &&
+            candidate.inputs.some((input) => outputs.includes(input)),
+        );
+        if (!feedsFindingsMerge) keys.add('blockingCount');
+      }
+      if (node.contract === 'fix_result') keys.add('fixRounds');
+    } else if (node.type === 'merge' && node.strategy === 'findings') {
+      keys.add('blockingCount');
+    } else if (node.type === 'human_approval') {
+      keys.add('approvalDecision');
+    } else if (node.type === 'orchestrator') {
+      // Orchestrator round resolution always writes these builtin control keys
+      // when round_context is present, even if they are not listed in outputs.
+      keys.add('maxIterations');
+      keys.add('roundsMode');
+    }
+    return [...keys];
+  };
   for (const { a: aId, b: bId } of parallelPairs.values()) {
     const a = nodesById.get(aId);
     const b = nodesById.get(bId);
     if (a === undefined || b === undefined) continue;
-    const aOutputs = nodeOutputKeys(a);
-    const bOutputs = nodeOutputKeys(b);
+    const aOutputs = effectiveParallelWriteKeys(a);
+    const bOutputs = effectiveParallelWriteKeys(b);
     if (aOutputs.length === 0 || bOutputs.length === 0) continue;
     const shared = aOutputs.filter((key) => bOutputs.includes(key));
     for (const key of shared) {
