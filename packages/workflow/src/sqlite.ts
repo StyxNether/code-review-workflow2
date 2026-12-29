@@ -434,7 +434,7 @@ export function openSqliteOwnerCount(): number {
 // Schema migrations (M1 base tables)
 // ---------------------------------------------------------------------------
 
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 3;
 
 /** Tables created by workflow migrations (checkpoint tables are created by SqliteSaver.setup). */
 export const ALL_SQLITE_SCHEMA_TABLES = [
@@ -455,6 +455,12 @@ export const ALL_SQLITE_SCHEMA_TABLES = [
   'plan_records',
   'run_locks',
   'spec_revisions',
+  'role_memory_events',
+  'role_memory_entries',
+  'role_memory_fts',
+  'role_memory_projection',
+  'role_memory_compactions',
+  'role_memory_locks',
 ] as const;
 
 const MIGRATION_1 = `
@@ -726,9 +732,99 @@ interface Migration {
   readonly sql: string;
 }
 
+const MIGRATION_3 = `
+CREATE TABLE IF NOT EXISTS role_memory_events (
+  role TEXT NOT NULL,
+  event_id TEXT PRIMARY KEY,
+  idempotency_key TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  entry_id TEXT,
+  target_id TEXT,
+  actor TEXT NOT NULL,
+  batch_id TEXT,
+  ts TEXT NOT NULL,
+  line_no INTEGER NOT NULL,
+  event_json TEXT NOT NULL,
+  UNIQUE (role, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_role_memory_events_scope
+  ON role_memory_events (role, scope, scope_id, line_no);
+
+CREATE TABLE IF NOT EXISTS role_memory_entries (
+  entry_id TEXT PRIMARY KEY,
+  role TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  memory_key TEXT NOT NULL,
+  content TEXT NOT NULL,
+  evidence_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'expired')),
+  supersedes TEXT,
+  valid_from TEXT,
+  valid_until TEXT,
+  importance REAL NOT NULL,
+  authored_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_used_at TEXT,
+  access_count INTEGER NOT NULL DEFAULT 0,
+  batch_id TEXT,
+  source_event_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_role_memory_entries_scope
+  ON role_memory_entries (role, scope, scope_id, status);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS role_memory_fts USING fts5(
+  entry_id UNINDEXED,
+  role UNINDEXED,
+  scope UNINDEXED,
+  scope_id UNINDEXED,
+  memory_key,
+  content,
+  tokenize='trigram'
+);
+
+CREATE TABLE IF NOT EXISTS role_memory_projection (
+  role TEXT PRIMARY KEY,
+  byte_offset INTEGER NOT NULL,
+  line_count INTEGER NOT NULL,
+  checksum TEXT NOT NULL,
+  event_count INTEGER NOT NULL,
+  entry_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS role_memory_compactions (
+  batch_id TEXT PRIMARY KEY,
+  role TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  reason TEXT,
+  summary_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  rolled_back_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS role_memory_locks (
+  role TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  acquired_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  PRIMARY KEY (role, scope, scope_id)
+);
+`;
+
 const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: MIGRATION_1 },
   { version: 2, sql: MIGRATION_2 },
+  { version: 3, sql: MIGRATION_3 },
 ];
 
 export interface MigrationResult {

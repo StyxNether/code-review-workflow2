@@ -317,6 +317,16 @@ export const RunRecordSchema = z.strictObject({
       cacheHitRate: z.number().min(0).max(1).optional(),
     })
     .optional(),
+  cache: z
+    .strictObject({
+      calls: z.number().int().nonnegative().optional(),
+      cachedCalls: z.number().int().nonnegative().optional(),
+      cachedTokens: z.number().int().nonnegative().optional(),
+      cacheHitRate: z.number().min(0).max(1).optional(),
+      rolePrefixFingerprints: z.array(z.string().min(1)),
+      requestPrefixFingerprints: z.array(z.string().min(1)),
+    })
+    .optional(),
   budget: z
     .strictObject({
       maxTokens: z.number().int().nonnegative().optional(),
@@ -357,6 +367,7 @@ export interface CreateRunRecordInput {
   readonly input?: RunRecord['input'];
   readonly specSnapshotRef?: RunRecord['specSnapshotRef'];
   readonly usage?: RunRecord['usage'];
+  readonly cache?: RunRecord['cache'];
   readonly budget?: RunRecord['budget'];
   readonly error?: RunRecord['error'];
   readonly workspaceId?: string;
@@ -386,6 +397,7 @@ export function createRunRecord(input: CreateRunRecordInput): RunRecord {
     'input',
     'specSnapshotRef',
     'usage',
+    'cache',
     'budget',
     'error',
     'workspaceId',
@@ -692,6 +704,13 @@ export const WorkLogUsageEntrySchema = z.strictObject({
   cachedTokens: z.number().int().nonnegative().optional(),
   cacheHitRate: z.number().min(0).max(1).optional(),
   prefixFingerprint: z.string().min(1),
+  contextKey: z.string().min(1).optional(),
+  executionKey: z.string().min(1).optional(),
+  attemptKey: z.string().min(1).optional(),
+  epochNo: z.number().int().min(1).optional(),
+  role: z.string().min(1).optional(),
+  rolePrefixFingerprint: z.string().min(1).optional(),
+  requestPrefixFingerprint: z.string().min(1).optional(),
 });
 export type WorkLogUsageEntry = z.infer<typeof WorkLogUsageEntrySchema>;
 

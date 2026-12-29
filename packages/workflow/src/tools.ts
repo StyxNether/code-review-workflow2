@@ -109,11 +109,15 @@ const TOOL_DEFINITIONS = [
     name: 'remember',
     description: '向当前角色提交记忆候选（候选需校验后才提交）',
     category: 'memory',
-    sideEffect: 'external',
+    sideEffect: 'staging',
     params: z.strictObject({
       key: z.string().min(1).max(200),
       content: z.string().min(1).max(1000),
       kind: z.enum(['semantic', 'episodic', 'procedural']).optional(),
+      importance: z.number().min(0).max(1).optional(),
+      validFrom: z.string().min(1).optional(),
+      validUntil: z.string().min(1).optional(),
+      ttlSeconds: z.number().int().positive().max(60 * 60 * 24 * 3650).optional(),
       evidence: z
         .array(
           z.strictObject({

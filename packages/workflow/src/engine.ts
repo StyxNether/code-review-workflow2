@@ -64,6 +64,7 @@ import {
 import type { PlanApprovalPolicy } from './plans.js';
 import type { SqliteConnectionOwner } from './sqlite.js';
 import type { WorkflowEventType } from './event-types.js';
+import { createRoleMemoryHooks, type RoleMemoryService } from './memory.js';
 
 /**
  * Workflow engine (Design §5.2/§5.3/§5.4): builds the runtime host, compiles
@@ -92,10 +93,13 @@ export interface WorkflowHostOptions {
   readonly autoApprovePlans?: boolean;
   readonly autoApproveApprovals?: boolean;
   readonly memoryHooks?: MemoryNodeHooks;
+  /** Role memory service; when provided and memoryHooks is absent, hooks are derived automatically. */
+  readonly roleMemory?: RoleMemoryService;
   readonly toolOverrides?: Readonly<Record<string, NonNullable<ToolDefinition['execute']>>>;
   readonly disableExec?: boolean;
   readonly projectId?: string;
   readonly defaultModelRef?: string;
+  readonly contextTokenBudget?: number;
   readonly signal?: AbortSignal;
   readonly testHooks?: RuntimeTestHooks;
   readonly resolveRole?: (roleId: string) => RoleSpec | undefined;
@@ -158,6 +162,9 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
       now,
     );
   const controller = new AbortController();
+  const memoryHooks: MemoryNodeHooks | undefined =
+    options.memoryHooks ??
+    (options.roleMemory !== undefined ? createRoleMemoryHooks(options.roleMemory) : undefined);
   let firstError: NodeExecutionError | undefined;
   let budgetExhausted = false;
   const emitEvent =
@@ -251,8 +258,9 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
         ...(hostHolder.current?.autoApproveApprovals !== undefined
           ? { autoApproveApprovals: hostHolder.current!.autoApproveApprovals }
           : {}),
-        ...(hostHolder.current?.memoryHooks !== undefined
-          ? { memoryHooks: hostHolder.current!.memoryHooks }
+        ...(memoryHooks !== undefined ? { memoryHooks } : {}),
+        ...(options.contextTokenBudget !== undefined
+          ? { contextTokenBudget: options.contextTokenBudget }
           : {}),
         ...(hostHolder.current?.toolOverrides !== undefined
           ? { toolOverrides: hostHolder.current!.toolOverrides }
@@ -314,11 +322,14 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
     ...(options.autoApproveApprovals !== undefined
       ? { autoApproveApprovals: options.autoApproveApprovals }
       : {}),
-    ...(options.memoryHooks !== undefined ? { memoryHooks: options.memoryHooks } : {}),
+    ...(memoryHooks !== undefined ? { memoryHooks } : {}),
     ...(options.toolOverrides !== undefined ? { toolOverrides: options.toolOverrides } : {}),
     ...(options.disableExec !== undefined ? { disableExec: options.disableExec } : {}),
     ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),
     ...(options.defaultModelRef !== undefined ? { defaultModelRef: options.defaultModelRef } : {}),
+    ...(options.contextTokenBudget !== undefined
+      ? { contextTokenBudget: options.contextTokenBudget }
+      : {}),
     signal,
     ...(options.testHooks !== undefined ? { testHooks: options.testHooks } : {}),
     resolveRole,
@@ -415,6 +426,71 @@ function usageFromWorkLogs(workLogs: readonly WorkLogRecord[]): RunRecord['usage
   };
 }
 
+function listDescendantWorkLogs(owner: SqliteConnectionOwner, rootRunId: string): WorkLogRecord[] {
+  const records: WorkLogRecord[] = [];
+  const visited = new Set<string>([rootRunId]);
+  let frontier = [rootRunId];
+  for (let depth = 0; depth < 8 && frontier.length > 0; depth += 1) {
+    const next: string[] = [];
+    for (const parentId of frontier) {
+      const rows = owner
+        .prepare('SELECT id FROM runs WHERE parent_run_id = ?')
+        .all(parentId) as Array<{ id: string }>;
+      for (const row of rows) {
+        if (visited.has(row.id)) continue;
+        visited.add(row.id);
+        next.push(row.id);
+        for (const logRow of listIndexedWorkLogs(owner, row.id)) {
+          try {
+            records.push(parseWorkLogRecord(JSON.parse(logRow.recordJson)));
+          } catch {
+            // ignore corrupt projection; SQLite authority still has the row
+          }
+        }
+      }
+    }
+    frontier = next;
+  }
+  return records;
+}
+
+function cacheFromWorkLogs(workLogs: readonly WorkLogRecord[]): RunRecord['cache'] {
+  let calls = 0;
+  let cachedCalls = 0;
+  let cachedTokens = 0;
+  let hasCached = false;
+  let inputTokens = 0;
+  const roleFps = new Set<string>();
+  const requestFps = new Set<string>();
+  for (const log of workLogs) {
+    for (const entry of log.usage) {
+      calls += 1;
+      inputTokens += entry.input;
+      if (entry.cachedTokens !== undefined) {
+        cachedTokens += entry.cachedTokens;
+        cachedCalls += 1;
+        hasCached = true;
+      }
+      if (entry.rolePrefixFingerprint !== undefined) roleFps.add(entry.rolePrefixFingerprint);
+      if (entry.requestPrefixFingerprint !== undefined) {
+        requestFps.add(entry.requestPrefixFingerprint);
+      } else {
+        requestFps.add(entry.prefixFingerprint);
+      }
+    }
+  }
+  if (calls === 0) return undefined;
+  return {
+    calls,
+    ...(hasCached ? { cachedCalls, cachedTokens } : {}),
+    ...(hasCached && inputTokens > 0
+      ? { cacheHitRate: Math.min(1, cachedTokens / inputTokens) }
+      : {}),
+    rolePrefixFingerprints: [...roleFps].sort(),
+    requestPrefixFingerprints: [...requestFps].sort(),
+  };
+}
+
 function budgetFromSnapshot(snapshot: ReturnType<BudgetPort['snapshot']>): RunRecord['budget'] {
   const result: NonNullable<RunRecord['budget']> = {};
   if (snapshot.maxTokens !== undefined) result.maxTokens = snapshot.maxTokens;
@@ -470,6 +546,8 @@ function finalizeRun(input: {
     })
     .filter((record): record is WorkLogRecord => record !== undefined);
   const usage = usageFromWorkLogs(workLogs) ?? usageFromState(finalState);
+  const cacheLogs = [...workLogs, ...listDescendantWorkLogs(input.owner, input.runId)];
+  const cache = cacheFromWorkLogs(cacheLogs);
   const budget = budgetFromSnapshot(input.hostBundle.budget.snapshot());
   const finishedAt = input.now().toISOString();
   const record = createRunRecord({
@@ -489,6 +567,7 @@ function finalizeRun(input: {
     startedAt: input.startedAt,
     finishedAt,
     ...(usage !== undefined ? { usage } : {}),
+    ...(cache !== undefined ? { cache } : {}),
     budget,
     ...(input.error !== undefined ? { error: input.error } : {}),
     ...(input.specSnapshotRef !== undefined ? { specSnapshotRef: input.specSnapshotRef } : {}),
@@ -512,6 +591,7 @@ function finalizeRun(input: {
       status: input.status,
       ...(input.error !== undefined ? { error: input.error } : {}),
       ...(usage !== undefined ? { usage } : {}),
+      ...(cache !== undefined ? { cache } : {}),
       budget,
     },
   });

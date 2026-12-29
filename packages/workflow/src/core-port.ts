@@ -1,5 +1,11 @@
-import { createHash } from 'node:crypto';
-import { canonicalJson, type CallUsage, type UsageSummary } from '@cra2/protocol';
+import { type CallUsage, type UsageSummary } from '@cra2/protocol';
+import {
+  canonicalMessageRecord,
+  computeRequestPrefixFingerprint,
+  computeRolePrefixFingerprint,
+  computeSystemPromptPrefixFingerprint,
+  hashHistoryMessages,
+} from './fingerprints.js';
 
 /**
  * CoreRuntimePort v1 (Design §9.1/§19): the only boundary through which the
@@ -228,6 +234,18 @@ export interface CompactResult {
   readonly epoch: number;
 }
 
+export interface ContextBuilderFingerprintInput {
+  readonly systemPrompt: string;
+  readonly tools: readonly ToolDefinition[];
+  readonly history: readonly ChatMessage[];
+  readonly epoch?: number;
+  /** Optional role identity; when present the canonical role prefix formula is used. */
+  readonly roleId?: string;
+  readonly rolePromptVersion?: string | null;
+  readonly rolePromptHash?: string;
+  readonly summaryHash?: string | null;
+}
+
 export interface ContextBuilder {
   buildRequest(input: {
     readonly systemPrompt: string;
@@ -237,6 +255,10 @@ export interface ContextBuilder {
     readonly memories?: readonly MemoryInjection[];
     readonly environment?: string;
     readonly epoch?: number;
+    readonly roleId?: string;
+    readonly rolePromptVersion?: string | null;
+    readonly rolePromptHash?: string;
+    readonly summaryHash?: string | null;
   }): RequestBundle;
   compact(input: {
     readonly history: readonly ChatMessage[];
@@ -244,12 +266,10 @@ export interface ContextBuilder {
     readonly retainedFromSeq: number;
     readonly epoch: number;
   }): CompactResult;
-  fingerprint(input: {
-    readonly systemPrompt: string;
-    readonly tools: readonly ToolDefinition[];
-    readonly history: readonly ChatMessage[];
-    readonly epoch?: number;
-  }): { readonly rolePrefixFingerprint: string; readonly requestPrefixFingerprint: string };
+  fingerprint(input: ContextBuilderFingerprintInput): {
+    readonly rolePrefixFingerprint: string;
+    readonly requestPrefixFingerprint: string;
+  };
   estimateTokens(text: string): number;
 }
 
@@ -395,6 +415,54 @@ export function adaptCoreRuntime(core: CoreRuntime): CoreRuntimePort {
   return core;
 }
 
+/**
+ * Parses provider usage objects (snake_case or camelCase) into the protocol
+ * `CallUsage` shape via the port boundary. Cache hit rate is derived from
+ * cachedTokens / inputTokens when the provider omits it (Design §8.1/§9.1).
+ */
+export function normalizeCallUsage(raw: unknown): CallUsage {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { inputTokens: 0, outputTokens: 0 };
+  }
+  const record = raw as Record<string, unknown>;
+  const pickNumber = (keys: readonly string[]): number | undefined => {
+    for (const key of keys) {
+      const value = record[key];
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        return Math.max(0, Math.trunc(value));
+      }
+    }
+    return undefined;
+  };
+  const inputTokens =
+    pickNumber(['inputTokens', 'input_tokens', 'promptTokens', 'prompt_tokens']) ?? 0;
+  const outputTokens =
+    pickNumber(['outputTokens', 'output_tokens', 'completionTokens', 'completion_tokens']) ?? 0;
+  const cachedTokens = pickNumber([
+    'cachedTokens',
+    'cached_tokens',
+    'cacheReadInputTokens',
+    'cache_read_input_tokens',
+    'prompt_cache_hit_tokens',
+  ]);
+  const reasoningTokens = pickNumber(['reasoningTokens', 'reasoning_tokens']);
+  const rawRate = record.cacheHitRate ?? record.cache_hit_rate;
+  let cacheHitRate =
+    typeof rawRate === 'number' && Number.isFinite(rawRate) && rawRate >= 0 && rawRate <= 1
+      ? rawRate
+      : undefined;
+  if (cacheHitRate === undefined && cachedTokens !== undefined && inputTokens > 0) {
+    cacheHitRate = Math.min(1, cachedTokens / inputTokens);
+  }
+  return {
+    inputTokens,
+    outputTokens,
+    ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Fake CoreRuntimePort (test double only, ScriptedChatModel driven)
 // ---------------------------------------------------------------------------
@@ -439,10 +507,6 @@ export class ScriptedModelError extends Error {
 function estimateTokens(text: string): number {
   if (text.length === 0) return 0;
   return Math.ceil(text.length / 4);
-}
-
-function sha256Text(text: string): string {
-  return `sha256:${createHash('sha256').update(text).digest('hex')}`;
 }
 
 function delayWithAbort(ms: number, signal: AbortSignal): Promise<void> {
@@ -581,18 +645,45 @@ export class ScriptedChatModel implements ChatModelPort {
   }
 }
 
+function canonicalToolInputs(tools: readonly ToolDefinition[]) {
+  return tools.map((tool) => ({
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+  }));
+}
+
 function createFakeContextBuilder(): ContextBuilder {
-  const roleFingerprint = (systemPrompt: string, tools: readonly ToolDefinition[]): string =>
-    sha256Text(
-      canonicalJson({
-        systemPrompt,
-        tools: tools.map((tool) => ({
-          name: tool.name,
-          description: tool.description,
-          parameters: tool.parameters,
-        })),
-      }),
-    );
+  const roleFingerprint = (input: {
+    systemPrompt: string;
+    tools: readonly ToolDefinition[];
+    roleId?: string;
+    rolePromptVersion?: string | null;
+    rolePromptHash?: string;
+  }): string =>
+    input.roleId !== undefined && input.rolePromptHash !== undefined
+      ? computeRolePrefixFingerprint({
+          roleId: input.roleId,
+          rolePromptVersion: input.rolePromptVersion ?? null,
+          rolePromptHash: input.rolePromptHash,
+          tools: canonicalToolInputs(input.tools),
+        })
+      : computeSystemPromptPrefixFingerprint({
+          systemPrompt: input.systemPrompt,
+          tools: canonicalToolInputs(input.tools),
+        });
+  const requestFingerprint = (
+    rolePrefixFingerprint: string,
+    epochNo: number,
+    summaryHash: string | null | undefined,
+    messages: readonly ChatMessage[],
+  ): string =>
+    computeRequestPrefixFingerprint({
+      rolePrefixFingerprint,
+      epochNo,
+      summaryHash: summaryHash ?? null,
+      committedHistoryHash: hashHistoryMessages(messages.map((message) => canonicalMessageRecord(message))),
+    });
   return {
     buildRequest(input) {
       const messages: ChatMessage[] = [{ role: 'system', content: input.systemPrompt }];
@@ -606,13 +697,12 @@ function createFakeContextBuilder(): ContextBuilder {
           content: `<role_memory>\n${memory.id ? `[${memory.id}] ` : ''}${memory.content}\n</role_memory>`,
         });
       }
-      const rolePrefixFingerprint = roleFingerprint(input.systemPrompt, input.tools);
-      const requestPrefixFingerprint = sha256Text(
-        canonicalJson({
-          rolePrefixFingerprint,
-          epoch: input.epoch ?? 1,
-          history: messages,
-        }),
+      const rolePrefixFingerprint = roleFingerprint(input);
+      const requestPrefixFingerprint = requestFingerprint(
+        rolePrefixFingerprint,
+        input.epoch ?? 1,
+        input.summaryHash,
+        messages.slice(1),
       );
       return {
         messages,
@@ -629,13 +719,12 @@ function createFakeContextBuilder(): ContextBuilder {
       };
     },
     fingerprint(input) {
-      const rolePrefixFingerprint = roleFingerprint(input.systemPrompt, input.tools);
-      const requestPrefixFingerprint = sha256Text(
-        canonicalJson({
-          rolePrefixFingerprint,
-          epoch: input.epoch ?? 1,
-          history: input.history,
-        }),
+      const rolePrefixFingerprint = roleFingerprint(input);
+      const requestPrefixFingerprint = requestFingerprint(
+        rolePrefixFingerprint,
+        input.epoch ?? 1,
+        input.summaryHash,
+        input.history,
       );
       return { rolePrefixFingerprint, requestPrefixFingerprint };
     },
