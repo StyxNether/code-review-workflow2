@@ -25,6 +25,11 @@ export * from './staging.js';
 export * from './plans.js';
 export * from './runtime.js';
 export * from './engine.js';
+export * from './rounds.js';
+export * from './exit-codes.js';
+export * from './json-patch.js';
+export * from './spec-patches.js';
+export * from './session.js';
 export * from './protocol.js';
 
 export type WorkflowEventEnvelope = EventEnvelope<unknown>;

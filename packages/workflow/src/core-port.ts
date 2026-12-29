@@ -109,6 +109,8 @@ export interface ToolResult {
     readonly files?: readonly FileChange[];
     readonly exitCode?: number;
     readonly durationMs?: number;
+    /** Structured replayable details (e.g. spec-patch outcome) for work logs. */
+    readonly details?: Record<string, unknown>;
   };
 }
 

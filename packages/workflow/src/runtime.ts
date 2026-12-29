@@ -100,7 +100,15 @@ import {
   type OrchestratorRoute,
   type PlanApprovalPolicy,
   type PlanExecutionHost,
+  type PlanExecutionResult,
 } from './plans.js';
+import {
+  resolveRoundSettings,
+  RoundsValidationError,
+  type RoundsConfig,
+  type RoundsMode,
+} from './rounds.js';
+import { proposeSpecPatch, SpecPatchError } from './spec-patches.js';
 import {
   appendWorkLogProjection,
   createWorkLogRecord,
@@ -118,6 +126,7 @@ import {
   normalizeVersionPath,
   parseVersionManifest,
   sha256Buffer,
+  type SeededVersionSpec,
   type VersionManifest,
   type VersionStore,
 } from './staging.js';
@@ -205,7 +214,7 @@ export interface MemoryNodeHooks {
 }
 
 export interface UserApprovalRequest {
-  readonly kind: 'tool' | 'human_approval' | 'deletion' | 'plan';
+  readonly kind: 'tool' | 'human_approval' | 'deletion' | 'plan' | 'spec_patch';
   readonly approvalId?: string;
   readonly runId: string;
   readonly nodeId: string;
@@ -245,6 +254,8 @@ export interface ChildRunRequest {
     readonly planRecordId: string;
     readonly depth: number;
   };
+  /** Versions seeded from the parent run workspace before the child starts. */
+  readonly seedVersions?: readonly SeededVersionSpec[];
   readonly signal?: AbortSignal;
 }
 
@@ -280,6 +291,9 @@ export interface NodeRuntimeHost {
   readonly planApprovalPolicy: PlanApprovalPolicy;
   readonly autoApprovePlans?: boolean;
   readonly autoApproveApprovals?: boolean;
+  /** Spec patch approval policy: explicit user approval by default (Design §5.7). */
+  readonly specPatchApprovalPolicy?: PlanApprovalPolicy;
+  readonly autoApproveSpecPatches?: boolean;
   readonly memoryHooks?: MemoryNodeHooks;
   readonly toolOverrides?: Readonly<Record<string, NonNullable<ToolDefinition['execute']>>>;
   readonly disableExec?: boolean;
@@ -1345,9 +1359,12 @@ function roleMemoryDisabled(role: RoleSpec): boolean {
 }
 
 function memoryReadAllowed(host: NodeRuntimeHost, node: NodeSpec, role: RoleSpec): boolean {
+  const nodeAllowsRead =
+    node.type === 'agent'
+      ? node.memory?.read === 'role'
+      : node.type === 'orchestrator';
   return (
-    node.type === 'agent' &&
-    node.memory?.read === 'role' &&
+    nodeAllowsRead &&
     !roleMemoryDisabled(role) &&
     host.spec.memory?.enabled !== false &&
     host.spec.memory?.read !== 'none' &&
@@ -1741,6 +1758,101 @@ function executeStagingTool(
   }
 }
 
+async function proposeSpecPatchTool(
+  host: NodeRuntimeHost,
+  node: NodeSpec,
+  ctx: NodeAttemptContext,
+  args: Record<string, unknown>,
+): Promise<{ readonly result: ToolResult; readonly details: Record<string, unknown> }> {
+  const baseRevisionId = String(args.baseRevisionId);
+  try {
+    const proposal = await proposeSpecPatch(
+      host.owner,
+      {
+        workflowId: host.spec.id,
+        baseRevisionId,
+        patch: args.patch,
+        rationale: String(args.rationale),
+        actor: ctx.role ?? node.id,
+        runId: host.runId,
+        nodeId: node.id,
+      },
+      {
+        approvalPolicy: host.specPatchApprovalPolicy ?? 'explicit',
+        autoApprove: host.autoApproveSpecPatches === true,
+        interactionMode: host.interactionMode,
+        approvalProvider: async (request) => {
+          const provided = await host.approvalProvider({
+            kind: 'spec_patch',
+            runId: host.runId,
+            nodeId: node.id,
+            prompt: request.prompt,
+            payload: request,
+          });
+          return {
+            decision: provided.decision,
+            ...(provided.reason !== undefined ? { reason: provided.reason } : {}),
+            ...(provided.actor !== undefined ? { actor: provided.actor } : {}),
+          };
+        },
+        emitEvent: (type, data) => host.emitEvent(type, data),
+      },
+    );
+    const details: Record<string, unknown> = {
+      ok: proposal.ok,
+      status: proposal.status,
+      revisionId: proposal.revisionId,
+      ...(proposal.diff !== undefined ? { diff: proposal.diff } : {}),
+      ...(proposal.reason !== undefined ? { reason: proposal.reason } : {}),
+      ...(proposal.errors !== undefined ? { errors: proposal.errors } : {}),
+    };
+    ctx.decisions.push({
+      kind: 'spec.patch',
+      detail: `revision=${proposal.revisionId} base=${baseRevisionId} status=${proposal.status}`,
+      outcome: proposal.status,
+      ...(proposal.reason !== undefined ? { reason: proposal.reason } : {}),
+    });
+    const content = JSON.stringify(details);
+    if (proposal.status === 'rejected') {
+      return {
+        result: {
+          ok: false,
+          content: `错误：Spec 补丁被拒绝：${proposal.reason ?? 'unknown'}\n${content}`,
+          metadata: { details },
+        },
+        details,
+      };
+    }
+    return {
+      result: {
+        ok: true,
+        content:
+          proposal.status === 'proposed'
+            ? `Spec 补丁已提交，等待审批：${content}`
+            : `Spec 补丁已批准：${content}`,
+        metadata: { details },
+      },
+      details,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const code = error instanceof SpecPatchError ? error.code : 'spec_patch_error';
+    ctx.decisions.push({
+      kind: 'spec.patch',
+      detail: `base=${baseRevisionId}`,
+      outcome: 'error',
+      reason: message,
+    });
+    return {
+      result: {
+        ok: false,
+        content: `错误：Spec 补丁提案失败（${code}）：${message}`,
+      },
+      details: { ok: false, status: 'error', code, errors: [message] },
+    };
+  }
+}
+
 function createAttemptToolHandler(
   host: NodeRuntimeHost,
   node: NodeSpec,
@@ -1814,6 +1926,10 @@ function createAttemptToolHandler(
             content: '记忆候选已暂存，将在节点成功后提交',
           };
         }
+        if (definition.name === 'propose_spec_patch') {
+          const handled = await proposeSpecPatchTool(host, node, ctx, args);
+          return handled.result;
+        }
         return executeStagingTool(host, definition.name, args, workspace);
       };
   return async (args, toolCtx) => {
@@ -1878,6 +1994,18 @@ function createAttemptToolHandler(
           }
         } catch {
           // cached content is not a recall entry list; ignore
+        }
+      }
+      if (definition.name === 'propose_spec_patch') {
+        const cached = row.result as ToolResult;
+        const details = cached.metadata?.details;
+        if (isRecord(details)) {
+          ctx.decisions.push({
+            kind: 'spec.patch',
+            detail: `revision=${String(details.revisionId ?? '')} status=${String(details.status ?? '')} (replay)`,
+            outcome: String(details.status ?? 'replay'),
+            ...(typeof details.reason === 'string' ? { reason: details.reason } : {}),
+          });
         }
       }
       return row.result as ToolResult;
@@ -2750,6 +2878,307 @@ async function parseAgentResult(
 // Agent / orchestrator node execution
 // ---------------------------------------------------------------------------
 
+function deriveChildSeedVersions(
+  host: NodeRuntimeHost,
+  node: NodeSpec,
+  state: WorkflowState,
+): SeededVersionSpec[] {
+  const seeds: SeededVersionSpec[] = [];
+  const addSeed = (name: string | undefined): void => {
+    if (name === undefined || seeds.some((seed) => seed.targetName === name)) return;
+    try {
+      if (host.versions.readVersion(name) === undefined) return;
+    } catch {
+      // Corrupt/missing sources surface when the child actually reads them.
+      return;
+    }
+    seeds.push({ sourceRunDir: host.runDir, sourceVersion: name, targetName: name });
+  };
+  addSeed('code_base');
+  if (isRecord(state.code_ref) && typeof state.code_ref.ref === 'string') {
+    addSeed(state.code_ref.ref);
+  }
+  for (const inputKey of 'inputs' in node && node.inputs !== undefined ? node.inputs : []) {
+    addSeed(readVersionRef(state[inputKey]));
+  }
+  return seeds;
+}
+
+/** Derives plan-child input keys that are safe to inherit from the parent state. */
+function buildPlanChildInput(
+  host: NodeRuntimeHost,
+  state: WorkflowState,
+  childSpec: WorkflowSpec,
+): Record<string, unknown> {
+  const declarations = resolveStateDeclarations(childSpec);
+  const input: Record<string, unknown> = {};
+  if (declarations.has('code_ref') && isRecord(state.code_ref)) {
+    input.code_ref = state.code_ref;
+  }
+  if (declarations.has('input_kind') && typeof state.input_kind === 'string') {
+    const hasBaseVersion =
+      host.versions.latestVersion() !== undefined ||
+      (isRecord(state.code_ref) && typeof state.code_ref.ref === 'string');
+    if (state.input_kind !== 'requirement' || hasBaseVersion) {
+      input.input_kind = state.input_kind;
+    }
+  }
+  return input;
+}
+
+function buildPlanHostForOrchestrator(
+  host: NodeRuntimeHost,
+  node: Extract<NodeSpec, { type: 'orchestrator' }>,
+  ctx: NodeAttemptContext,
+  state: WorkflowState,
+): PlanExecutionHost {
+  const seedVersions = deriveChildSeedVersions(host, node, state);
+  return {
+    owner: host.owner,
+    runId: host.runId,
+    nodeId: node.id,
+    parentSpec: host.spec,
+    parentSpecHash: host.specHash,
+    depth: host.depth,
+    executionNo: ctx.executionNo,
+    attemptNo: ctx.attemptNo,
+    budget: host.budget,
+    approvalPolicy: host.planApprovalPolicy,
+    ...(host.autoApprovePlans !== undefined ? { autoApprovePlans: host.autoApprovePlans } : {}),
+    interactionMode: host.interactionMode,
+    approvals: host.approvals,
+    approvalProvider: async (request) => {
+      const provided = await host.approvalProvider({
+        kind: 'plan',
+        ...(request.approvalId !== undefined ? { approvalId: request.approvalId } : {}),
+        runId: request.runId,
+        nodeId: request.nodeId,
+        prompt: request.prompt,
+        payload: request,
+      });
+      return {
+        decision: provided.decision,
+        ...(provided.reason !== undefined ? { reason: provided.reason } : {}),
+        ...(provided.actor !== undefined ? { actor: provided.actor } : {}),
+      };
+    },
+    ...(node.config?.maxPlanSteps !== undefined ? { maxPlanSteps: node.config.maxPlanSteps } : {}),
+    resolveTemplate: host.resolveTemplate,
+    emitEvent: (type, data) => {
+      host.emitEvent(type as WorkflowEventType, data);
+    },
+    ...(seedVersions.length > 0 ? { seedVersions } : {}),
+    childInput: buildPlanChildInput(host, state, host.spec),
+    executeChildRun: async (request) =>
+      host.executeChildRun({
+        kind: 'plan',
+        spec: request.spec,
+        input: buildPlanChildInput(host, state, request.spec),
+        parentRunId: request.parentRunId,
+        depth: request.depth,
+        budget: request.budget,
+        provenance: request.provenance,
+        ...(request.seedVersions !== undefined && request.seedVersions.length > 0
+          ? { seedVersions: request.seedVersions }
+          : seedVersions.length > 0
+            ? { seedVersions }
+            : {}),
+        signal: host.signal,
+      }),
+  };
+}
+
+async function executePlanForOrchestrator(
+  host: NodeRuntimeHost,
+  node: Extract<NodeSpec, { type: 'orchestrator' }>,
+  ctx: NodeAttemptContext,
+  state: WorkflowState,
+  planInput: unknown,
+): Promise<PlanExecutionResult> {
+  const planHost = buildPlanHostForOrchestrator(host, node, ctx, state);
+  const planResult = await executePlan(planHost, planInput);
+  if (planResult.childResult !== undefined && planResult.childResult.status !== 'completed') {
+    const child = planResult.childResult;
+    if (child.status === 'budget_exhausted') {
+      const budgetError = new BudgetExhaustedError(
+        `计划子 run ${child.runId} 预算耗尽：${child.error?.message ?? ''}`,
+      );
+      host.onBudgetExhausted(budgetError);
+      throw budgetError;
+    }
+    if (child.status === 'cancelled') {
+      throw new CancelledError(`计划子 run ${child.runId} 已取消`);
+    }
+    throw new NodeExecutionError(
+      'fatal',
+      child.error?.code ?? 'plan_child_failed',
+      child.error?.message ?? `计划子 run ${child.runId} 失败（${child.status}）`,
+    );
+  }
+  ctx.decisions.push({
+    kind: 'plan',
+    detail: `kind=${planResult.planKind} planRecordId=${planResult.planRecordId}${
+      planResult.specHash !== undefined ? ` specHash=${planResult.specHash}` : ''
+    }`,
+    outcome: planResult.status,
+    ...(planResult.reason !== undefined ? { reason: planResult.reason } : {}),
+  });
+  if (planResult.mermaid !== undefined) {
+    ctx.decisions.push({ kind: 'plan.mermaid', detail: planResult.mermaid });
+  }
+  return planResult;
+}
+
+function planOutputValues(planResult: PlanExecutionResult): Record<string, unknown> {
+  return {
+    kind: planResult.planKind,
+    status: planResult.status,
+    planRecordId: planResult.planRecordId,
+    ...(planResult.specHash !== undefined ? { specHash: planResult.specHash } : {}),
+    ...(planResult.childRunId !== undefined ? { childRunId: planResult.childRunId } : {}),
+    ...(planResult.reply !== undefined ? { reply: planResult.reply } : {}),
+    ...(planResult.reason !== undefined ? { reason: planResult.reason } : {}),
+    ...(planResult.childResult !== undefined ? { childState: planResult.childResult.state } : {}),
+  };
+}
+
+function applyPlanChildUsage(delta: Record<string, unknown>, planResult: PlanExecutionResult): void {
+  if (planResult.childResult === undefined) return;
+  const childUsage = planResult.childResult.state.usage;
+  if (isRecord(childUsage) && typeof childUsage.calls === 'number') {
+    delta.usage = childUsage;
+  }
+}
+
+const ORCHESTRATOR_AUX_OUTPUTS = new Set(['round_resolution', 'input_kind']);
+
+function orchestratorRouteDelta(
+  host: NodeRuntimeHost,
+  node: NodeSpec,
+  outputRoute: Record<string, unknown>,
+  extraDelta: Record<string, unknown>,
+): Record<string, unknown> {
+  const outputs = 'outputs' in node && node.outputs !== undefined ? node.outputs : [];
+  const declarations = resolveStateDeclarations(host.spec);
+  const delta: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(extraDelta)) {
+    if (!declarations.has(key)) continue;
+    if ((key === 'round_resolution' || key === 'input_kind') && !outputs.includes(key)) continue;
+    delta[key] = value;
+  }
+  const primary =
+    outputs.find((output) => output === 'orchestrator_route') ??
+    outputs.find((output) => !ORCHESTRATOR_AUX_OUTPUTS.has(output));
+  if (primary !== undefined) {
+    const type = stateTypeOf(host, primary);
+    if (type === 'string') {
+      delta[primary] = typeof outputRoute.reply === 'string' ? outputRoute.reply : JSON.stringify(outputRoute);
+    } else {
+      delta[primary] = outputRoute;
+    }
+  }
+  return delta;
+}
+
+interface OrchestratorRoundDecision {
+  readonly kind: string;
+  readonly detail: string;
+  readonly outcome?: string;
+  readonly reason?: string;
+}
+
+function resolveOrchestratorRounds(
+  state: WorkflowState,
+  intent: OrchestratorRoute['intent'],
+  messageRound?: number,
+  messageRoundsMode?: RoundsMode,
+): { readonly delta: Record<string, unknown>; readonly decision?: OrchestratorRoundDecision } {
+  if (!isRecord(state.round_context)) return { delta: {} };
+  const context = state.round_context;
+  const readNumber = (key: string): number | undefined =>
+    typeof context[key] === 'number' ? (context[key] as number) : undefined;
+  const readMode = (key: string): RoundsMode | undefined =>
+    context[key] === 'up-to' || context[key] === 'exact' ? (context[key] as RoundsMode) : undefined;
+  const configRaw = context.config;
+  try {
+    const resolution = resolveRoundSettings({
+      ...(readNumber('cliRound') !== undefined ? { cliRound: readNumber('cliRound')! } : {}),
+      ...(readMode('cliRoundsMode') !== undefined
+        ? { cliRoundsMode: readMode('cliRoundsMode')! }
+        : {}),
+      ...(messageRound !== undefined ? { messageRound } : {}),
+      ...(messageRoundsMode !== undefined ? { messageRoundsMode } : {}),
+      ...(readNumber('sessionRound') !== undefined
+        ? { sessionRound: readNumber('sessionRound')! }
+        : {}),
+      ...(readMode('sessionRoundsMode') !== undefined
+        ? { sessionRoundsMode: readMode('sessionRoundsMode')! }
+        : {}),
+      ...(configRaw !== undefined && configRaw !== null
+        ? { config: configRaw as unknown as RoundsConfig }
+        : {}),
+      intent,
+    });
+    const serialized = JSON.parse(JSON.stringify(resolution)) as Record<string, unknown>;
+    return {
+      delta: {
+        maxIterations: resolution.rounds,
+        roundsMode: resolution.roundsMode,
+        round_resolution: serialized,
+      },
+      decision: {
+        kind: 'orchestrator.rounds',
+        detail: `rounds=${resolution.rounds} source=${resolution.roundsSource} mode=${resolution.roundsMode} modeSource=${resolution.roundsModeSource}`,
+        outcome: 'resolved',
+        ...(resolution.notes.length > 0 ? { reason: resolution.notes.join('; ') } : {}),
+      },
+    };
+  } catch (error) {
+    if (error instanceof RoundsValidationError) {
+      throw new NodeExecutionError('fatal', 'rounds_invalid', error.message);
+    }
+    throw error;
+  }
+}
+
+function degradeOrchestratorOutput(
+  host: NodeRuntimeHost,
+  node: Extract<NodeSpec, { type: 'orchestrator' }>,
+  ctx: NodeAttemptContext,
+  state: WorkflowState,
+  mode: 'route' | 'plan',
+  reason: string,
+): { readonly delta: Record<string, unknown> } {
+  const reply = `编排器输出非法，已降级为直接回复（第 ${ctx.attemptNo} 次尝试）：${reason}`;
+  ctx.decisions.push({
+    kind: 'orchestrator.degraded',
+    detail: `attempts=${ctx.attemptNo} mode=${mode}`,
+    outcome: 'ask',
+    reason,
+  });
+  if (mode === 'route') {
+    const resolution = resolveOrchestratorRounds(state, 'ask', undefined, undefined);
+    if (resolution.decision !== undefined) ctx.decisions.push(resolution.decision);
+    const degradedRoute: Record<string, unknown> = {
+      intent: 'ask',
+      reply,
+      degraded: true,
+      degradation_reason: reason,
+      attempts: ctx.attemptNo,
+    };
+    return { delta: orchestratorRouteDelta(host, node, degradedRoute, resolution.delta) };
+  }
+  const outputValue: Record<string, unknown> = {
+    kind: 'ask',
+    status: 'executed',
+    reply,
+    degraded: true,
+    reason,
+    attempts: ctx.attemptNo,
+  };
+  return { delta: assignAgentOutputs(host, node, { raw: outputValue, text: reply }) };
+}
+
 async function executeAgentNode(
   host: NodeRuntimeHost,
   node: Extract<NodeSpec, { type: 'agent' } | { type: 'orchestrator' }>,
@@ -2837,12 +3266,14 @@ async function executeAgentNode(
       const recallScopeFields = resolveHookMemoryScope(host, role);
       const recallHooks = host.memoryHooks;
       if (
-        node.type === 'agent' &&
+        (node.type === 'agent' || node.type === 'orchestrator') &&
         recallHooks !== undefined &&
         memoryReadAllowed(host, node, role) &&
         recallScopeFields !== undefined
       ) {
         try {
+          const queryText =
+            node.type === 'agent' ? node.task : node.task ?? '会话编排路由';
           const stateHints: string[] = [];
           if (baseVersion !== undefined) stateHints.push(`version=${baseVersion}`);
           const findings = findFindingsInput(node, state);
@@ -2858,15 +3289,20 @@ async function executeAgentNode(
           if (typeof requirement === 'string' && requirement.trim().length > 0) {
             stateHints.push(`requirement=${requirement.trim().slice(0, 200)}`);
           }
+          const userMessage = state.user_message;
+          if (typeof userMessage === 'string' && userMessage.trim().length > 0) {
+            stateHints.push(`message=${userMessage.trim().slice(0, 200)}`);
+          }
+          const nodeTopK = node.type === 'agent' ? node.memory?.topK : undefined;
           const entries = await recallHooks.recall({
             runId: host.runId,
             nodeId: node.id,
             role: role.id,
             executionKey: ctx.executionKey,
             attemptKey: ctx.attemptKey,
-            query: node.task,
+            query: queryText,
             ...(stateHints.length > 0 ? { stateHints: stateHints.join(' ') } : {}),
-            topK: node.memory?.topK ?? host.spec.memory?.topK ?? 6,
+            topK: nodeTopK ?? host.spec.memory?.topK ?? 6,
             ...recallScopeFields,
           });
           for (const entry of entries) {
@@ -2881,7 +3317,7 @@ async function executeAgentNode(
               kind: 'memory.recall',
               detail: `hits=${entries.length} tokens=${recalledTokens} ids=${entries
                 .map((entry) => entry.id)
-                .join(',')} query=${node.task.slice(0, 120)}`,
+                .join(',')} query=${queryText.slice(0, 120)}`,
               outcome: 'recalled',
             });
           }
@@ -2940,7 +3376,9 @@ async function executeAgentNode(
         taskText = [
           node.task ?? (mode === 'plan' ? '根据会话状态生成受限编排计划' : '将会话消息路由为 code/review/review_fix/ask'),
           `输出要求：最终回答只包含唯一一个 \`\`\`json 围栏，符合契约 ${
-            mode === 'plan' ? 'orchestrator_plan' : 'orchestrator_route'
+            mode === 'plan'
+              ? 'orchestrator_plan（{kind, template/nodes/..., rationale} 或 {kind:"ask"|"finish", reply}）'
+              : 'orchestrator_route（{intent: code|review|review_fix|ask, round?, rounds_mode?, reply, plan?}）'
           }。`,
           orchestratorFeedback,
           ...inputLines,
@@ -3058,129 +3496,106 @@ async function executeAgentNode(
 
       if (node.type === 'orchestrator') {
         const mode = node.config?.mode ?? 'route';
+        const maxAttempts = policy.maxAttempts;
+        const canDegrade = ctx.attemptNo >= maxAttempts;
         const fence = extractJsonFence(result.text);
-        if (!fence.ok) throw new ContractError(fence.error ?? 'orchestrator 输出解析失败');
+        if (!fence.ok) {
+          const reason = fence.error ?? 'orchestrator 输出解析失败';
+          if (!canDegrade) throw new ContractError(reason);
+          return degradeOrchestratorOutput(host, node, ctx, state, mode, reason);
+        }
         if (mode === 'plan') {
           const planParsed = OrchestratorPlanSchema.safeParse(fence.value);
           if (!planParsed.success) {
-            throw new ContractError(
-              `orchestrator_plan 契约校验失败：${planParsed.error.issues
-                .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
-                .join('; ')}`,
-            );
+            const reason = `orchestrator_plan 契约校验失败：${planParsed.error.issues
+              .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
+              .join('; ')}`;
+            if (!canDegrade) throw new ContractError(reason);
+            return degradeOrchestratorOutput(host, node, ctx, state, mode, reason);
           }
-          const planHost: PlanExecutionHost = {
-            owner: host.owner,
-            runId: host.runId,
-            nodeId: node.id,
-            parentSpec: host.spec,
-            parentSpecHash: host.specHash,
-            depth: host.depth,
-            executionNo: ctx.executionNo,
-            attemptNo: ctx.attemptNo,
-            budget: host.budget,
-            approvalPolicy: host.planApprovalPolicy,
-            ...(host.autoApprovePlans !== undefined ? { autoApprovePlans: host.autoApprovePlans } : {}),
-            interactionMode: host.interactionMode,
-            approvals: host.approvals,
-            approvalProvider: async (request) => {
-              const provided = await host.approvalProvider({
-                kind: 'plan',
-                ...(request.approvalId !== undefined ? { approvalId: request.approvalId } : {}),
-                runId: request.runId,
-                nodeId: request.nodeId,
-                prompt: request.prompt,
-                payload: request,
-              });
-              return {
-                decision: provided.decision,
-                ...(provided.reason !== undefined ? { reason: provided.reason } : {}),
-                ...(provided.actor !== undefined ? { actor: provided.actor } : {}),
-              };
-            },
-            ...(node.config?.maxPlanSteps !== undefined ? { maxPlanSteps: node.config.maxPlanSteps } : {}),
-            resolveTemplate: host.resolveTemplate,
-            emitEvent: (type, data) => {
-              host.emitEvent(type as WorkflowEventType, data);
-            },
-            executeChildRun: async (request) =>
-              host.executeChildRun({
-                kind: 'plan',
-                spec: request.spec,
-                input: {},
-                parentRunId: request.parentRunId,
-                depth: request.depth,
-                budget: request.budget,
-                provenance: request.provenance,
-                signal: host.signal,
-              }),
-          };
-          const planResult = await executePlan(planHost, planParsed.data);
-          if (planResult.childResult !== undefined && planResult.childResult.status !== 'completed') {
-            const child = planResult.childResult;
-            if (child.status === 'budget_exhausted') {
-              const budgetError = new BudgetExhaustedError(
-                `计划子 run ${child.runId} 预算耗尽：${child.error?.message ?? ''}`,
-              );
-              host.onBudgetExhausted(budgetError);
-              throw budgetError;
-            }
-            if (child.status === 'cancelled') {
-              throw new CancelledError(`计划子 run ${child.runId} 已取消`);
-            }
-            throw new NodeExecutionError(
-              'fatal',
-              child.error?.code ?? 'plan_child_failed',
-              child.error?.message ?? `计划子 run ${child.runId} 失败（${child.status}）`,
-            );
-          }
-          ctx.decisions.push({
-            kind: 'plan',
-            detail: `kind=${planResult.planKind} planRecordId=${planResult.planRecordId}${
-              planResult.specHash !== undefined ? ` specHash=${planResult.specHash}` : ''
-            }`,
-            outcome: planResult.status,
-            ...(planResult.reason !== undefined ? { reason: planResult.reason } : {}),
+          const planResult = await executePlanForOrchestrator(host, node, ctx, state, planParsed.data);
+          const outputValue = planOutputValues(planResult);
+          const delta = assignAgentOutputs(host, node, {
+            raw: outputValue,
+            text: String(outputValue.reply ?? outputValue.status ?? ''),
           });
-          if (planResult.mermaid !== undefined) {
-            ctx.decisions.push({ kind: 'plan.mermaid', detail: planResult.mermaid });
-          }
-          const outputValue = {
-            kind: planResult.planKind,
-            status: planResult.status,
-            planRecordId: planResult.planRecordId,
-            ...(planResult.specHash !== undefined ? { specHash: planResult.specHash } : {}),
-            ...(planResult.childRunId !== undefined ? { childRunId: planResult.childRunId } : {}),
-            ...(planResult.reply !== undefined ? { reply: planResult.reply } : {}),
-            ...(planResult.reason !== undefined ? { reason: planResult.reason } : {}),
-            ...(planResult.childResult !== undefined
-              ? { childState: planResult.childResult.state }
-              : {}),
-          };
-          const delta = assignAgentOutputs(host, node, { raw: outputValue, text: outputValue.reply ?? outputValue.status });
-          if (planResult.childResult !== undefined) {
-            const childUsage = planResult.childResult.state.usage;
-            if (isRecord(childUsage) && typeof childUsage.calls === 'number') {
-              delta.usage = childUsage;
-            }
-          }
+          applyPlanChildUsage(delta, planResult);
           return { delta };
         }
         const routeParsed = OrchestratorRouteSchema.safeParse(fence.value);
         if (!routeParsed.success) {
-          throw new ContractError(
-            `orchestrator_route 契约校验失败：${routeParsed.error.issues
-              .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
-              .join('; ')}`,
-          );
+          const reason = `orchestrator_route 契约校验失败：${routeParsed.error.issues
+            .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
+            .join('; ')}`;
+          if (!canDegrade) throw new ContractError(reason);
+          return degradeOrchestratorOutput(host, node, ctx, state, mode, reason);
         }
         const route: OrchestratorRoute = routeParsed.data;
+        const messageRoundsMode = route.rounds_mode ?? route.roundsMode;
+        const resolution = resolveOrchestratorRounds(
+          state,
+          route.intent,
+          route.round,
+          messageRoundsMode,
+        );
+        if (resolution.decision !== undefined) ctx.decisions.push(resolution.decision);
         ctx.decisions.push({
           kind: 'orchestrator.route',
-          detail: route.intent,
+          detail: `intent=${route.intent}${route.round !== undefined ? ` round=${route.round}` : ''}${
+            route.plan !== undefined ? ` plan=${route.plan.kind}` : ''
+          }`,
           outcome: 'validated',
         });
-        return { delta: assignAgentOutputs(host, node, { raw: route, text: route.reply }) };
+        const outputRoute: Record<string, unknown> = {
+          intent: route.intent,
+          reply: route.reply,
+          ...(route.round !== undefined ? { round: route.round } : {}),
+          ...(messageRoundsMode !== undefined ? { rounds_mode: messageRoundsMode } : {}),
+          ...(route.plan !== undefined ? { plan_kind: route.plan.kind } : {}),
+        };
+        const extraDelta: Record<string, unknown> = { ...resolution.delta };
+        // Chat-session routing adjusts input_kind based on the selected intent
+        // and whether a base code version exists for this round.
+        if (typeof state.input_kind === 'string') {
+          const hasBaseVersion =
+            host.versions.latestVersion() !== undefined ||
+            (isRecord(state.code_ref) && typeof state.code_ref.ref === 'string');
+          const nextInputKind =
+            route.intent === 'code'
+              ? 'requirement'
+              : route.intent === 'review_fix'
+                ? hasBaseVersion
+                  ? 'existing'
+                  : 'requirement'
+                : state.input_kind;
+          if (nextInputKind !== state.input_kind) extraDelta.input_kind = nextInputKind;
+        }
+        if (route.plan !== undefined) {
+          const planResult = await executePlanForOrchestrator(host, node, ctx, state, route.plan);
+          const planOutput = planOutputValues(planResult);
+          outputRoute.plan_result = planOutput;
+          outputRoute.plan_status = planResult.status;
+          if (planResult.ok && planResult.status === 'executed') {
+            outputRoute.plan_handled = true;
+            if (
+              (planResult.planKind === 'ask' || planResult.planKind === 'finish') &&
+              planResult.reply !== undefined
+            ) {
+              outputRoute.reply = planResult.reply;
+            }
+          } else {
+            // Policy rejection / denied / failed plan falls back to ask.
+            outputRoute.original_intent = route.intent;
+            outputRoute.intent = 'ask';
+            outputRoute.reply =
+              planResult.reply ?? `计划被拒绝：${planResult.reason ?? '未知原因'}`;
+            outputRoute.plan_handled = true;
+            outputRoute.plan_rejected = true;
+            outputRoute.plan_reason = planResult.reason ?? 'rejected';
+          }
+          applyPlanChildUsage(extraDelta, planResult);
+        }
+        return { delta: orchestratorRouteDelta(host, node, outputRoute, extraDelta) };
       }
 
       const delta = await parseAgentResult(host, node, state, ctx, result, workspace, baseVersion);
@@ -3420,6 +3835,37 @@ function executeToolNodeWithAttempts(
       inputRefs: (node.inputs ?? []).map((key) => ({ kind: 'state', ref: key })),
     },
     async (ctx) => {
+      if (node.tool === 'propose_spec_patch') {
+        const schema = getToolParamsSchema('propose_spec_patch');
+        if (schema === undefined) {
+          throw new NodeExecutionError('fatal', 'unknown_tool', 'propose_spec_patch 未注册');
+        }
+        const parsedParams = schema.safeParse(node.config?.params ?? {});
+        if (!parsedParams.success) {
+          throw new ContractError(
+            `工具节点 "${node.id}" 参数校验失败：${parsedParams.error.issues
+              .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
+              .join('; ')}`,
+          );
+        }
+        const handled = await proposeSpecPatchTool(
+          host,
+          node,
+          ctx,
+          parsedParams.data as Record<string, unknown>,
+        );
+        ctx.decisions.push({
+          kind: 'tool.node',
+          detail: `propose_spec_patch status=${String(handled.details.status ?? '')}`,
+          outcome: handled.result.ok ? 'completed' : 'denied',
+        });
+        const delta: Record<string, unknown> = {};
+        for (const output of node.outputs) {
+          const type = stateTypeOf(host, output);
+          delta[output] = type === 'string' ? handled.result.content : handled.details;
+        }
+        return { delta };
+      }
       const result = executeToolNode(host, node, state);
       ctx.decisions.push({ kind: 'tool.node', detail: result.description, outcome: 'completed' });
       if (result.ref !== undefined) {
@@ -3767,6 +4213,7 @@ async function executeSubworkflowNode(
       for (const inputKey of node.inputs ?? []) {
         if (state[inputKey] !== undefined) childInput[inputKey] = state[inputKey];
       }
+      const seedVersions = deriveChildSeedVersions(host, node, state);
       const child = await host.executeChildRun({
         kind: 'subworkflow',
         spec: childSpec,
@@ -3774,6 +4221,7 @@ async function executeSubworkflowNode(
         parentRunId: host.runId,
         depth: host.depth + 1,
         budget: childBudget,
+        ...(seedVersions.length > 0 ? { seedVersions } : {}),
         signal: host.signal,
       });
       if (child.status === 'budget_exhausted') {

@@ -51,7 +51,6 @@ describe('built-in templates', () => {
     expect(template.orchestration?.allowedTemplates).toEqual([
       'review-fix-loop',
       'single-review',
-      'parallel-review',
     ]);
     const orchestratorRole = template.roles.find((role) => role.id === 'orchestrator');
     expect(orchestratorRole?.tools).toEqual([]);
@@ -105,7 +104,7 @@ describe('mermaid export', () => {
 
   it('renders orchestration metadata when present', () => {
     const mermaid = exportWorkflowMermaid(parseWorkflowSpec(BUILTIN_TEMPLATES['chat-session']));
-    expect(mermaid).toContain('%% orchestration.allowedTemplates: review-fix-loop, single-review, parallel-review');
+    expect(mermaid).toContain('%% orchestration.allowedTemplates: review-fix-loop, single-review');
     expect(mermaid).toContain('%% orchestration.maxSteps: 8 maxDepth: 2');
     expect(mermaid).toContain('orchestrator[/"orchestrator<br/>orchestrator · orchestrator"/]');
   });

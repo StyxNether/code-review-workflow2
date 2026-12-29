@@ -434,7 +434,7 @@ export function openSqliteOwnerCount(): number {
 // Schema migrations (M1 base tables)
 // ---------------------------------------------------------------------------
 
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 /** Tables created by workflow migrations (checkpoint tables are created by SqliteSaver.setup). */
 export const ALL_SQLITE_SCHEMA_TABLES = [
@@ -461,6 +461,7 @@ export const ALL_SQLITE_SCHEMA_TABLES = [
   'role_memory_projection',
   'role_memory_compactions',
   'role_memory_locks',
+  'sessions',
 ] as const;
 
 const MIGRATION_1 = `
@@ -821,10 +822,27 @@ CREATE TABLE IF NOT EXISTS role_memory_locks (
 );
 `;
 
+const MIGRATION_4 = `
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  latest_version TEXT,
+  settings_json TEXT NOT NULL,
+  record_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions (updated_at);
+
+ALTER TABLE spec_revisions ADD COLUMN reason TEXT;
+`;
+
 const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: MIGRATION_1 },
   { version: 2, sql: MIGRATION_2 },
   { version: 3, sql: MIGRATION_3 },
+  { version: 4, sql: MIGRATION_4 },
 ];
 
 export interface MigrationResult {

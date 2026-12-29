@@ -378,6 +378,13 @@ export interface VersionStoreOptions {
   readonly now?: () => Date;
 }
 
+/** Cross-run version seed spec (session continuity / restart-from-version). */
+export interface SeededVersionSpec {
+  readonly sourceRunDir: string;
+  readonly sourceVersion: string;
+  readonly targetName: string;
+}
+
 /**
  * Owns a run's workspace (`workspace/code_vN`), staging overlays and the
  * SQLite version index. Old versions are never written by the API; every new
@@ -920,6 +927,117 @@ export class VersionStore {
       attemptKey: null,
       createdAt: this.now().toISOString(),
     });
+  }
+
+  /**
+   * Seeds a version into this run's workspace from another run directory
+   * (session round continuity / restart-from-version). The source manifest and
+   * file hashes are verified first; the target manifest is recomputed under
+   * the target version name so numeric `code_vN` names keep allocating N+1.
+   */
+  seedVersionFromDir(input: {
+    readonly sourceRunDir: string;
+    readonly sourceVersion: string;
+    readonly targetName: string;
+  }): VersionRow {
+    assertVersionName(input.sourceVersion);
+    assertVersionName(input.targetName);
+    const resolvedSourceRunDir = path.resolve(input.sourceRunDir);
+    const sourceStore =
+      resolvedSourceRunDir === this.runDir
+        ? this
+        : new VersionStore({
+            runDir: resolvedSourceRunDir,
+            runId: 'seed-source',
+            owner: this.owner,
+            limits: this.limits,
+            now: this.now,
+          });
+    const source = sourceStore.readVersion(input.sourceVersion);
+    if (source === undefined) {
+      throw new StagingError(
+        'version_missing',
+        `源版本不存在：${input.sourceVersion}（${resolvedSourceRunDir}）`,
+      );
+    }
+    const manifest = computeManifestFromEntries(
+      input.targetName,
+      [...source.files.entries()].map(([filePath, content]) => ({ path: filePath, content })),
+      this.limits,
+    );
+    const existingRow = this.getVersionRow(input.targetName);
+    if (fs.existsSync(this.versionDir(input.targetName))) {
+      const existing = this.readVersion(input.targetName);
+      if (existing === undefined || existing.manifest.fingerprint !== manifest.fingerprint) {
+        throw new StagingError(
+          'version_conflict',
+          `目标版本已存在且内容不同：${input.targetName}`,
+        );
+      }
+      if (existingRow !== undefined) return existingRow;
+      const match = /^code_v(\d+)$/.exec(input.targetName);
+      return this.insertVersionRow({
+        versionName: input.targetName,
+        versionNo: match !== null ? Number(match[1]) : null,
+        fingerprint: manifest.fingerprint,
+        manifest,
+        commitKey: null,
+        approvalId: null,
+        executionKey: null,
+        attemptKey: null,
+        createdAt: this.now().toISOString(),
+      });
+    }
+    if (existingRow !== undefined) {
+      throw new StagingError(
+        'version_conflict',
+        `目标版本索引已存在但目录缺失：${input.targetName}`,
+      );
+    }
+    const finalDir = this.versionDir(input.targetName);
+    const tmpDir = path.join(
+      this.workspaceDir,
+      `${input.targetName}.tmp-seed-${sha256Hex(`${input.sourceRunDir}|${input.sourceVersion}|${input.targetName}`).slice(0, 8)}`,
+    );
+    if (fs.existsSync(tmpDir)) {
+      withFsRetrySync(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    }
+    let renamed = false;
+    try {
+      fs.mkdirSync(tmpDir, { recursive: true });
+      for (const [filePath, content] of source.files) {
+        const target = path.join(tmpDir, ...filePath.split('/'));
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        writeFileWithRetry(target, content);
+      }
+      writeFileWithRetry(path.join(tmpDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+      withFsRetrySync(() => fs.renameSync(tmpDir, finalDir));
+      renamed = true;
+      const match = /^code_v(\d+)$/.exec(input.targetName);
+      return this.insertVersionRow({
+        versionName: input.targetName,
+        versionNo: match !== null ? Number(match[1]) : null,
+        fingerprint: manifest.fingerprint,
+        manifest,
+        commitKey: null,
+        approvalId: null,
+        executionKey: null,
+        attemptKey: null,
+        createdAt: this.now().toISOString(),
+      });
+    } catch (error) {
+      try {
+        if (fs.existsSync(tmpDir)) {
+          withFsRetrySync(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+        }
+        if (renamed && fs.existsSync(finalDir)) {
+          withFsRetrySync(() => fs.rmSync(finalDir, { recursive: true, force: true }));
+        }
+      } catch {
+        // Best-effort cleanup; the original error is more actionable.
+      }
+      throw error;
+    }
   }
 
   /** Finds a committed version by its idempotency key. */

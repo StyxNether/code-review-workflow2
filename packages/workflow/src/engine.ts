@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import {
   parseWorkflowSpec,
+  resolveStateDeclarations,
   type RoleSpec,
   type WorkflowSpec,
 } from './spec.js';
@@ -24,6 +25,7 @@ import {
   ApprovalService,
   AttemptService,
   DeletionApprovalService,
+  RunLockConflictError,
   RunLockService,
   SharedBudgetLedger,
   StepJournalService,
@@ -47,6 +49,7 @@ import {
   listIndexedWorkLogs,
   parseWorkLogRecord,
   readJsonFileSafe,
+  readStateSnapshotSafe,
   RunRecordSchema,
   writeJsonAtomic,
   writeRunRecord,
@@ -54,7 +57,13 @@ import {
   type RunRecord,
   type WorkLogRecord,
 } from './records.js';
-import { VersionStore, sha256Buffer, type VersionRow } from './staging.js';
+import {
+  StagingError,
+  VersionStore,
+  sha256Buffer,
+  type SeededVersionSpec,
+  type VersionRow,
+} from './staging.js';
 import {
   createInitialState,
   resolveTerminalStatus,
@@ -65,6 +74,11 @@ import type { PlanApprovalPolicy } from './plans.js';
 import type { SqliteConnectionOwner } from './sqlite.js';
 import type { WorkflowEventType } from './event-types.js';
 import { createRoleMemoryHooks, type RoleMemoryService } from './memory.js';
+import {
+  getLatestApprovedSpecRevision,
+  getSpecRevision,
+} from './spec-patches.js';
+import { validateCliRoundRounds } from './rounds.js';
 
 /**
  * Workflow engine (Design §5.2/§5.3/§5.4): builds the runtime host, compiles
@@ -72,6 +86,24 @@ import { createRoleMemoryHooks, type RoleMemoryService } from './memory.js';
  * NodeRuntime, persists run records/events/state/worklogs, and maps failures
  * to terminal statuses (cancelled > failed > budget_exhausted > interrupted).
  */
+
+export type RunControlErrorCode =
+  | 'conflict'
+  | 'not_found'
+  | 'invalid_state'
+  | 'hash_mismatch'
+  | 'invalid_version'
+  | 'invalid_options';
+
+/** Typed run-control failure (conflict/lock/hash/version) for continue/restart. */
+export class RunControlError extends Error {
+  readonly code: RunControlErrorCode;
+  constructor(code: RunControlErrorCode, message: string) {
+    super(message);
+    this.name = 'RunControlError';
+    this.code = code;
+  }
+}
 
 export interface WorkflowHostOptions {
   readonly owner: SqliteConnectionOwner;
@@ -92,6 +124,8 @@ export interface WorkflowHostOptions {
   readonly planApprovalPolicy?: PlanApprovalPolicy;
   readonly autoApprovePlans?: boolean;
   readonly autoApproveApprovals?: boolean;
+  readonly specPatchApprovalPolicy?: PlanApprovalPolicy;
+  readonly autoApproveSpecPatches?: boolean;
   readonly memoryHooks?: MemoryNodeHooks;
   /** Role memory service; when provided and memoryHooks is absent, hooks are derived automatically. */
   readonly roleMemory?: RoleMemoryService;
@@ -242,6 +276,12 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
         ...(request.provenance !== undefined ? { depth: request.depth } : { depth: request.depth }),
         kind: request.kind,
         budget: request.budget,
+        ...(request.seedVersions !== undefined && request.seedVersions.length > 0
+          ? { seedVersions: request.seedVersions }
+          : {}),
+        ...(hostHolder.current?.sessionId !== undefined
+          ? { sessionId: hostHolder.current.sessionId }
+          : {}),
         ...(request.signal !== undefined ? { signal: request.signal } : {}),
         ...(hostHolder.current?.interactionMode !== undefined
           ? { interactionMode: hostHolder.current!.interactionMode }
@@ -257,6 +297,12 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
           : {}),
         ...(hostHolder.current?.autoApproveApprovals !== undefined
           ? { autoApproveApprovals: hostHolder.current!.autoApproveApprovals }
+          : {}),
+        ...(hostHolder.current?.specPatchApprovalPolicy !== undefined
+          ? { specPatchApprovalPolicy: hostHolder.current!.specPatchApprovalPolicy }
+          : {}),
+        ...(hostHolder.current?.autoApproveSpecPatches !== undefined
+          ? { autoApproveSpecPatches: hostHolder.current!.autoApproveSpecPatches }
           : {}),
         ...(memoryHooks !== undefined ? { memoryHooks } : {}),
         ...(options.contextTokenBudget !== undefined
@@ -322,6 +368,12 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
     ...(options.autoApproveApprovals !== undefined
       ? { autoApproveApprovals: options.autoApproveApprovals }
       : {}),
+    ...(options.specPatchApprovalPolicy !== undefined
+      ? { specPatchApprovalPolicy: options.specPatchApprovalPolicy }
+      : {}),
+    ...(options.autoApproveSpecPatches !== undefined
+      ? { autoApproveSpecPatches: options.autoApproveSpecPatches }
+      : {}),
     ...(memoryHooks !== undefined ? { memoryHooks } : {}),
     ...(options.toolOverrides !== undefined ? { toolOverrides: options.toolOverrides } : {}),
     ...(options.disableExec !== undefined ? { disableExec: options.disableExec } : {}),
@@ -373,6 +425,8 @@ export interface RunWorkflowOptions extends Omit<WorkflowHostOptions, 'runId' | 
   readonly input?: Record<string, unknown>;
   readonly startedAt?: string;
   readonly lockOwnerId?: string;
+  /** Versions seeded into the new run workspace (session/restart continuity). */
+  readonly seedVersions?: readonly SeededVersionSpec[];
 }
 
 export interface RunWorkflowResult {
@@ -632,6 +686,24 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<RunWorkf
   const now = options.now ?? (() => new Date());
   const spec = parseWorkflowSpec(options.spec);
   const specHash = computeSpecHash(spec);
+  if (options.specRevision !== undefined) {
+    const revision = getSpecRevision(options.owner, options.specRevision);
+    if (revision === undefined) {
+      throw new RunControlError('not_found', `Spec 修订不存在：${options.specRevision}`);
+    }
+    if (revision.status !== 'approved') {
+      throw new RunControlError(
+        'conflict',
+        `Spec 修订 ${options.specRevision} 状态为 ${revision.status}，只能使用 approved 修订`,
+      );
+    }
+    if (revision.specHash !== specHash) {
+      throw new RunControlError(
+        'hash_mismatch',
+        `Spec 修订 ${options.specRevision} 的 specHash 与提供的 Spec 不一致`,
+      );
+    }
+  }
   const input = options.input ?? {};
   // Early input validation before creating run records.
   createInitialState(spec, input);
@@ -641,7 +713,29 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<RunWorkf
   if (fs.existsSync(path.join(runDir, 'run.json'))) {
     throw new Error(`run ${runId} 已存在（${path.join(runDir, 'run.json')}），请使用新的 runId 或 resumeWorkflow`);
   }
+  const runDirExisted = fs.existsSync(runDir);
   fs.mkdirSync(runDir, { recursive: true });
+  if (options.seedVersions !== undefined && options.seedVersions.length > 0) {
+    const seedStore = new VersionStore({ runDir, runId, owner: options.owner, now });
+    try {
+      for (const seed of options.seedVersions) {
+        seedStore.seedVersionFromDir(seed);
+      }
+    } catch (error) {
+      if (!runDirExisted) {
+        try {
+          fs.rmSync(runDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 25 });
+        } catch {
+          // Best-effort cleanup of the partially seeded run directory.
+        }
+      }
+      const stageCode = error instanceof StagingError ? error.code : undefined;
+      throw new RunControlError(
+        stageCode === 'version_conflict' ? 'conflict' : 'hash_mismatch',
+        `种子版本校验失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
   const specPath = path.join(runDir, 'spec.json');
   writeJsonAtomic(specPath, spec);
   const specSnapshotRef: RunRecord['specSnapshotRef'] = {
@@ -869,7 +963,7 @@ export async function resumeWorkflow(options: ResumeWorkflowOptions): Promise<Ru
       ...(record.parentSpecHash !== undefined ? { parentSpecHash: record.parentSpecHash } : {}),
       ...(record.planRecordId !== undefined ? { planRecordId: record.planRecordId } : {}),
       ...(record.depth !== undefined ? { depth: record.depth } : {}),
-      interactionMode: options.interactionMode ?? record.interactionMode ?? 'non_interactive',
+      interactionMode: record.interactionMode ?? options.interactionMode ?? 'non_interactive',
       now,
     });
     const compiled = compileWorkflow(spec, {
@@ -977,5 +1071,795 @@ export async function resumeWorkflow(options: ResumeWorkflowOptions): Promise<Ru
   } finally {
     locks.release(options.runId, lockOwnerId);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Run continuation, artifact verification and restart-from-version (M4)
+// ---------------------------------------------------------------------------
+
+interface RunSnapshotForControl {
+  readonly record: RunRecord;
+  readonly spec: WorkflowSpec;
+  readonly specHash: string;
+  readonly runDir: string;
+}
+
+function loadRunSnapshotForControl(runsRoot: string, runId: string): RunSnapshotForControl {
+  const runDir = path.join(runsRoot, runId);
+  const recordRead = readJsonFileSafe<unknown>(path.join(runDir, 'run.json'));
+  if (!recordRead.ok) {
+    throw new RunControlError(
+      recordRead.missing ? 'not_found' : 'invalid_state',
+      recordRead.missing
+        ? `run ${runId} 不存在`
+        : `无法读取 run 记录：${recordRead.error ?? '损坏'}`,
+    );
+  }
+  const parsedRecord = RunRecordSchema.safeParse(recordRead.data);
+  if (!parsedRecord.success) {
+    throw new RunControlError('invalid_state', `run ${runId} 的 run.json 记录损坏`);
+  }
+  const record = parsedRecord.data;
+  const specRead = readJsonFileSafe<unknown>(path.join(runDir, 'spec.json'));
+  if (!specRead.ok) {
+    throw new RunControlError('invalid_state', `run ${runId} 无法读取 spec.json 快照`);
+  }
+  let spec: WorkflowSpec;
+  try {
+    spec = parseWorkflowSpec(specRead.data);
+  } catch (error) {
+    throw new RunControlError(
+      'invalid_state',
+      `run ${runId} 的 spec.json 快照无效：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const specHash = computeSpecHash(spec);
+  if (record.specHash !== specHash) {
+    throw new RunControlError(
+      'hash_mismatch',
+      `run ${runId} 快照 specHash 不一致：记录 ${record.specHash}，重算 ${specHash}`,
+    );
+  }
+  if (record.specSnapshotRef?.sha256 !== undefined) {
+    const actual = sha256Buffer(fs.readFileSync(path.join(runDir, 'spec.json')));
+    if (actual !== record.specSnapshotRef.sha256) {
+      throw new RunControlError(
+        'hash_mismatch',
+        `run ${runId} 的 spec.json 快照哈希不一致：记录 ${record.specSnapshotRef.sha256}，实际 ${actual}`,
+      );
+    }
+  }
+  return { record, spec, specHash, runDir };
+}
+
+/** Verifies every indexed version's manifest and file hashes against disk. */
+function verifyRunArtifacts(input: {
+  readonly owner: SqliteConnectionOwner;
+  readonly runDir: string;
+  readonly runId: string;
+  readonly now: () => Date;
+}): void {
+  const store = new VersionStore({
+    runDir: input.runDir,
+    runId: input.runId,
+    owner: input.owner,
+    now: input.now,
+  });
+  try {
+    store.syncVersionIndexFromDisk();
+    for (const row of store.listVersions()) {
+      const read = store.readVersion(row.versionName);
+      if (read === undefined) {
+        throw new Error(`版本 ${row.versionName} 目录缺失`);
+      }
+      if (read.manifest.fingerprint !== row.fingerprint) {
+        throw new Error(
+          `版本 ${row.versionName} 指纹不一致：索引 ${row.fingerprint}，磁盘 ${read.manifest.fingerprint}`,
+        );
+      }
+    }
+  } catch (error) {
+    if (error instanceof RunControlError) throw error;
+    throw new RunControlError(
+      'hash_mismatch',
+      `run ${input.runId} 产物哈希校验失败：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function collectWorkLogsForRun(
+  owner: SqliteConnectionOwner,
+  runId: string,
+): WorkLogRecord[] {
+  return listIndexedWorkLogs(owner, runId)
+    .map((row) => {
+      try {
+        return parseWorkLogRecord(JSON.parse(row.recordJson));
+      } catch {
+        return undefined;
+      }
+    })
+    .filter((record): record is WorkLogRecord => record !== undefined);
+}
+
+async function evaluateCompiledRun(input: {
+  readonly hostBundle: WorkflowHostBundle;
+  readonly compiled: ReturnType<typeof compileWorkflow>;
+  readonly runId: string;
+  readonly spec: WorkflowSpec;
+  readonly initialState: Record<string, unknown>;
+  readonly invoke: () => Promise<Record<string, unknown>>;
+  readonly externalAborted: boolean;
+}): Promise<{
+  readonly finalState: Record<string, unknown>;
+  readonly status: RunStatus;
+  readonly error?: RunWorkflowResult['error'];
+  readonly interrupt?: RunWorkflowResult['interrupt'];
+}> {
+  let finalState: Record<string, unknown>;
+  let status: RunStatus;
+  let error: RunWorkflowResult['error'];
+  let interrupt: RunWorkflowResult['interrupt'];
+  try {
+    const result = await input.invoke();
+    const snapshot = await input.compiled.getState(input.runId);
+    if (snapshot.interrupted) {
+      finalState = snapshot.values as Record<string, unknown>;
+      interrupt = findInterrupt(snapshot);
+      status = 'interrupted';
+    } else {
+      finalState = result;
+      const latched = input.hostBundle.getFirstError();
+      if (latched !== undefined || input.hostBundle.isBudgetExhausted()) {
+        const winner =
+          latched ?? new NodeExecutionError('budget', 'budget_exhausted', '预算耗尽');
+        const candidateStatuses: RunStatus[] = [];
+        if (winner.category === 'budget' || input.hostBundle.isBudgetExhausted()) {
+          candidateStatuses.push('budget_exhausted');
+        }
+        if (winner.category === 'cancelled') candidateStatuses.push('cancelled');
+        if (
+          winner.category === 'fatal' ||
+          winner.category === 'denied' ||
+          winner.category === 'contract' ||
+          winner.category === 'retryable'
+        ) {
+          candidateStatuses.push('failed');
+        }
+        status = resolveTerminalStatus(candidateStatuses);
+        error = serializeError(winner);
+      } else {
+        status = 'completed';
+      }
+    }
+  } catch (caught) {
+    if (caught instanceof CrashSignalError || caught instanceof RunControlError) throw caught;
+    const nodeError = input.hostBundle.getFirstError() ?? classifyError(caught);
+    const candidateStatuses: RunStatus[] = [];
+    if (input.externalAborted) candidateStatuses.push('cancelled');
+    if (nodeError.category === 'cancelled') candidateStatuses.push('cancelled');
+    if (input.hostBundle.isBudgetExhausted() || nodeError.category === 'budget') {
+      candidateStatuses.push('budget_exhausted');
+    }
+    if (
+      nodeError.category === 'fatal' ||
+      nodeError.category === 'denied' ||
+      nodeError.category === 'contract' ||
+      nodeError.category === 'retryable'
+    ) {
+      candidateStatuses.push('failed');
+    }
+    status = resolveTerminalStatus(candidateStatuses.length > 0 ? candidateStatuses : ['failed']);
+    try {
+      const snapshot = await input.compiled.getState(input.runId);
+      finalState = snapshot.values as Record<string, unknown>;
+    } catch {
+      finalState = { ...input.initialState };
+    }
+    const serialized = serializeError(nodeError);
+    error = {
+      code: serialized.code || 'run_failed',
+      message: serialized.message || '运行失败',
+      ...(serialized.retryable !== undefined ? { retryable: serialized.retryable } : {}),
+    };
+  }
+  return {
+    finalState,
+    status,
+    ...(error !== undefined ? { error } : {}),
+    ...(interrupt !== undefined ? { interrupt } : {}),
+  };
+}
+
+export interface ContinueWorkflowOptions
+  extends Omit<RunWorkflowOptions, 'spec' | 'runId' | 'input' | 'seedVersions'> {
+  readonly runId: string;
+  /** Optional fallback initial input when the run crashed before any checkpoint. */
+  readonly input?: Record<string, unknown>;
+  readonly lockOwnerId?: string;
+}
+
+export interface ContinueWorkflowResult extends RunWorkflowResult {
+  readonly resumed: boolean;
+  readonly interrupted: boolean;
+}
+
+/**
+ * Continues an interrupted or crashed run on the same thread (Design §5.5):
+ * acquires the exclusive run lock, verifies checkpoint/step journal and
+ * artifact hashes, and resumes without repeating completed side effects or
+ * messages. Pending approvals stay pending (the run remains interrupted with
+ * resumed=false); use `resumeWorkflow` with an explicit approval decision to
+ * resolve them.
+ */
+export async function continueWorkflow(
+  options: ContinueWorkflowOptions,
+): Promise<ContinueWorkflowResult> {
+  const now = options.now ?? (() => new Date());
+  const runsRoot = path.resolve(options.runsRoot);
+  const { record, spec, specHash, runDir } = loadRunSnapshotForControl(runsRoot, options.runId);
+  if (record.status !== 'interrupted' && record.status !== 'running') {
+    throw new RunControlError(
+      'conflict',
+      `run ${options.runId} 状态为 ${record.status}，只有 interrupted 或可恢复的 running 才能 continue`,
+    );
+  }
+  verifyRunArtifacts({ owner: options.owner, runDir, runId: options.runId, now });
+  const locks = new RunLockService(options.owner, now);
+  const lockOwnerId =
+    options.lockOwnerId ?? `continue-${process.pid}-${randomBytes(4).toString('hex')}`;
+  try {
+    locks.acquire(options.runId, lockOwnerId);
+  } catch (error) {
+    if (error instanceof RunLockConflictError) {
+      throw new RunControlError('conflict', error.message);
+    }
+    throw error;
+  }
+  try {
+    const effectiveInteractionMode =
+      record.interactionMode ?? options.interactionMode ?? 'non_interactive';
+    const hostBundle = createWorkflowHost({
+      ...options,
+      spec,
+      specHash,
+      runId: options.runId,
+      runDir,
+      runsRoot,
+      ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
+      ...(record.parentRunId !== undefined ? { parentRunId: record.parentRunId } : {}),
+      ...(record.parentSpecHash !== undefined ? { parentSpecHash: record.parentSpecHash } : {}),
+      ...(record.planRecordId !== undefined ? { planRecordId: record.planRecordId } : {}),
+      ...(record.depth !== undefined ? { depth: record.depth } : {}),
+      interactionMode: effectiveInteractionMode,
+      now,
+    });
+    const compiled = compileWorkflow(spec, {
+      checkpointer: createSqliteCheckpointer(options.owner),
+      executors: createNodeExecutors(hostBundle.host) as unknown as Record<string, NodeExecutor>,
+    });
+    const snapshot = await compiled.getState(options.runId);
+    if (snapshot.interrupted) {
+      const found = findInterrupt(snapshot);
+      appendRunEvent(options.owner, {
+        runDir,
+        runId: options.runId,
+        ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
+        type: 'run.continued',
+        data: {
+          specHash,
+          resumed: false,
+          pendingApproval: true,
+          ...(found !== undefined ? { nodeId: found.nodeId } : {}),
+        },
+      });
+      if (record.status === 'interrupted') {
+        hostBundle.dispose();
+        const workLogs = collectWorkLogsForRun(options.owner, options.runId);
+        return {
+          runId: options.runId,
+          status: 'interrupted',
+          state: snapshot.values as WorkflowState,
+          runDir,
+          specHash,
+          versions: hostBundle.versions.listVersions(),
+          ...(found !== undefined ? { interrupt: found } : {}),
+          workLogs,
+          resumed: false,
+          interrupted: true,
+        };
+      }
+      // A crashed `running` run whose interruption checkpoint was persisted
+      // must be finalized to `interrupted` (never left stale as running).
+      const finalized = finalizeRun({
+        hostBundle,
+        owner: options.owner,
+        runDir,
+        runId: options.runId,
+        ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
+        ...(record.parentRunId !== undefined ? { parentRunId: record.parentRunId } : {}),
+        ...(record.parentSpecHash !== undefined ? { parentSpecHash: record.parentSpecHash } : {}),
+        ...(record.planRecordId !== undefined ? { planRecordId: record.planRecordId } : {}),
+        ...(record.depth !== undefined ? { depth: record.depth } : {}),
+        interactionMode: effectiveInteractionMode,
+        spec,
+        specHash,
+        kind: record.kind,
+        ...(record.specRevision !== undefined ? { specRevision: record.specRevision } : {}),
+        ...(record.modelRef !== undefined ? { modelRef: record.modelRef } : {}),
+        startedAt: record.startedAt,
+        ...(record.specSnapshotRef !== undefined ? { specSnapshotRef: record.specSnapshotRef } : {}),
+        status: 'interrupted',
+        state: snapshot.values as Record<string, unknown>,
+        ...(found !== undefined ? { interrupt: found } : {}),
+        now,
+      });
+      hostBundle.dispose();
+      return { ...finalized, resumed: false, interrupted: true };
+    }
+    const hasCheckpointState = Object.keys(snapshot.values).length > 0;
+    if (!hasCheckpointState && options.input === undefined) {
+      hostBundle.dispose();
+      throw new RunControlError('invalid_state', `run ${options.runId} 缺少可续跑的检查点状态`);
+    }
+    appendRunEvent(options.owner, {
+      runDir,
+      runId: options.runId,
+      ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
+      type: 'run.continued',
+      data: { specHash, resumed: true },
+    });
+    const outcome = await evaluateCompiledRun({
+      hostBundle,
+      compiled,
+      runId: options.runId,
+      spec,
+      initialState: hasCheckpointState
+        ? (snapshot.values as Record<string, unknown>)
+        : (options.input ?? {}),
+      invoke: () => {
+        if (hasCheckpointState) {
+          return compiled.continue(options.runId, { signal: hostBundle.host.signal });
+        }
+        return compiled.invoke(options.input ?? {}, {
+          threadId: options.runId,
+          signal: hostBundle.host.signal,
+        });
+      },
+      externalAborted: options.signal?.aborted === true,
+    });
+    hostBundle.dispose();
+    const final = finalizeRun({
+      hostBundle,
+      owner: options.owner,
+      runDir,
+      runId: options.runId,
+      ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
+      ...(record.parentRunId !== undefined ? { parentRunId: record.parentRunId } : {}),
+      ...(record.parentSpecHash !== undefined ? { parentSpecHash: record.parentSpecHash } : {}),
+      ...(record.planRecordId !== undefined ? { planRecordId: record.planRecordId } : {}),
+      ...(record.depth !== undefined ? { depth: record.depth } : {}),
+      interactionMode: effectiveInteractionMode,
+      spec,
+      specHash,
+      kind: record.kind,
+      ...(record.specRevision !== undefined ? { specRevision: record.specRevision } : {}),
+      ...(record.modelRef !== undefined ? { modelRef: record.modelRef } : {}),
+      startedAt: record.startedAt,
+      ...(record.specSnapshotRef !== undefined ? { specSnapshotRef: record.specSnapshotRef } : {}),
+      status: outcome.status,
+      state: outcome.finalState,
+      ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+      ...(outcome.interrupt !== undefined ? { interrupt: outcome.interrupt } : {}),
+      now,
+    });
+    return {
+      ...final,
+      resumed: true,
+      interrupted: outcome.status === 'interrupted',
+    };
+  } finally {
+    locks.release(options.runId, lockOwnerId);
+  }
+}
+
+export interface RunVersionLocation {
+  readonly runId: string;
+  readonly runDir: string;
+  readonly versionName: string;
+  readonly versionNo: number | null;
+  readonly fingerprint: string;
+  readonly createdAt: string;
+}
+
+function collectRunTreeIds(owner: SqliteConnectionOwner, rootRunId: string): string[] {
+  const visited = new Set<string>([rootRunId]);
+  const ordered: string[] = [rootRunId];
+  let frontier = [rootRunId];
+  for (let depth = 0; depth < 8 && frontier.length > 0; depth += 1) {
+    const next: string[] = [];
+    for (const parentId of frontier) {
+      const rows = owner
+        .prepare('SELECT id FROM runs WHERE parent_run_id = ? ORDER BY id ASC')
+        .all(parentId) as Array<{ id: string }>;
+      for (const row of rows) {
+        if (visited.has(row.id)) continue;
+        visited.add(row.id);
+        ordered.push(row.id);
+        next.push(row.id);
+      }
+    }
+    frontier = next;
+  }
+  return ordered;
+}
+
+/** Lists every code version across a run and its descendant child runs. */
+export function listVersionLocationsForRunTree(
+  owner: SqliteConnectionOwner,
+  runsRoot: string,
+  rootRunId: string,
+): RunVersionLocation[] {
+  const locations: RunVersionLocation[] = [];
+  for (const runId of collectRunTreeIds(owner, rootRunId)) {
+    const rows = owner
+      .prepare(
+        `SELECT version_name, version_no, fingerprint, created_at FROM code_versions
+         WHERE run_id = ? ORDER BY COALESCE(version_no, 0) ASC, version_name ASC`,
+      )
+      .all(runId) as Array<{
+      version_name: string;
+      version_no: number | null;
+      fingerprint: string;
+      created_at: string;
+    }>;
+    for (const row of rows) {
+      locations.push({
+        runId,
+        runDir: path.join(path.resolve(runsRoot), runId),
+        versionName: row.version_name,
+        versionNo: row.version_no,
+        fingerprint: row.fingerprint,
+        createdAt: row.created_at,
+      });
+    }
+  }
+  return locations;
+}
+
+/** Returns the latest numeric `code_vN` version location across a run tree. */
+export function findLatestVersionLocation(
+  owner: SqliteConnectionOwner,
+  runsRoot: string,
+  rootRunId: string,
+): RunVersionLocation | undefined {
+  const numeric = listVersionLocationsForRunTree(owner, runsRoot, rootRunId).filter(
+    (location) => location.versionNo !== null,
+  );
+  numeric.sort((left, right) => {
+    const diff = (right.versionNo ?? 0) - (left.versionNo ?? 0);
+    if (diff !== 0) return diff;
+    return left.runId < right.runId ? -1 : left.runId > right.runId ? 1 : 0;
+  });
+  return numeric[0];
+}
+
+function normalizeFromVersionRequest(
+  raw: unknown,
+  locations: readonly RunVersionLocation[],
+  parentRunId: string,
+): RunVersionLocation | undefined {
+  if (raw === undefined) {
+    const numeric = locations.filter((location) => location.versionNo !== null);
+    numeric.sort((left, right) => {
+      const diff = (right.versionNo ?? 0) - (left.versionNo ?? 0);
+      if (diff !== 0) return diff;
+      return left.runId < right.runId ? -1 : left.runId > right.runId ? 1 : 0;
+    });
+    return numeric[0];
+  }
+  let text: string;
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0) {
+    text = `code_v${raw}`;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) text = `code_v${trimmed}`;
+    else if (/^v\d+$/.test(trimmed)) text = `code_${trimmed}`;
+    else if (/^code_v\d+$/.test(trimmed)) text = trimmed;
+    else {
+      throw new RunControlError(
+        'invalid_version',
+        `无效的 fromVersion：${JSON.stringify(raw)}（期望 code_vN / vN / N）`,
+      );
+    }
+  } else {
+    throw new RunControlError(
+      'invalid_version',
+      `无效的 fromVersion：${JSON.stringify(raw)}（期望 code_vN / vN / N）`,
+    );
+  }
+  const location = locations.find((candidate) => candidate.versionName === text);
+  if (location === undefined) {
+    throw new RunControlError(
+      'invalid_version',
+      `run ${parentRunId} 中不存在版本 ${JSON.stringify(text)}`,
+    );
+  }
+  return location;
+}
+
+export interface RestartFromVersionOptions
+  extends Omit<
+    RunWorkflowOptions,
+    'spec' | 'runId' | 'input' | 'parentRunId' | 'parentSpecHash' | 'seedVersions' | 'sessionId'
+  > {
+  /** Parent run to restart from (new run id is generated or passed as newRunId). */
+  readonly parentRunId: string;
+  readonly fromVersion?: string | number;
+  readonly newRunId?: string;
+  readonly maxIterations?: number;
+  readonly roundsMode?: 'up-to' | 'exact';
+  readonly severeOnly?: boolean;
+  readonly parallelReview?: boolean;
+  /** Use an approved Spec revision (or the latest approved one) for the new run. */
+  readonly revisionId?: string;
+  readonly latestRevision?: boolean;
+  readonly input?: Record<string, unknown>;
+}
+
+export interface RestartFromVersionResult {
+  readonly run: RunWorkflowResult;
+  readonly newRunId: string;
+  readonly parentRunId: string;
+  readonly fromVersion?: string;
+  readonly specRevision?: string;
+  readonly inherited: {
+    readonly maxIterations: number;
+    readonly roundsMode: 'up-to' | 'exact';
+    readonly severeOnly: boolean;
+    readonly parallelReview: boolean;
+    readonly disableExec: boolean;
+  };
+}
+
+/**
+ * Creates a new run from the latest or explicit version of an existing run
+ * (Design §5.5): fresh context (new runId), `parent_run_id`, seeded version
+ * numbering, inherited round/severe-only/parallel-review settings (explicit
+ * options override; severe-only is ORed), and `--no-exec` never inherited.
+ * Artifact hashes are verified before the new run starts.
+ */
+export async function restartFromVersion(
+  options: RestartFromVersionOptions,
+): Promise<RestartFromVersionResult> {
+  const now = options.now ?? (() => new Date());
+  const runsRoot = path.resolve(options.runsRoot);
+  const {
+    parentRunId,
+    fromVersion,
+    newRunId,
+    maxIterations: maxIterationsOption,
+    roundsMode: roundsModeOption,
+    severeOnly: severeOnlyOption,
+    parallelReview: parallelReviewOption,
+    revisionId,
+    latestRevision,
+    input: inputOption,
+    specRevision: _ignoredSpecRevision,
+    ...rest
+  } = options;
+  void _ignoredSpecRevision;
+  const parent = loadRunSnapshotForControl(runsRoot, parentRunId);
+  // Verify artifact hashes for the parent run and every child run in its tree.
+  for (const runId of collectRunTreeIds(options.owner, parentRunId)) {
+    const runDir = path.join(runsRoot, runId);
+    if (fs.existsSync(runDir)) {
+      verifyRunArtifacts({ owner: options.owner, runDir, runId, now });
+    }
+  }
+  const locations = listVersionLocationsForRunTree(options.owner, runsRoot, parentRunId);
+  const location = normalizeFromVersionRequest(fromVersion, locations, parentRunId);
+  if (location !== undefined) {
+    // Verify the chosen version through the source store before seeding.
+    try {
+      const sourceStore = new VersionStore({
+        runDir: location.runDir,
+        runId: location.runId,
+        owner: options.owner,
+        now,
+      });
+      const read = sourceStore.readVersion(location.versionName);
+      if (read === undefined) {
+        throw new Error(`版本 ${location.versionName} 目录缺失`);
+      }
+      if (read.manifest.fingerprint !== location.fingerprint) {
+        throw new Error(
+          `版本 ${location.versionName} 指纹不一致：索引 ${location.fingerprint}，磁盘 ${read.manifest.fingerprint}`,
+        );
+      }
+    } catch (error) {
+      throw new RunControlError(
+        'hash_mismatch',
+        `fromVersion 哈希校验失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  const parentStateRead = readStateSnapshotSafe(parent.runDir);
+  if (!parentStateRead.ok || parentStateRead.data === undefined) {
+    throw new RunControlError(
+      'invalid_state',
+      `run ${parentRunId} 缺少可读的状态快照，无法安全继承轮次/设置`,
+    );
+  }
+  const parentState = parentStateRead.data.state as Record<string, unknown>;
+
+  let nextSpec = parent.spec;
+  let specRevision: string | undefined;
+  if (revisionId !== undefined) {
+    const revision = getSpecRevision(options.owner, revisionId);
+    if (revision === undefined) {
+      throw new RunControlError('not_found', `Spec 修订不存在：${revisionId}`);
+    }
+    if (revision.workflowId !== parent.spec.id) {
+      throw new RunControlError(
+        'conflict',
+        `Spec 修订 ${revisionId} 属于工作流 ${revision.workflowId}，与父 run 工作流 ${parent.spec.id} 不一致`,
+      );
+    }
+    if (revision.status !== 'approved') {
+      throw new RunControlError(
+        'conflict',
+        `Spec 修订 ${revisionId} 状态为 ${revision.status}，只有 approved 修订可用于重启`,
+      );
+    }
+    try {
+      nextSpec = parseWorkflowSpec(revision.spec);
+    } catch (error) {
+      throw new RunControlError(
+        'invalid_state',
+        `Spec 修订 ${revisionId} 无法解析：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    specRevision = revision.id;
+  } else if (latestRevision === true) {
+    const revision = getLatestApprovedSpecRevision(options.owner, parent.spec.id);
+    if (revision !== undefined) {
+      try {
+        nextSpec = parseWorkflowSpec(revision.spec);
+      } catch (error) {
+        throw new RunControlError(
+          'invalid_state',
+          `Spec 修订 ${revision.id} 无法解析：${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      specRevision = revision.id;
+    }
+  }
+
+  const inheritedMaxIterations =
+    typeof parentState.maxIterations === 'number' ? parentState.maxIterations : undefined;
+  let maxIterations: number;
+  if (maxIterationsOption !== undefined) {
+    try {
+      maxIterations = validateCliRoundRounds(maxIterationsOption);
+    } catch (error) {
+      throw new RunControlError(
+        'invalid_options',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  } else {
+    maxIterations = inheritedMaxIterations ?? 3;
+  }
+  if (roundsModeOption !== undefined && roundsModeOption !== 'up-to' && roundsModeOption !== 'exact') {
+    throw new RunControlError('invalid_options', `无效的 roundsMode：${JSON.stringify(roundsModeOption)}`);
+  }
+  const inheritedRoundsMode: 'up-to' | 'exact' =
+    parentState.roundsMode === 'exact' ? 'exact' : 'up-to';
+  const roundsMode = roundsModeOption ?? inheritedRoundsMode;
+  const severeOnly = severeOnlyOption === true || parentState.severeOnly === true;
+  const parentParallel =
+    parent.spec.metadata?.templateOf === 'parallel-review' || parent.spec.id === 'parallel-review';
+  const parallelReview = parallelReviewOption ?? parentParallel;
+  // --no-exec is never inherited: executable tools return to the safe default.
+  const disableExec = options.disableExec === true;
+
+  const declarations = resolveStateDeclarations(nextSpec);
+  const input: Record<string, unknown> = {};
+  const setIfDeclared = (key: string, value: unknown): void => {
+    if (declarations.has(key) && value !== undefined) input[key] = value;
+  };
+  setIfDeclared('maxIterations', maxIterations);
+  setIfDeclared('roundsMode', roundsMode);
+  setIfDeclared('severeOnly', severeOnly);
+  if (typeof parentState.requirement === 'string') {
+    setIfDeclared('requirement', parentState.requirement);
+  }
+  if (typeof parentState.user_message === 'string') {
+    setIfDeclared('user_message', parentState.user_message);
+  }
+  if (parentState.round_context !== undefined) {
+    setIfDeclared('round_context', parentState.round_context);
+  }
+  if (location !== undefined) {
+    setIfDeclared('input_kind', 'existing');
+    setIfDeclared('code_ref', {
+      kind: 'version',
+      ref: location.versionName,
+      sha256: location.fingerprint,
+    });
+  } else if (typeof parentState.input_kind === 'string') {
+    setIfDeclared('input_kind', parentState.input_kind);
+  }
+  if (inputOption !== undefined) {
+    for (const [key, value] of Object.entries(inputOption)) input[key] = value;
+  }
+
+  const seedVersions: SeededVersionSpec[] = [];
+  if (location !== undefined) {
+    seedVersions.push({
+      sourceRunDir: location.runDir,
+      sourceVersion: location.versionName,
+      targetName: location.versionName,
+    });
+    if (location.versionName !== 'code_base') {
+      seedVersions.push({
+        sourceRunDir: location.runDir,
+        sourceVersion: location.versionName,
+        targetName: 'code_base',
+      });
+    }
+  }
+  const nextRunId = newRunId ?? generateRunId(now());
+  const run = await runWorkflow({
+    ...rest,
+    spec: nextSpec,
+    runId: nextRunId,
+    kind: options.kind ?? 'restart',
+    parentRunId,
+    parentSpecHash: parent.record.specHash,
+    input,
+    ...(specRevision !== undefined ? { specRevision } : {}),
+    ...(seedVersions.length > 0 ? { seedVersions } : {}),
+    disableExec,
+    ...(options.now !== undefined ? { now: options.now } : {}),
+    ...(options.interactionMode !== undefined
+      ? { interactionMode: options.interactionMode }
+      : parent.record.interactionMode !== undefined
+        ? { interactionMode: parent.record.interactionMode }
+        : {}),
+  });
+  try {
+    appendRunEvent(options.owner, {
+      runDir: parent.runDir,
+      runId: parentRunId,
+      ...(parent.record.sessionId !== undefined ? { sessionId: parent.record.sessionId } : {}),
+      type: 'run.restarted',
+      data: {
+        runId: run.runId,
+        parentRunId,
+        ...(location !== undefined ? { fromVersion: location.versionName } : {}),
+        ...(specRevision !== undefined ? { specRevision } : {}),
+        status: run.status,
+        specHash: run.specHash,
+      },
+    });
+  } catch {
+    // Parent event projection is best-effort; the new run record is authoritative.
+  }
+  return {
+    run,
+    newRunId: run.runId,
+    parentRunId,
+    ...(location !== undefined ? { fromVersion: location.versionName } : {}),
+    ...(specRevision !== undefined ? { specRevision } : {}),
+    inherited: {
+      maxIterations,
+      roundsMode,
+      severeOnly,
+      parallelReview,
+      disableExec,
+    },
+  };
 }
 

@@ -80,6 +80,12 @@ export interface CompiledWorkflow {
   readonly conditions: readonly CompiledEdgeInfo[];
   readonly hasCheckpointer: boolean;
   invoke(input?: Record<string, unknown>, options?: InvokeOptions): Promise<WorkflowState>;
+  /**
+   * Continues a previously checkpointed thread with null input (no new input
+   * writes), re-executing the interrupted/crashed super-step. Used by
+   * `continueWorkflow`; pending interrupts are handled before calling this.
+   */
+  continue(threadId: string, options?: { signal?: AbortSignal }): Promise<WorkflowState>;
   resume(threadId: string, resume: unknown, options?: { signal?: AbortSignal }): Promise<WorkflowState>;
   getState(threadId: string): Promise<WorkflowGraphSnapshot>;
 }
@@ -534,6 +540,17 @@ export function compileWorkflow(
       const result = await compiled.invoke(
         initialState,
         baseConfig(invokeOptions.threadId, invokeOptions.signal),
+      );
+      return toWorkflowState(result);
+    },
+    async continue(threadId, continueOptions = {}) {
+      if (saver === undefined) {
+        throw new Error('continue 需要 checkpointer：请用 compileWorkflow(spec, { checkpointer }) 编译');
+      }
+      if (threadId.length === 0) throw new Error('continue 需要非空 threadId');
+      const result = await compiled.invoke(
+        null as unknown,
+        baseConfig(threadId, continueOptions.signal),
       );
       return toWorkflowState(result);
     },

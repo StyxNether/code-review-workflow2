@@ -241,12 +241,12 @@ export const singleReviewTemplate: WorkflowSpec = {
   metadata: { tags: ['builtin', 'single'], templateOf: 'single-review' },
 };
 
-/** Built-in template 4: chat session orchestrator routing skeleton. */
+/** Built-in template 4: chat session orchestrator routing to built-in workflows, ask, or restricted plans. */
 export const chatSessionTemplate: WorkflowSpec = {
   specVersion: 1,
   id: 'chat-session',
   name: '会话编排',
-  description: 'orchestrator 无工具路由到内置工作流或直接回复，白名单计划受控执行。',
+  description: 'orchestrator 无工具路由到内置工作流或直接回复，白名单计划受控执行；会话不提供并行审查。',
   roles: [
     {
       id: 'orchestrator',
@@ -259,13 +259,20 @@ export const chatSessionTemplate: WorkflowSpec = {
   ],
   state: {
     user_message: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+    requirement: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+    input_kind: { reducer: { kind: 'replace' }, type: 'string', initial: 'requirement' },
+    code_ref: { reducer: { kind: 'replace' }, type: 'ref' },
     orchestrator_route: { reducer: { kind: 'replace' }, type: 'route' },
-    result: { reducer: { kind: 'replace' }, type: 'json' },
-    review: {
+    /** Session round context (CLI/session/config/message precedence inputs). */
+    round_context: { reducer: { kind: 'replace' }, type: 'json' },
+    round_resolution: { reducer: { kind: 'replace' }, type: 'json' },
+    review_result: {
       reducer: { kind: 'replace' },
       type: 'findings',
       initial: { findings: [], summary: '' },
     },
+    fixes: { reducer: { kind: 'replace' }, type: 'fixes', initial: { fixes: [] } },
+    code_v1: { reducer: { kind: 'replace' }, type: 'ref' },
   },
   nodes: [
     {
@@ -273,55 +280,61 @@ export const chatSessionTemplate: WorkflowSpec = {
       type: 'orchestrator',
       role: 'orchestrator',
       task: '把用户消息路由为 code/review/review_fix/ask，或给出受限计划',
-      inputs: ['user_message'],
-      outputs: ['orchestrator_route'],
+      inputs: ['user_message', 'round_context'],
+      outputs: ['orchestrator_route', 'round_resolution', 'input_kind'],
       config: { mode: 'route', planContract: 'OrchestratorPlan' },
     },
     {
       id: 'review_fix',
       type: 'subworkflow',
       specRef: 'review-fix-loop',
-      inputs: ['user_message'],
-      outputs: ['result'],
+      inputs: ['requirement', 'input_kind', 'maxIterations', 'roundsMode', 'severeOnly'],
+      outputs: ['review_result', 'fixes', 'code_v1'],
     },
     {
       id: 'single_review',
       type: 'subworkflow',
       specRef: 'single-review',
-      inputs: ['user_message'],
-      outputs: ['review'],
+      inputs: ['requirement', 'code_ref'],
+      outputs: ['review_result'],
     },
   ],
   edges: [
     {
       from: 'orchestrator',
       to: 'review_fix',
-      when: "state.orchestrator_route.intent === 'review_fix'",
+      when: "state.orchestrator_route.intent === 'code' && state.orchestrator_route.plan_handled !== true",
+      label: '编码-审查-修复循环',
+    },
+    {
+      from: 'orchestrator',
+      to: 'review_fix',
+      when: "state.orchestrator_route.intent === 'review_fix' && state.orchestrator_route.plan_handled !== true",
       label: '修复循环',
     },
     {
       from: 'orchestrator',
       to: 'single_review',
-      when: "state.orchestrator_route.intent === 'review'",
+      when: "state.orchestrator_route.intent === 'review' && state.orchestrator_route.plan_handled !== true",
       label: '单次审查',
     },
   ],
   entry: 'orchestrator',
   limits: {
-    maxNodeExecutions: 20,
+    maxNodeExecutions: 30,
     maxDepth: 2,
     maxSubworkflowDepth: 2,
-    maxSteps: 30,
-    maxTotalTokens: 60_000,
+    maxSteps: 40,
+    maxTotalTokens: 200_000,
   },
   orchestration: {
-    allowedTemplates: ['review-fix-loop', 'single-review', 'parallel-review'],
+    // Sessions never offer parallel review (Design §2.4/§11).
+    allowedTemplates: ['review-fix-loop', 'single-review'],
     allowedNodeTypes: ['agent', 'tool', 'gate', 'merge', 'human_approval'],
     allowedNodes: [
       { ref: 'review-fix-loop:review', type: 'agent', role: 'reviewer' },
       { ref: 'review-fix-loop:fix', type: 'agent', role: 'fixer' },
       { ref: 'single-review:review', type: 'agent', role: 'reviewer' },
-      { ref: 'parallel-review:merge_reviews', type: 'merge' },
     ],
     maxSteps: 8,
     maxDepth: 2,

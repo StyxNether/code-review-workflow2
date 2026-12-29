@@ -15,6 +15,7 @@ import {
 import { computeSpecHash, exportWorkflowMermaid } from './compiler.js';
 import { BudgetExhaustedError, NodeExecutionError } from './contracts.js';
 import { CappedBudget, type BudgetPort, type BudgetLimits } from './persistence.js';
+import type { SeededVersionSpec } from './staging.js';
 import type { SqliteConnectionOwner } from './sqlite.js';
 import type { ApprovalDecisionValue, ApprovalService } from './persistence.js';
 import { generateRunId } from './records.js';
@@ -32,7 +33,8 @@ const RationaleSchema = z.string().min(1, 'rationale 不能为空').max(2000);
 
 export const TemplateParamsSchema = z.strictObject({
   requirement: z.string().optional(),
-  maxIterations: z.number().int().min(0).max(20).optional(),
+  /** Model-provided rounds follow the message-extraction clamp ceiling (10). */
+  maxIterations: z.number().int().min(0).max(10).optional(),
   roundsMode: z.enum(['up-to', 'exact']).optional(),
   severeOnly: z.boolean().optional(),
 });
@@ -79,12 +81,30 @@ export const OrchestratorPlanSchema = z.discriminatedUnion('kind', [
 ]);
 export type OrchestratorPlan = z.infer<typeof OrchestratorPlanSchema>;
 
-export const OrchestratorRouteSchema = z.strictObject({
-  intent: z.enum(['code', 'review', 'review_fix', 'ask']),
-  round: z.number().int().min(0).max(10).optional(),
-  roundsMode: z.enum(['up-to', 'exact']).optional(),
-  reply: z.string(),
-});
+export const OrchestratorRouteSchema = z
+  .strictObject({
+    intent: z.enum(['code', 'review', 'review_fix', 'ask']),
+    /** Message-extracted round count; clamped to 10 by the round resolver. */
+    round: z.number().int().min(0).optional(),
+    rounds_mode: z.enum(['up-to', 'exact']).optional(),
+    /** Legacy camelCase alias accepted for compatibility with route prompts. */
+    roundsMode: z.enum(['up-to', 'exact']).optional(),
+    reply: z.string(),
+    plan: OrchestratorPlanSchema.optional(),
+  })
+  .superRefine((route, ctx) => {
+    if (
+      route.rounds_mode !== undefined &&
+      route.roundsMode !== undefined &&
+      route.rounds_mode !== route.roundsMode
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['rounds_mode'],
+        message: `rounds_mode=${route.rounds_mode} 与 roundsMode=${route.roundsMode} 冲突`,
+      });
+    }
+  });
 export type OrchestratorRoute = z.infer<typeof OrchestratorRouteSchema>;
 
 export interface PlanValidationResult {
@@ -334,7 +354,8 @@ export function materializePlanSpec(input: {
       state.requirement = { ...(state.requirement ?? { reducer: { kind: 'replace' }, type: 'string' }), initial: params.requirement };
     }
     if (params?.maxIterations !== undefined) {
-      state.maxIterations = { reducer: { kind: 'replace' }, type: 'number', initial: params.maxIterations };
+      const maxIterations = Math.min(Math.max(0, Math.floor(params.maxIterations)), 10);
+      state.maxIterations = { reducer: { kind: 'replace' }, type: 'number', initial: maxIterations };
     }
     if (params?.roundsMode !== undefined) {
       state.roundsMode = { reducer: { kind: 'replace' }, type: 'string', initial: params.roundsMode };
@@ -665,6 +686,9 @@ export interface PlanChildRunRequest {
   readonly budget: BudgetPort;
   readonly provenance: PlanMaterialization['provenance'];
   readonly kind: 'plan';
+  /** Optional seed input/versions from the parent run (session code continuity). */
+  readonly input?: Record<string, unknown>;
+  readonly seedVersions?: readonly SeededVersionSpec[];
   readonly signal?: AbortSignal;
 }
 
@@ -695,6 +719,9 @@ export interface PlanExecutionHost {
   readonly resolveTemplate?: (id: string) => WorkflowSpec | undefined;
   readonly emitEvent: (type: string, data?: unknown) => void;
   readonly executeChildRun: (request: PlanChildRunRequest) => Promise<PlanChildRunResult>;
+  /** Seed input/version sources attached to the child request (optional). */
+  readonly childInput?: Record<string, unknown>;
+  readonly seedVersions?: readonly SeededVersionSpec[];
   readonly now?: () => Date;
 }
 
@@ -1100,6 +1127,10 @@ export async function executePlan(
       budget: childBudget,
       provenance: materialized.provenance,
       kind: 'plan',
+      ...(host.childInput !== undefined ? { input: host.childInput } : {}),
+      ...(host.seedVersions !== undefined && host.seedVersions.length > 0
+        ? { seedVersions: host.seedVersions }
+        : {}),
     });
     if (childResult.status === 'completed') {
       updatePlanRecord(host.owner, record.id, {

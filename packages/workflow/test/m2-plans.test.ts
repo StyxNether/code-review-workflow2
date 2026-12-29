@@ -197,7 +197,7 @@ describe('M2 dynamic plans: validation and materialization', () => {
     });
     // parent snapshot untouched
     expect(parent.id).toBe('chat-session');
-    expect(parent.state?.requirement).toBeUndefined();
+    expect(parent.state?.requirement?.initial).toBe('');
 
     const allowedRef = parent.orchestration!.allowedNodes[0]!;
     const nodesPlan = {
