@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from '
 import path from 'node:path';
 import { asc, eq } from 'drizzle-orm';
 import { atomicWriteBytes, sha256Hex } from '../util/fs.js';
+import { isCredentialPath } from '../workspace/credentials.js';
 import type { StorageDatabase } from './database.js';
 import { StorageError } from './errors.js';
 import { fileSnapshotsTable } from './schema.js';
@@ -17,6 +18,8 @@ export interface FileSnapshotRecord {
   beforeHash?: string;
   afterHash?: string;
   backupPath?: string;
+  /** True when the snapshot intentionally omitted recoverable plaintext (credential paths). */
+  redacted?: boolean;
   createdAt: string;
 }
 
@@ -30,6 +33,11 @@ export interface RecordSnapshotInput {
   beforeBytes: Buffer | null;
   /** New bytes when known (stored as a hash only). */
   afterBytes?: Buffer | null;
+  /**
+   * True when the target is a credential-class path (resolved by Workspace).
+   * Credential snapshots never persist recoverable plaintext to artifacts.
+   */
+  credential?: boolean;
 }
 
 export interface RestoreSnapshotResult {
@@ -62,6 +70,7 @@ function rowToRecord(row: SnapshotRow): FileSnapshotRecord {
     ...(row.beforeHash !== null ? { beforeHash: row.beforeHash } : {}),
     ...(row.afterHash !== null ? { afterHash: row.afterHash } : {}),
     ...(row.backupPath !== null ? { backupPath: row.backupPath } : {}),
+    ...(row.redacted !== 0 ? { redacted: true } : {}),
     createdAt: row.createdAt,
   };
 }
@@ -90,13 +99,16 @@ export function createSnapshotStore(database: StorageDatabase): SnapshotStore {
     recordSnapshot(input) {
       const id = randomUUID();
       const beforeExists = input.beforeBytes !== null;
+      const credential = input.credential === true || isCredentialPath(input.path);
       let backupPath: string | undefined;
       let beforeHash: string | undefined;
       if (input.beforeBytes !== null) {
-        mkdirSync(snapshotsDir, { recursive: true, mode: 0o700 });
-        backupPath = path.join(snapshotsDir, `${id}.bin`);
-        writeFileSync(backupPath, input.beforeBytes);
         beforeHash = sha256Hex(input.beforeBytes);
+        if (!credential) {
+          mkdirSync(snapshotsDir, { recursive: true, mode: 0o700 });
+          backupPath = path.join(snapshotsDir, `${id}.bin`);
+          writeFileSync(backupPath, input.beforeBytes);
+        }
       }
       const record: FileSnapshotRecord = {
         id,
@@ -110,6 +122,7 @@ export function createSnapshotStore(database: StorageDatabase): SnapshotStore {
           ? { afterHash: sha256Hex(input.afterBytes) }
           : {}),
         ...(backupPath !== undefined ? { backupPath } : {}),
+        ...(credential ? { redacted: true } : {}),
         createdAt: database.now(),
       };
       orm
@@ -124,6 +137,7 @@ export function createSnapshotStore(database: StorageDatabase): SnapshotStore {
           beforeHash: record.beforeHash ?? null,
           afterHash: record.afterHash ?? null,
           backupPath: record.backupPath ?? null,
+          redacted: credential ? 1 : 0,
           createdAt: record.createdAt,
         })
         .run();
@@ -149,8 +163,17 @@ export function createSnapshotStore(database: StorageDatabase): SnapshotStore {
         }
         return { snapshot, action: 'deleted', path: snapshot.path };
       }
-      if (snapshot.backupPath === undefined || !existsSync(snapshot.backupPath)) {
-        throw new StorageError(`快照备份文件缺失：${snapshot.backupPath ?? '(无)'}`, 'not_found');
+      if (snapshot.backupPath === undefined) {
+        if (snapshot.redacted === true || isCredentialPath(snapshot.path)) {
+          throw new StorageError(
+            `凭证类文件写前快照不保存可恢复原文，无法回滚该文件：${snapshot.path}`,
+            'unrecoverable',
+          );
+        }
+        throw new StorageError(`快照备份文件缺失：${snapshot.path}`, 'not_found');
+      }
+      if (!existsSync(snapshot.backupPath)) {
+        throw new StorageError(`快照备份文件缺失：${snapshot.backupPath}`, 'not_found');
       }
       const bytes = readFileSync(snapshot.backupPath);
       atomicWriteBytes(snapshot.path, bytes);

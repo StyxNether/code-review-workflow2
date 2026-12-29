@@ -59,6 +59,12 @@ export interface ResolvedModel {
   thinking?: string;
   /** Explicit per-model temperature override; undefined means apply default policy. */
   temperature?: number;
+  /** Model metadata hints resolved from the model entry or matching preset. */
+  contextWindow?: number;
+  /** Optional default output-token cap passed to the model client. */
+  maxOutputTokens?: number;
+  supportsTools?: boolean;
+  supportsVision?: boolean;
   /** Whether the model is reasoning/thinking-capable (affects default temperature). */
   reasoning: boolean;
   keySource: 'inline' | 'env' | 'legacy';
@@ -402,6 +408,10 @@ class ConfigServiceImpl implements ConfigService {
       presetModel?.thinking !== undefined ||
       isReasoningModelName(modelName) ||
       isExplicitThinkingEnabled(overrides.thinking);
+    const contextWindow = entryObject?.context_window ?? presetModel?.context_window;
+    const maxOutputTokens = entryObject?.max_output_tokens ?? presetModel?.max_output_tokens;
+    const supportsTools = entryObject?.supports_tools ?? presetModel?.supports_tools;
+    const supportsVision = entryObject?.supports_vision ?? presetModel?.supports_vision;
     return {
       provider: provider.name,
       model: modelName,
@@ -410,6 +420,10 @@ class ConfigServiceImpl implements ConfigService {
       apiKey: key.apiKey,
       ...(thinking !== undefined && thinking !== '' ? { thinking } : {}),
       ...(entryObject?.temperature !== undefined ? { temperature: entryObject.temperature } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+      ...(supportsTools !== undefined ? { supportsTools } : {}),
+      ...(supportsVision !== undefined ? { supportsVision } : {}),
       reasoning,
       keySource: key.source,
       ...(key.envVar !== undefined ? { envVar: key.envVar } : {}),
@@ -554,6 +568,18 @@ class ConfigServiceImpl implements ConfigService {
       baseUrl,
       apiKey: key.apiKey,
       ...(thinking !== undefined && thinking !== '' ? { thinking } : {}),
+      ...(presetModel?.context_window !== undefined
+        ? { contextWindow: presetModel.context_window }
+        : {}),
+      ...(presetModel?.max_output_tokens !== undefined
+        ? { maxOutputTokens: presetModel.max_output_tokens }
+        : {}),
+      ...(presetModel?.supports_tools !== undefined
+        ? { supportsTools: presetModel.supports_tools }
+        : {}),
+      ...(presetModel?.supports_vision !== undefined
+        ? { supportsVision: presetModel.supports_vision }
+        : {}),
       reasoning,
       keySource: key.source,
       ...(key.envVar !== undefined ? { envVar: key.envVar } : {}),

@@ -48,6 +48,7 @@ export const fileSnapshotsTable = sqliteTable(
     beforeHash: text('before_hash'),
     afterHash: text('after_hash'),
     backupPath: text('backup_path'),
+    redacted: integer('redacted').notNull().default(0),
     createdAt: text('created_at').notNull(),
   },
   (table) => [

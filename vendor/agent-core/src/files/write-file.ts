@@ -140,6 +140,7 @@ export function writeFile(workspace: Workspace, args: WriteFileArgs, deps: FileM
       path: resolved.absolutePath,
       beforeBytes,
       afterBytes: newBytes,
+      credential: resolved.credential,
     });
     snapshotId = snapshot.id;
   }

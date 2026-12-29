@@ -31,7 +31,11 @@ export interface ContextManagerOptions {
   summaryMaxTokens?: number;
   summarizer?: ContextSummarizer;
   /** Notified when compaction falls back to deterministic folding (observability). */
-  onSummaryFallback?: (info: { sessionId: string; reason: SummaryFallbackReason }) => void;
+  onSummaryFallback?: (info: {
+    sessionId: string;
+    reason: SummaryFallbackReason;
+    errorMessage?: string;
+  }) => void;
   /** Optional live notification for emitted durable events. */
   onEvent?: (event: EventRecord) => void;
 }
@@ -534,6 +538,9 @@ export function createContextManager(options: ContextManagerOptions): ContextMan
         options.onSummaryFallback?.({
           sessionId,
           reason: summaryResult.fallbackReason ?? 'no_summarizer',
+          ...(summaryResult.fallbackError !== undefined
+            ? { errorMessage: summaryResult.fallbackError }
+            : {}),
         });
       }
 

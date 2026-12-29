@@ -176,6 +176,7 @@ export function editFile(workspace: Workspace, args: EditFileArgs, deps: FileMut
       path: resolved.absolutePath,
       beforeBytes: bytes,
       afterBytes: newBytes,
+      credential: resolved.credential,
     });
     snapshotId = snapshot.id;
   }

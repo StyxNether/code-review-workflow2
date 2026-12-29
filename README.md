@@ -12,7 +12,7 @@
 > **名词与文档约定**
 > - **H1** = 项目 1 `code-review-agent2`（提供 `@cra2/core` / `@cra2/protocol`，本仓库只读 vendoring）；**H2** = 本项目 `code-review-workflow2`（`crw2`）。
 > - 设计文档见 [docs/Design.md](docs/Design.md)；`AGENTS.md` 与 `docs/PROGRESS.md` 为本地开发辅助文档，不随仓库分发。
-> - **当前状态**：M0–M6 全部完成（v0.1.0），vendor 已同步 H1 M6（commit `e88f212`，122 个文件、`patches: []`）；真实 core 适配器、Hono 服务端/SSE、React 19 + Vite Web UI、`crw2` CLI、`eval/cases` 与 `uninstall` 均已就绪。
+> - **当前状态**：M0–M6 全部完成（v0.1.0），vendor 已同步 H1 1.0.0（commit `55a32d2`，123 个文件、`patches: []`）；真实 core 适配器、Hono 服务端/SSE、React 19 + Vite Web UI、`crw2` CLI、`eval/cases` 与 `uninstall` 均已就绪。
 
 ## 目录
 
@@ -375,7 +375,7 @@ pnpm crw2 serve                             # 本地 Web 服务
 
 ## 开发
 
-当前状态：**M0–M6 全部完成**（v0.1.0；vendor 同步 `code-review-agent2` M6 `e88f212`，122 文件；真实 core 适配器 + CLI + eval + uninstall + 文档/评测收尾）。
+当前状态：**M0–M6 全部完成**（v0.1.0；vendor 同步 `code-review-agent2` 1.0.0 `55a32d2`，123 文件；真实 core 适配器 + CLI + eval + uninstall + 文档/评测收尾）。
 
 ```bash
 pnpm install --frozen-lockfile

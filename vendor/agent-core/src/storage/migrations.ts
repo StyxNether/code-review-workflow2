@@ -250,6 +250,11 @@ export const MIGRATIONS: readonly Migration[] = [
     name: 'm7_session_memory_extraction',
     statements: [`ALTER TABLE sessions ADD COLUMN memory_extracted_at TEXT`],
   },
+  {
+    version: 5,
+    name: 'm7_snapshot_redaction',
+    statements: [`ALTER TABLE file_snapshots ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0`],
+  },
 ];
 
 export interface MigrationResult {

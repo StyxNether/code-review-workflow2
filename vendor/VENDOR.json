@@ -1,11 +1,11 @@
 {
   "sourceRepo": "https://github.com/StyxNether/code-review-agent2.git",
-  "sourceCommit": "e88f212cbdb1a841be8fac5bbf7c207e26779e3c",
-  "syncedAt": "2026-12-29T13:23:12.342Z",
+  "sourceCommit": "55a32d269d35739ba7712db8f576076fb6aeeb01",
+  "syncedAt": "2026-12-29T15:06:27.329Z",
   "files": [
     {
       "path": "vendor/agent-core/package.json",
-      "sha256": "6908e24ed0edcd7930eae40728b4fc736c0e9c3c5b8aeaf16979011a195354b0"
+      "sha256": "255bcd85cde7ed314ae7e7d389ca9d0823d294c42258740472354564fd41a67b"
     },
     {
       "path": "vendor/agent-core/src/agent/chat-model.ts",
@@ -85,11 +85,11 @@
     },
     {
       "path": "vendor/agent-core/src/config/presets.ts",
-      "sha256": "ba223c876508140c30b8de99528689965acbe6800557167e300fc2a90d2ab5c8"
+      "sha256": "02453085dd39ed6f156b76875f4f0c0825155b34e2de5c71ebd02ad05e4c5396"
     },
     {
       "path": "vendor/agent-core/src/config/service.ts",
-      "sha256": "bbd4bc3c96f71e8cd3870d30920d565f7204f313dcdac42efa44298748597621"
+      "sha256": "7354e10e6d9b2bf38f40b1cb6f959123c16fa0be568fffe087f6315f683cf09c"
     },
     {
       "path": "vendor/agent-core/src/config/settings.ts",
@@ -113,7 +113,7 @@
     },
     {
       "path": "vendor/agent-core/src/context/manager.ts",
-      "sha256": "495f45dbb058db5f56bafdc582d67885bdb873210c15db9811d1dd5d36d6d1c1"
+      "sha256": "8f8ffd6dd461873541f7883310aee3642aea16b0165ebb29a9466e806bf95b41"
     },
     {
       "path": "vendor/agent-core/src/context/render.ts",
@@ -121,7 +121,7 @@
     },
     {
       "path": "vendor/agent-core/src/context/summary.ts",
-      "sha256": "5e0a6efbc3de5a60ba341c83cd281ca971f3fc0022e66442228540e6cd943746"
+      "sha256": "54e78429b814bacfce00107c3633fed1f6d1985a6e4ac767f960e36b4bc75406"
     },
     {
       "path": "vendor/agent-core/src/context/tokens.ts",
@@ -129,7 +129,7 @@
     },
     {
       "path": "vendor/agent-core/src/files/apply-patch.ts",
-      "sha256": "b1628f4173bbc4a3ab6ae522d15b5073fc823ac4c519bf5b0e3893091023f82c"
+      "sha256": "b796ef39b603f1ea0daccccf7ab8a22c89e378fb31d692f6fe148b85fc668393"
     },
     {
       "path": "vendor/agent-core/src/files/binary.ts",
@@ -141,7 +141,7 @@
     },
     {
       "path": "vendor/agent-core/src/files/edit-file.ts",
-      "sha256": "ed373d81bcabdfbbad36abfdf24100e87ffd2cfa72b75edf3102926a89e6784e"
+      "sha256": "4649a66ea41e981445cd5e2541ad80f2ea5041ef72b9144ab5c6481312765533"
     },
     {
       "path": "vendor/agent-core/src/files/encoding.ts",
@@ -173,7 +173,7 @@
     },
     {
       "path": "vendor/agent-core/src/files/write-file.ts",
-      "sha256": "32177ca1d81542da3b7be667a47e6bfb6bb340ccc8b6724d7128fd759503a07a"
+      "sha256": "eed945e29a396b83df107a142a81fc485f310eb29f4cfcba4b157e7cfbec07a7"
     },
     {
       "path": "vendor/agent-core/src/index.ts",
@@ -189,11 +189,11 @@
     },
     {
       "path": "vendor/agent-core/src/llm/model.ts",
-      "sha256": "f6b229175033db041f971ac1e9f3f51bf203789b7ece0ea3d41a4a41c20305cf"
+      "sha256": "74c9fba4670ab3d610f206a6df20f947f79be8c0a0af711266cd70614d37ee73"
     },
     {
       "path": "vendor/agent-core/src/llm/probe.ts",
-      "sha256": "917451320a26a95d6fba45d329b7acd65909b9d00a4e8597f02fc83279c71cd5"
+      "sha256": "24b88c854aee8919b9d82fbcfd9ca7b65075897fb3c6bcfe527d8f6c5f05ff44"
     },
     {
       "path": "vendor/agent-core/src/llm/thinking.ts",
@@ -209,7 +209,7 @@
     },
     {
       "path": "vendor/agent-core/src/memory/index.ts",
-      "sha256": "41bed2978eef2cac05d4ac73434f85b480130ecd1c66dfafa8a80a0a5d310fa5"
+      "sha256": "54e00a241ddf888e1b111ff3f78eae58dca44f3cba11dfd6b6be2f184c85a390"
     },
     {
       "path": "vendor/agent-core/src/memory/mirror.ts",
@@ -222,6 +222,10 @@
     {
       "path": "vendor/agent-core/src/memory/service.ts",
       "sha256": "ac079c3e032068f21dbef7f8b7f883bdde977785a40427352b94ce7ed857d08d"
+    },
+    {
+      "path": "vendor/agent-core/src/memory/session-extract.ts",
+      "sha256": "4281ea46faedb48cbcc9ea1409c8883d840a96edf0ff7a363d5c543adeace771"
     },
     {
       "path": "vendor/agent-core/src/memory/store.ts",
@@ -277,7 +281,7 @@
     },
     {
       "path": "vendor/agent-core/src/review/runner.ts",
-      "sha256": "532083070c73b403f108dce4bba12711daa9c12645e858bf84e8ed8194991e3d"
+      "sha256": "d8bd8804e182e079ffd302c72d9338b4913626ab218654735ef55b83139a630c"
     },
     {
       "path": "vendor/agent-core/src/review/scan.ts",
@@ -321,7 +325,7 @@
     },
     {
       "path": "vendor/agent-core/src/session/service.ts",
-      "sha256": "5799c73b9dd2786a06595ec41588630b5044714b0502d82ab1f773ee85378750"
+      "sha256": "8cd07efee9129403cd681dc51d88e60423a3a7b6d06ac34c3f41e9de5e730c59"
     },
     {
       "path": "vendor/agent-core/src/session/store.ts",
@@ -341,7 +345,7 @@
     },
     {
       "path": "vendor/agent-core/src/storage/errors.ts",
-      "sha256": "84e787b07fd5e1f74131792fae0b885f55fcaa38897dc7943c530c338a4a5b2d"
+      "sha256": "9db6a7578f7f1cf7b62c310a146293dc765f57e5344561ad090d91c7a7297079"
     },
     {
       "path": "vendor/agent-core/src/storage/index.ts",
@@ -349,7 +353,7 @@
     },
     {
       "path": "vendor/agent-core/src/storage/migrations.ts",
-      "sha256": "845b46792c98ef1108c2c29636c74f8844f914010f1e030ca7c2593e69206947"
+      "sha256": "0ca80e3e7b8238313298c17347d1c42d21c5e19898b963cac860662983b1b5d4"
     },
     {
       "path": "vendor/agent-core/src/storage/patch-journal.ts",
@@ -361,11 +365,11 @@
     },
     {
       "path": "vendor/agent-core/src/storage/schema.ts",
-      "sha256": "3bd3226605344ca8a6b10338aa3c0bc880a5e3ea0463b116b3c3314b6a4e3cf3"
+      "sha256": "67e6e547e1fa28b65d0925080700f54945b65ffb2d24af6633cb79dc07cfbfdc"
     },
     {
       "path": "vendor/agent-core/src/storage/snapshot-store.ts",
-      "sha256": "8374e4ee27e9eebc9308a4ba89a17099da6f854505894ed641c82cefc70877ea"
+      "sha256": "10f85f5fffe6f67451a0164e05be239c7742de793fd3ca7b96708e557e55e4ec"
     },
     {
       "path": "vendor/agent-core/src/storage/workspace-store.ts",
@@ -393,7 +397,7 @@
     },
     {
       "path": "vendor/agent-core/src/util/abort.ts",
-      "sha256": "f7f1ad7559cd834f400486e67cd234912ad5d8e12b9bd34f4c866becf1fe3a49"
+      "sha256": "7e3569f238200f712bf9791c8a72e4c6dd62a39a743190399dfd63635ed27fd8"
     },
     {
       "path": "vendor/agent-core/src/util/fs.ts",
@@ -429,7 +433,7 @@
     },
     {
       "path": "vendor/agent-protocol/package.json",
-      "sha256": "f93a25dbdda726a4aecdc67f39999b347cb1cc17e91dd0aeb184d8712ab621a4"
+      "sha256": "b384d3abe0a0ee62b9ee889fadb18fe220c291f5af75eeecd1f26a9555242f70"
     },
     {
       "path": "vendor/agent-protocol/src/api.ts",
@@ -445,7 +449,7 @@
     },
     {
       "path": "vendor/agent-protocol/src/config.ts",
-      "sha256": "acfca36b79bc4c1af27c5e49335535f08d3f5d0f080dc061c3a1cfe8ee5dab15"
+      "sha256": "82a79991084cd465d662013f375347861d9b57d282265df5d3894b46c9adb5b1"
     },
     {
       "path": "vendor/agent-protocol/src/events.ts",

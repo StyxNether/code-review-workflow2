@@ -33,8 +33,12 @@ export async function probe(
       detail: 'API key 为空：请补充 key 或设置对应供应商的 API key 环境变量。',
     };
   }
+  // Probe controls max_tokens itself (1 for non-reasoning, omitted for
+  // reasoning models); a preset output cap must not leak into the ping.
+  const probeResolved: ResolvedModel = { ...resolved };
+  delete probeResolved.maxOutputTokens;
   try {
-    const model = createModel(resolved, {
+    const model = createModel(probeResolved, {
       ...options,
       timeoutMs: options.timeoutMs ?? PROBE_TIMEOUT_MS,
       maxRetries: 0,

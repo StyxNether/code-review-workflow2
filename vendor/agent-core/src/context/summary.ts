@@ -1,5 +1,7 @@
 import type { ChatMessage, ChatModelPort } from '../llm/model.js';
+import { maskSecrets } from '../permissions/redact.js';
 import type { MessageRecord } from '../session/types.js';
+import { withAbortTimeout } from '../util/abort.js';
 import { truncateToTokenLimit, estimateTokens } from './tokens.js';
 
 /** LLM-backed archive summary generator port (optional; failure falls back). */
@@ -21,6 +23,8 @@ export interface SummaryGenerationResult {
   truncated: boolean;
   usedFallback: boolean;
   fallbackReason?: SummaryFallbackReason;
+  /** Masked error detail when fallbackReason is summarizer_error. */
+  fallbackError?: string;
 }
 
 const SECTION_LIMIT = 12;
@@ -173,12 +177,6 @@ export interface LlmSummarizerOptions {
 
 const DEFAULT_SUMMARY_TIMEOUT_MS = 60_000;
 
-function createSummaryAbortError(message: string): Error {
-  const error = new Error(message);
-  error.name = 'AbortError';
-  return error;
-}
-
 /**
  * Creates a ChatModelPort-backed archive summarizer (Design §8.2): one
  * tool-less model call with a structured archive prompt, abortable by timeout
@@ -190,7 +188,9 @@ export function createLlmSummarizer(options: LlmSummarizerOptions): ContextSumma
   return {
     async summarize(input) {
       if (input.signal?.aborted) {
-        throw createSummaryAbortError('摘要生成已取消');
+        const error = new Error('摘要生成已取消');
+        error.name = 'AbortError';
+        throw error;
       }
       const model =
         typeof options.model === 'function'
@@ -211,39 +211,20 @@ export function createLlmSummarizer(options: LlmSummarizerOptions): ContextSumma
         { role: 'system', content: systemPrompt },
         { role: 'user', content: transcript },
       ];
-      const controller = new AbortController();
-      let timedOut = false;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, timeoutMs);
-      if (typeof (timer as { unref?: () => void }).unref === 'function') {
-        (timer as unknown as { unref: () => void }).unref();
-      }
-      const onExternalAbort = (): void => controller.abort();
-      if (input.signal !== undefined) {
-        if (input.signal.aborted) {
-          controller.abort();
-        } else {
-          input.signal.addEventListener('abort', onExternalAbort, { once: true });
-        }
-      }
-      try {
-        // No tools are supplied: the summarizer is a single plain completion call.
-        const response = await model.invoke(messages, { signal: controller.signal });
-        if (timedOut) {
-          throw createSummaryAbortError('摘要生成超时');
-        }
-        if (input.signal?.aborted) {
-          throw createSummaryAbortError('摘要生成已取消');
-        }
-        // Blank output is returned as-is so `generateSummary` records the
-        // `empty_output` fallback reason instead of a generic error.
-        return typeof response.content === 'string' ? response.content.trim() : '';
-      } finally {
-        clearTimeout(timer);
-        input.signal?.removeEventListener('abort', onExternalAbort);
-      }
+      // No tools are supplied: the summarizer is a single plain completion call.
+      // Hard timeout/cancellation rejects even if the model port ignores the signal.
+      const response = await withAbortTimeout(
+        (signal) => model.invoke(messages, { signal }),
+        {
+          timeoutMs,
+          timeoutMessage: '摘要生成超时',
+          abortMessage: '摘要生成已取消',
+          ...(input.signal !== undefined ? { signal: input.signal } : {}),
+        },
+      );
+      // Blank output is returned as-is so `generateSummary` records the
+      // `empty_output` fallback reason instead of a generic error.
+      return typeof response.content === 'string' ? response.content.trim() : '';
     },
   };
 }
@@ -264,6 +245,7 @@ export async function generateSummary(input: {
   let text: string | undefined;
   let usedFallback = false;
   let fallbackReason: SummaryFallbackReason | undefined;
+  let fallbackError: string | undefined;
   if (input.summarizer !== undefined) {
     try {
       const generated = await input.summarizer.summarize({
@@ -278,8 +260,9 @@ export async function generateSummary(input: {
       } else {
         fallbackReason = 'empty_output';
       }
-    } catch {
+    } catch (error) {
       fallbackReason = 'summarizer_error';
+      fallbackError = maskSecrets(error instanceof Error ? error.message : String(error));
     }
   } else {
     fallbackReason = 'no_summarizer';
@@ -296,5 +279,6 @@ export async function generateSummary(input: {
     truncated: truncated.truncated,
     usedFallback,
     ...(fallbackReason !== undefined ? { fallbackReason } : {}),
+    ...(fallbackError !== undefined && fallbackError !== '' ? { fallbackError } : {}),
   };
 }

@@ -331,7 +331,9 @@ function buildChatClient(resolved: ResolvedModel, options: LlmClientOptions): Ch
     maxRetries: options.maxRetries ?? DEFAULT_MAX_RETRIES,
     streamUsage: true,
     ...(modelKwargs !== undefined ? { modelKwargs } : {}),
-    ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
+    ...((options.maxTokens ?? resolved.maxOutputTokens) !== undefined
+      ? { maxTokens: options.maxTokens ?? resolved.maxOutputTokens }
+      : {}),
   });
 }
 

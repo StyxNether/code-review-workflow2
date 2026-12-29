@@ -45,6 +45,22 @@ export const ThinkingConfigSchema = z
   });
 export type ThinkingConfig = z.infer<typeof ThinkingConfigSchema>;
 
+/**
+ * Optional model metadata shared by configured model entries and presets.
+ * Values are editable hints (context window / max output / capabilities) used
+ * by the UI and optional request defaults; they never change provider URLs.
+ */
+const ModelMetadataFields = {
+  /** Context window size in tokens (positive integer). */
+  context_window: z.number().int().min(1).max(100_000_000).optional(),
+  /** Maximum output tokens accepted by the provider (positive integer). */
+  max_output_tokens: z.number().int().min(1).max(100_000_000).optional(),
+  /** Whether the model supports OpenAI-style tool/function calling. */
+  supports_tools: z.boolean().optional(),
+  /** Whether the model accepts image input. */
+  supports_vision: z.boolean().optional(),
+};
+
 export const ModelEntrySchema = z.union([
   z.string().min(1),
   z.strictObject({
@@ -52,6 +68,7 @@ export const ModelEntrySchema = z.union([
     thinking: ThinkingConfigSchema.optional(),
     /** Per-model temperature override; wins over the default temperature policy. */
     temperature: z.number().min(0).max(2).optional(),
+    ...ModelMetadataFields,
   }),
 ]);
 export type ModelEntry = z.infer<typeof ModelEntrySchema>;
@@ -306,13 +323,15 @@ export const ConfigWriteRequestSchema = z
   .refine((request) => request.settings !== undefined || request.models !== undefined, {
     message: 'at least one of settings or models is required',
   });
-export type ConfigWriteRequest = z.infer<typeof ConfigWriteRequestSchema>;
+/** Input type allows sparse `settings` patches (omitted fields keep existing/default semantics). */
+export type ConfigWriteRequest = z.input<typeof ConfigWriteRequestSchema>;
 
 /** Provider preset DTO for onboarding/settings UI (values are editable hints). */
 export const ProviderPresetModelSchema = z.strictObject({
   name: z.string().min(1),
   thinking: ThinkingConfigSchema.optional(),
   thinking_note: z.string().min(1).optional(),
+  ...ModelMetadataFields,
 });
 export type ProviderPresetModel = z.infer<typeof ProviderPresetModelSchema>;
 
@@ -323,6 +342,12 @@ export const ProviderPresetSchema = z.strictObject({
   env_var: z.string().min(1),
   models: z.array(ProviderPresetModelSchema).min(1),
   thinking_note: z.string().min(1).optional(),
+  /** Short provider description shown in the onboarding/settings preset library. */
+  description: z.string().min(1).optional(),
+  /** Official API-key management page for this provider. */
+  api_key_url: z.string().min(1).optional(),
+  /** Optional documentation link for provider-specific parameters. */
+  docs_url: z.string().min(1).optional(),
 });
 export type ProviderPreset = z.infer<typeof ProviderPresetSchema>;
 

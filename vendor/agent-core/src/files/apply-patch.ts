@@ -103,8 +103,13 @@ function applyHunksToText(text: string, hunks: readonly PatchHunk[], displayPath
       searchStart = anchorIndex;
     }
     if (oldLines.length === 0) {
-      const insertAt =
-        anchorIndex !== undefined ? anchorIndex + 1 : hunk.endOfFile ? lines.length : cursor;
+      if (anchorIndex === undefined && !hunk.endOfFile) {
+        return {
+          ok: false,
+          error: `第 ${hunkIndex + 1} 个 hunk 是纯新增但缺少定位：需要 @@ 上下文锚点或 *** End of File（文件：${displayPath}）`,
+        };
+      }
+      const insertAt = anchorIndex !== undefined ? anchorIndex + 1 : lines.length;
       lines.splice(insertAt, 0, ...newLines);
       cursor = insertAt + newLines.length;
       continue;

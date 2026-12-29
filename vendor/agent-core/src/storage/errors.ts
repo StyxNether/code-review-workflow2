@@ -4,6 +4,7 @@ export type StorageErrorCode =
   | 'invalid_data'
   | 'not_found'
   | 'conflict'
+  | 'unrecoverable'
   | 'io_error';
 
 /** Storage-layer failure with a stable machine code and actionable message. */

@@ -1,4 +1,5 @@
 import type { ContextManager } from '../context/manager.js';
+import type { SessionMemoryExtractorPort } from '../memory/session-extract.js';
 import { createReviewStore, type ReviewStore } from '../review/store.js';
 import type { StorageDatabase } from '../storage/database.js';
 import type { SnapshotStore } from '../storage/snapshot-store.js';
@@ -24,6 +25,10 @@ export interface SessionServiceOptions {
   clock?: () => Date;
   /** Current max context token budget used for compaction checks after model switches. */
   maxContextTokens?: number;
+  /** Optional archive-time memory extractor (Design §9.3); failures never fail archive. */
+  memoryExtractor?: SessionMemoryExtractorPort;
+  /** Observable sink when a custom extractor throws unexpectedly. */
+  onMemoryExtractionError?: (info: { sessionId: string; error: unknown }) => void;
 }
 
 export interface SessionService {
@@ -84,14 +89,29 @@ export function createSessionService(options: SessionServiceOptions): SessionSer
     },
 
     async setArchived(id, archived) {
-      return database.writeTransaction(async () => {
+      const outcome = await database.writeTransaction(async () => {
+        const before = sessions.getSession(id);
         const updated = await sessions.updateSession(id, { archived });
         if (updated === undefined) {
           return undefined;
         }
         await sessions.appendEvent(id, { type: 'session.updated', data: { archived } });
-        return updated;
+        const shouldExtract =
+          archived && before?.archived !== true && updated.memoryExtractedAt === undefined;
+        return { updated, shouldExtract };
       });
+      if (outcome === undefined) {
+        return undefined;
+      }
+      if (outcome.shouldExtract && options.memoryExtractor !== undefined) {
+        try {
+          await options.memoryExtractor.extractFromSession(outcome.updated);
+        } catch (error) {
+          // Extraction is auxiliary; archive state is already committed.
+          options.onMemoryExtractionError?.({ sessionId: id, error });
+        }
+      }
+      return sessions.getSession(id) ?? outcome.updated;
     },
 
     deleteSession(id) {
