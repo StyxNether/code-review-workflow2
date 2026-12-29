@@ -43,7 +43,7 @@ export const BUILTIN_CONTRACT_IDS = [
 /** Default tool allowlists for built-in roles (Design §5.2). */
 export const BUILTIN_ROLE_TOOLS: Record<BuiltinRoleId, readonly string[]> = {
   encoder: ['read_file', 'write_file', 'edit_file', 'apply_patch', 'glob', 'grep', 'run_command'],
-  reviewer: ['read_file', 'glob', 'grep', 'run_command', 'memory_search', 'remember'],
+  reviewer: ['read_file', 'glob', 'grep', 'memory_search', 'remember'],
   fixer: [
     'read_file',
     'write_file',

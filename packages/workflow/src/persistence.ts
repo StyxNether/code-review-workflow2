@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import os from 'node:os';
 import { canonicalJson } from '@cra2/protocol';
 import {
   BudgetExhaustedError,
@@ -1459,6 +1460,55 @@ export interface RunLockRow {
   readonly ownerId: string;
   readonly acquiredAt: string;
   readonly heartbeatAt: string;
+  readonly ownerPid?: number;
+  readonly ownerHost?: string;
+}
+
+interface StoredRunLockRow {
+  run_id: string;
+  owner_id: string;
+  acquired_at: string;
+  heartbeat_at: string;
+  owner_pid: number | null;
+  owner_host: string | null;
+}
+
+/** Returns true when a PID exists on this host (EPERM still means alive). */
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code =
+      error !== null && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : '';
+    return code === 'EPERM';
+  }
+}
+
+/**
+ * A lock left by a dead process on the same host is stale immediately, even
+ * when its heartbeat is recent (hard crash / power loss), while locks from
+ * another host or legacy rows without PID fall back to the heartbeat TTL.
+ */
+function isDeadSameHostOwner(row: StoredRunLockRow): boolean {
+  if (row.owner_pid === null || row.owner_pid === undefined) return false;
+  if (row.owner_host === null || row.owner_host === undefined) return false;
+  if (row.owner_host !== os.hostname()) return false;
+  return !isProcessAlive(row.owner_pid);
+}
+
+function storedLockToRow(row: StoredRunLockRow): RunLockRow {
+  return {
+    runId: row.run_id,
+    ownerId: row.owner_id,
+    acquiredAt: row.acquired_at,
+    heartbeatAt: row.heartbeat_at,
+    ...(row.owner_pid !== null && row.owner_pid !== undefined ? { ownerPid: row.owner_pid } : {}),
+    ...(row.owner_host !== null && row.owner_host !== undefined ? { ownerHost: row.owner_host } : {}),
+  };
 }
 
 export class RunLockService {
@@ -1470,15 +1520,16 @@ export class RunLockService {
   acquire(runId: string, ownerId: string, ttlMs = 30 * 60 * 1000): RunLockRow {
     const now = this.now();
     const nowIso = now.toISOString();
+    const ownerPid = process.pid;
+    const ownerHost = os.hostname();
     return this.owner.transaction(() => {
       const row = this.owner
         .prepare('SELECT * FROM run_locks WHERE run_id = ?')
-        .get(runId) as
-        | { run_id: string; owner_id: string; acquired_at: string; heartbeat_at: string }
-        | undefined;
+        .get(runId) as StoredRunLockRow | undefined;
       if (row !== undefined) {
         const heartbeat = Date.parse(row.heartbeat_at);
-        const stale = !Number.isFinite(heartbeat) || now.getTime() - heartbeat > ttlMs;
+        const staleByHeartbeat = !Number.isFinite(heartbeat) || now.getTime() - heartbeat > ttlMs;
+        const stale = staleByHeartbeat || isDeadSameHostOwner(row);
         if (!stale && row.owner_id !== ownerId) {
           throw new RunLockConflictError(
             `run ${runId} 已被 ${row.owner_id} 锁定（心跳 ${row.heartbeat_at}）`,
@@ -1486,25 +1537,27 @@ export class RunLockService {
         }
         this.owner
           .prepare(
-            `UPDATE run_locks SET owner_id = ?, acquired_at = ?, heartbeat_at = ? WHERE run_id = ?`,
+            `UPDATE run_locks SET owner_id = ?, owner_pid = ?, owner_host = ?, acquired_at = ?, heartbeat_at = ? WHERE run_id = ?`,
           )
-          .run(ownerId, row.owner_id === ownerId ? row.acquired_at : nowIso, nowIso, runId);
+          .run(
+            ownerId,
+            ownerPid,
+            ownerHost,
+            row.owner_id === ownerId ? row.acquired_at : nowIso,
+            nowIso,
+            runId,
+          );
       } else {
         this.owner
           .prepare(
-            'INSERT INTO run_locks (run_id, owner_id, acquired_at, heartbeat_at) VALUES (?, ?, ?, ?)',
+            'INSERT INTO run_locks (run_id, owner_id, acquired_at, heartbeat_at, owner_pid, owner_host) VALUES (?, ?, ?, ?, ?, ?)',
           )
-          .run(runId, ownerId, nowIso, nowIso);
+          .run(runId, ownerId, nowIso, nowIso, ownerPid, ownerHost);
       }
       const stored = this.owner
         .prepare('SELECT * FROM run_locks WHERE run_id = ?')
-        .get(runId) as { run_id: string; owner_id: string; acquired_at: string; heartbeat_at: string };
-      return {
-        runId: stored.run_id,
-        ownerId: stored.owner_id,
-        acquiredAt: stored.acquired_at,
-        heartbeatAt: stored.heartbeat_at,
-      };
+        .get(runId) as StoredRunLockRow;
+      return storedLockToRow(stored);
     });
   }
 
@@ -1527,10 +1580,8 @@ export class RunLockService {
   get(runId: string): RunLockRow | undefined {
     const row = this.owner
       .prepare('SELECT * FROM run_locks WHERE run_id = ?')
-      .get(runId) as { run_id: string; owner_id: string; acquired_at: string; heartbeat_at: string } | undefined;
-    return row === undefined
-      ? undefined
-      : { runId: row.run_id, ownerId: row.owner_id, acquiredAt: row.acquired_at, heartbeatAt: row.heartbeat_at };
+      .get(runId) as StoredRunLockRow | undefined;
+    return row === undefined ? undefined : storedLockToRow(row);
   }
 }
 

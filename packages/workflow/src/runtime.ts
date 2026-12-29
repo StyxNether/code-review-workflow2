@@ -351,13 +351,21 @@ function readVersionRef(value: unknown): string | undefined {
 
 const DEFAULT_ROLE_PROMPTS: Record<string, string> = {
   encoder:
-    '你是编码工程师。按需求在 staging 工作根实现代码，只能通过文件工具写入 staging；最终回答给出唯一 ```json 围栏，符合 code_result 契约。',
+    '你是编码工程师。按需求在 staging 工作根实现代码，只能通过文件工具写入 staging；最终回答给出唯一 ```json 围栏，符合 code_result 契约（files 为 [{path}] 对象数组）。',
   reviewer:
-    '你是代码审查员。使用只读工具检查当前代码版本，只报告可定位的问题；最终回答给出唯一 ```json 围栏，符合 review_result 契约。',
+    '你是代码审查员。使用只读工具检查当前代码版本，只报告可定位的问题；最终回答给出唯一 ```json 围栏，符合 review_result 契约（findings 可为空数组，但空时必须说明检查过什么）。',
   fixer:
-    '你是修复工程师。根据审查 findings 修改 staging 工作根代码；最终回答给出唯一 ```json 围栏，符合 fix_result 契约。',
+    '你是修复工程师。根据审查 findings 修改 staging 工作根代码；最终回答给出唯一 ```json 围栏，符合 fix_result 契约（fixes 覆盖全部 finding_id）。',
   orchestrator:
     '你是会话编排器。不调用任何工具，只输出结构化路由或受限计划；最终回答给出唯一 ```json 围栏。',
+};
+
+/** Copyable JSON examples attached to the task prompt for built-in contracts. */
+const CONTRACT_OUTPUT_EXAMPLES: Record<string, string> = {
+  review_result:
+    '{"findings":[{"severity":"严重","location":"src/app.ts:1","issue":"问题描述","suggestion":"修复建议","uncertain":false}],"summary":"本次审查结论","iteration":0,"code_version":"code_v1"}',
+  fix_result: '{"fixes":[{"finding_id":"f-1","status":"fixed","note":"修复说明"}]}',
+  code_result: '{"files":[{"path":"src/app.ts"}],"summary":"实现说明"}',
 };
 
 function defaultRoleSpec(roleId: string): RoleSpec {
@@ -367,7 +375,7 @@ function defaultRoleSpec(roleId: string): RoleSpec {
       id: roleId,
       prompt: DEFAULT_ROLE_PROMPTS[roleId] ?? `你是角色 ${roleId}。`,
       tools: isOrchestrator ? [] : [...BUILTIN_ROLE_TOOLS[roleId as keyof typeof BUILTIN_ROLE_TOOLS]],
-      permissions: roleId === 'reviewer' || isOrchestrator ? 'ask' : 'auto',
+      permissions: isOrchestrator ? 'ask' : 'auto',
     };
   }
   return {
@@ -406,7 +414,7 @@ function resolvePermission(
     return {
       mode:
         defaultMode ??
-        (role.id === 'reviewer' || role.id === 'orchestrator' ? 'ask' : 'auto'),
+        (role.id === 'orchestrator' ? 'ask' : 'auto'),
     };
   }
   if (typeof permissions === 'string') return { mode: permissions };
@@ -1560,14 +1568,48 @@ function versionArtifactRef(host: NodeRuntimeHost, versionName: string): Artifac
   throw new ContractError(`版本 "${versionName}" 不存在`);
 }
 
+/**
+ * True only when the node actually received inline code/file content: a
+ * fenced code block inside an input string, or a non-empty code/file content
+ * key (refs and plain requirement text are not inspection evidence).
+ */
+function isInlineCodeValue(key: string, value: unknown): boolean {
+  const keyLooksLikeContent = /(^|_)(code|file|content|source|snippet|patch)(_|$)/i.test(key);
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (text.length === 0) return false;
+    if (text.includes('```')) return true;
+    return keyLooksLikeContent;
+  }
+  if (Array.isArray(value)) {
+    return value.some(
+      (entry) => typeof entry === 'string' && entry.trim().length > 0 && (entry.includes('```') || keyLooksLikeContent),
+    );
+  }
+  return false;
+}
+
 function hasInlineInput(node: NodeSpec, state: WorkflowState): boolean {
   const inputs = 'inputs' in node && node.inputs !== undefined ? node.inputs : [];
-  return inputs.some((key) => {
-    const value = state[key];
-    if (typeof value === 'string') return value.trim().length > 0;
-    if (Array.isArray(value)) return value.length > 0;
-    return false;
-  });
+  return inputs.some((key) => isInlineCodeValue(key, state[key]));
+}
+
+/**
+ * Deterministic child run id per (parent run, node, execution, attempt) so
+ * crash replay reuses the existing child run instead of duplicating side effects.
+ */
+function subworkflowChildRunId(
+  host: NodeRuntimeHost,
+  nodeId: string,
+  executionNo: number,
+  attemptNo: number,
+): string {
+  const dateMatch = /^r-(\d{8})-[a-f0-9]{4}$/.exec(host.runId);
+  const date = dateMatch?.[1] ?? new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const suffix = sha256Hex(
+    `subworkflow|${host.runId}|${nodeId}|${executionNo}|${attemptNo}`,
+  ).slice(0, 4);
+  return `r-${date}-${suffix}`;
 }
 
 function outputFeedsFindingMerge(spec: WorkflowSpec, node: NodeSpec): boolean {
@@ -2988,6 +3030,7 @@ function buildPlanHostForOrchestrator(
     childInput: buildPlanChildInput(host, state, host.spec),
     executeChildRun: async (request) =>
       host.executeChildRun({
+        ...(request.runId !== undefined ? { runId: request.runId } : {}),
         kind: 'plan',
         spec: request.spec,
         input: buildPlanChildInput(host, state, request.spec),
@@ -3380,7 +3423,7 @@ async function executeAgentNode(
           } catch {
             serialized = String(state[key]);
           }
-          inputLines.push(`输入 state.${key}: ${truncateText(serialized ?? 'null', 4000)}`);
+          inputLines.push(`输入 state.${key}: ${serialized ?? 'null'}`);
         }
       }
       let taskText: string;
@@ -3403,9 +3446,24 @@ async function executeAgentNode(
           .filter((line) => line.length > 0)
           .join('\n');
       } else {
+        const contractExample =
+          node.contract !== undefined ? CONTRACT_OUTPUT_EXAMPLES[node.contract] : undefined;
+        const contractNote =
+          node.contract === 'review_result'
+            ? '空 findings 时必须写出 "findings":[]，并在 summary 说明检查过什么；须先成功调用 read_file/glob/grep 等只读工具检查代码。'
+            : node.contract === 'code_result'
+              ? 'files 每项必须是 {"path":"..."} 对象，不能用字符串数组。'
+              : node.contract === 'fix_result'
+                ? 'fixes 必须覆盖所需 finding_id（含 status 与 note）。'
+                : '';
         const contractLine =
           node.contract !== undefined
-            ? `输出要求：最终回答包含唯一 \`\`\`json 围栏，符合契约 ${node.contract}。`
+            ? [
+                `输出要求：最终回答只包含唯一 \`\`\`json 围栏，符合契约 ${node.contract}。${contractNote}`,
+                ...(contractExample !== undefined
+                  ? [`JSON 示例（字段名与类型必须一致）：${contractExample}`]
+                  : []),
+              ].join('\n')
             : '输出要求：按任务完成并给出最终回答。';
         const polishLine =
           state.roundsMode === 'exact' && state.blockingCount === 0
@@ -3480,16 +3538,6 @@ async function executeAgentNode(
         signal: host.signal,
       });
       ctx.toolEvents.push(...result.toolEvents);
-      for (const event of result.toolEvents) {
-        if (event.approval !== undefined && event.approval.reason === 'non_interactive') {
-          ctx.decisions.push({
-            kind: 'approval',
-            detail: `tool:${event.name}`,
-            outcome: 'denied',
-            reason: 'non_interactive',
-          });
-        }
-      }
 
       if (result.finishReason === 'cancelled') {
         throw new CancelledError('任务已取消');
@@ -4230,6 +4278,7 @@ async function executeSubworkflowNode(
       }
       const seedVersions = deriveChildSeedVersions(host, node, state);
       const child = await host.executeChildRun({
+        runId: subworkflowChildRunId(host, node.id, ctx.executionNo, ctx.attemptNo),
         kind: 'subworkflow',
         spec: childSpec,
         input: childInput,

@@ -189,7 +189,14 @@ describe('CLI run command', () => {
       { content: fence({ findings: [], summary: '无问题' }) },
     ]);
     const noVersion = await invokeCli(
-      ['run', '审查这段需求', '--workflow', 'single-review', '--out', path.join(ws.base, 'out-empty')],
+      [
+        'run',
+        '审查这段需求：\n```\nexport const a = 1;\n```',
+        '--workflow',
+        'single-review',
+        '--out',
+        path.join(ws.base, 'out-empty'),
+      ],
       {
         appHome: ws.appHome,
         homeDir: ws.homeDir,
@@ -327,15 +334,22 @@ describe('CLI run command', () => {
 
   it('supports --parallel-review, --spec file loading and non-interactive approval fail-closed', async () => {
     const ws = makeWorkspace();
-    const parallel = await invokeCli(['run', '实现 add', '--parallel-review'], {
-      appHome: ws.appHome,
-      homeDir: ws.homeDir,
-      cwd: ws.cwd,
-      core: fakeCore(ws.appHome, [
-        { content: fence({ findings: [], summary: '正确性通过' }) },
-        { content: fence({ findings: [], summary: '安全性通过' }) },
-      ]).core,
-    });
+    const parallel = await invokeCli(
+      [
+        'run',
+        '实现 add：\n```ts\nexport function add(a: number, b: number) { return a + b; }\n```',
+        '--parallel-review',
+      ],
+      {
+        appHome: ws.appHome,
+        homeDir: ws.homeDir,
+        cwd: ws.cwd,
+        core: fakeCore(ws.appHome, [
+          { content: fence({ findings: [], summary: '正确性通过' }) },
+          { content: fence({ findings: [], summary: '安全性通过' }) },
+        ]).core,
+      },
+    );
     expect(parallel.code).toBe(0);
     const parallelDir = findRunDirs(ws.appHome)[0]!;
     expect(readRunJson(parallelDir).specId).toBe('parallel-review');
@@ -344,14 +358,17 @@ describe('CLI run command', () => {
     expect(single).toBeDefined();
     const specFile = path.join(ws.base, 'single-review.json');
     fs.writeFileSync(specFile, JSON.stringify(single), 'utf8');
-    const fromSpec = await invokeCli(['run', '审查需求', '--spec', specFile], {
-      appHome: ws.appHome,
-      homeDir: ws.homeDir,
-      cwd: ws.cwd,
-      core: fakeCore(ws.appHome, [
-        { content: fence({ findings: [], summary: '审查通过' }) },
-      ]).core,
-    });
+    const fromSpec = await invokeCli(
+      ['run', '审查需求：\n```\nexport const a = 1;\n```', '--spec', specFile],
+      {
+        appHome: ws.appHome,
+        homeDir: ws.homeDir,
+        cwd: ws.cwd,
+        core: fakeCore(ws.appHome, [
+          { content: fence({ findings: [], summary: '审查通过' }) },
+        ]).core,
+      },
+    );
     expect(fromSpec.code).toBe(0);
     const specRun = findRunDirs(ws.appHome).find(
       (dir) => readRunJson(dir).specId === 'single-review',

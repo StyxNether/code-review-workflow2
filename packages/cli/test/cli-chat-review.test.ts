@@ -104,6 +104,7 @@ describe('CLI chat command', () => {
     fs.writeFileSync(file, 'function add(a, b) {\n  return a - b;\n}\n', 'utf8');
     const script: ScriptedModelEntry[] = [
       { content: fence({ intent: 'review', reply: '开始审查' }) },
+      { toolCalls: [{ id: 'r1', name: 'read_file', arguments: { path: 'calc.js' } }] },
       { content: fence({ findings: [], summary: '未发现问题' }) },
     ];
     const result = await invokeCli(['chat', '-f', 'calc.js', '审查这个文件'], {
@@ -374,6 +375,7 @@ describe('CLI review command', () => {
       homeDir: ws.homeDir,
       cwd: ws.cwd,
       core: fakeCore(ws.appHome, [
+        { toolCalls: [{ id: 'r1', name: 'read_file', arguments: { path: 'src/a.js' } }] },
         { content: fence({ findings: [], summary: '整项目通过' }) },
       ]).core,
     });

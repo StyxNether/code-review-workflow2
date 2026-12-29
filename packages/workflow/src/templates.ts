@@ -5,15 +5,16 @@ import { BUILTIN_TEMPLATE_IDS } from './template-meta.js';
 const REVIEWER_ROLE: RoleSpec = {
   id: 'reviewer',
   prompt:
-    '你是代码审查员。检查正确性、边界条件与安全性，只报告可定位的问题，输出 JSON 契约 review_result。',
-  tools: ['read_file', 'glob', 'grep', 'run_command', 'memory_search', 'remember'],
-  permissions: 'ask',
+    '你是代码审查员。使用只读工具检查当前代码版本，只报告可定位的问题；最终回答只包含唯一 ```json 围栏，符合 review_result 契约（findings 可为空数组，但空时必须说明检查过什么）。',
+  tools: ['read_file', 'glob', 'grep', 'memory_search', 'remember'],
+  permissions: 'auto',
   memory: { scope: 'project', enabled: true },
 } as const;
 
 const FIXER_ROLE: RoleSpec = {
   id: 'fixer',
-  prompt: '你是修复工程师。根据审查 findings 修改代码，只写 staging，输出 JSON 契约 fix_result。',
+  prompt:
+    '你是修复工程师。根据审查 findings 修改代码，只写 staging；最终回答只包含唯一 ```json 围栏，符合 fix_result 契约（fixes 覆盖全部 finding_id）。',
   tools: ['read_file', 'write_file', 'edit_file', 'apply_patch', 'glob', 'grep', 'run_command', 'memory_search', 'remember'],
   permissions: 'auto',
   memory: { scope: 'project', enabled: true },
@@ -21,7 +22,8 @@ const FIXER_ROLE: RoleSpec = {
 
 const ENCODER_ROLE: RoleSpec = {
   id: 'encoder',
-  prompt: '你是编码工程师。按需求实现代码并写入 staging，输出 JSON 契约 code_result。',
+  prompt:
+    '你是编码工程师。按需求实现代码并写入 staging；最终回答只包含唯一 ```json 围栏，符合 code_result 契约（files 为 [{path}] 对象数组）。',
   tools: ['read_file', 'write_file', 'edit_file', 'apply_patch', 'glob', 'grep', 'run_command'],
   permissions: 'auto',
   memory: { scope: 'project', enabled: true },

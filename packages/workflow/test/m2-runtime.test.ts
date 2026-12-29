@@ -737,7 +737,7 @@ describe('M2 runtime: budget exhaustion', () => {
       ],
       edges: [],
       entry: 'review',
-      limits: { maxTotalTokens: 200, maxToolRounds: 10, maxNodeExecutions: 5, maxSteps: 10 },
+      limits: { maxTotalTokens: 400, maxToolRounds: 10, maxNodeExecutions: 5, maxSteps: 10 },
     });
     const model = new ScriptedChatModel([
       {
@@ -745,7 +745,7 @@ describe('M2 runtime: budget exhaustion', () => {
           findings: [{ severity: '一般', location: 'a.ts:1', issue: '问题' }],
           summary: '检查完成',
         }),
-        usage: { inputTokens: 150, outputTokens: 100 },
+        usage: { inputTokens: 350, outputTokens: 200 },
       },
     ]);
     const core = createFakeCoreRuntime({ llm: model, appHome: dir });

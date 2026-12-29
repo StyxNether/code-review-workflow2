@@ -89,7 +89,10 @@ describe('M6 CLI support primitives in workflow', () => {
       core,
       runsRoot: path.join(dir, 'runs'),
       spec: getBuiltinTemplate('single-review'),
-      input: { requirement: '审查 src/a.ts', code_ref: { kind: 'version', ref: 'code_base' } },
+      input: {
+        requirement: '审查 src/a.ts：\n```ts\nexport const a = 1;\n```',
+        code_ref: { kind: 'version', ref: 'code_base' },
+      },
       seedFiles: [
         {
           targetName: 'code_base',

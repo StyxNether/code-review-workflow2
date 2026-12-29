@@ -516,6 +516,9 @@ describe('M2 dynamic plans: orchestrator plan node end-to-end', () => {
         }),
       },
       {
+        toolCalls: [{ id: 'r1', name: 'read_file', arguments: { path: 'src/a.ts' } }],
+      },
+      {
         content: fence({ findings: [], summary: '已检查内联需求，未发现问题' }),
       },
     ]);
@@ -534,6 +537,7 @@ describe('M2 dynamic plans: orchestrator plan node end-to-end', () => {
         requests.push(request);
         return { decision: 'approve', reason: '同意计划', actor: 'user' };
       },
+      toolOverrides: { read_file: async () => ({ ok: true, content: 'const a = 1;' }) },
     });
     expect(result.status).toBe('completed');
     expect(requests).toHaveLength(1);
@@ -572,8 +576,8 @@ describe('M2 dynamic plans: orchestrator plan node end-to-end', () => {
       planRecordId: output.planRecordId,
       depth: 1,
     });
-    expect(model.callCount).toBe(2);
-    expect((result.state.usage as { calls: number }).calls).toBeGreaterThanOrEqual(2);
+    expect(model.callCount).toBe(3);
+    expect((result.state.usage as { calls: number }).calls).toBeGreaterThanOrEqual(3);
     const events = owner
       .prepare('SELECT type, data_json FROM run_events WHERE run_id = ? ORDER BY seq')
       .all('r-20260101-eeee') as Array<{ type: string; data_json: string }>;

@@ -717,13 +717,19 @@ describe('M4 spec patches: revision lifecycle and approval policy', () => {
   });
 });
 
-describe('M4 sqlite migration v4', () => {
-  it('upgrades a v3 database with sessions table and spec_revisions.reason column', () => {
+describe('M4 sqlite migration v4/v5', () => {
+  it('upgrades a v3 database with sessions, spec_revisions.reason and run_locks owner metadata', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crw2-m4-migrate-'));
     tempDirs.push(dir);
     const owner = getSqliteOwner(path.join(dir, 'upgrade.sqlite'));
     owner.raw.exec(`
       CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+      CREATE TABLE run_locks (
+        run_id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        acquired_at TEXT NOT NULL,
+        heartbeat_at TEXT NOT NULL
+      );
       CREATE TABLE spec_revisions (
         id TEXT PRIMARY KEY,
         workflow_id TEXT NOT NULL,
@@ -743,7 +749,7 @@ describe('M4 sqlite migration v4', () => {
     const insertMigration = owner.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)');
     for (const version of [1, 2, 3]) insertMigration.run(version, '2026-01-01T00:00:00.000Z');
     const result = migrateSqliteSchema(owner);
-    expect(result).toMatchObject({ fromVersion: 3, toVersion: 4, applied: [4] });
+    expect(result).toMatchObject({ fromVersion: 3, toVersion: 5, applied: [4, 5] });
     const revisionColumns = (
       owner.prepare('PRAGMA table_info(spec_revisions)').all() as Array<{ name: string }>
     ).map((column) => column.name);
@@ -754,6 +760,10 @@ describe('M4 sqlite migration v4', () => {
     expect(sessionsColumns).toEqual(
       expect.arrayContaining(['id', 'status', 'latest_version', 'settings_json', 'record_json']),
     );
+    const lockColumns = (
+      owner.prepare('PRAGMA table_info(run_locks)').all() as Array<{ name: string }>
+    ).map((column) => column.name);
+    expect(lockColumns).toEqual(expect.arrayContaining(['owner_pid', 'owner_host']));
   });
 });
 

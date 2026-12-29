@@ -13,7 +13,7 @@ import {
   type WorkflowSpec,
 } from './spec.js';
 import { computeSpecHash, exportWorkflowMermaid } from './compiler.js';
-import { BudgetExhaustedError, NodeExecutionError } from './contracts.js';
+import { BudgetExhaustedError, CrashSignalError, NodeExecutionError } from './contracts.js';
 import { CappedBudget, type BudgetPort, type BudgetLimits } from './persistence.js';
 import type { SeededVersionSpec } from './staging.js';
 import type { SqliteConnectionOwner } from './sqlite.js';
@@ -1193,6 +1193,7 @@ export async function executePlan(
       reply: planFallbackReply(reason),
     };
   } catch (error) {
+    if (error instanceof CrashSignalError) throw error;
     const reason = error instanceof Error ? error.message : String(error);
     updatePlanRecord(host.owner, record.id, { status: 'failed', reason });
     host.emitEvent('plan.rejected', { planRecordId: record.id, nodeId: host.nodeId, reason });

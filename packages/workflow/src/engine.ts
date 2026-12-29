@@ -250,6 +250,51 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
   const resolveTemplate =
     options.resolveTemplate ?? ((id: string) => getBuiltinTemplate(id));
   const hostHolder: { current?: NodeRuntimeHost } = {};
+  const inheritedChildRunOptions = (): Omit<ContinueWorkflowOptions, 'runId'> => {
+    const current = hostHolder.current;
+    return {
+      owner: options.owner,
+      core: options.core,
+      runsRoot: options.runsRoot,
+      ...(current?.interactionMode !== undefined
+        ? { interactionMode: current.interactionMode }
+        : options.interactionMode !== undefined
+          ? { interactionMode: options.interactionMode }
+          : {}),
+      ...(current?.approvalProvider !== undefined ? { approvalProvider: current.approvalProvider } : {}),
+      ...(current?.planApprovalPolicy !== undefined ? { planApprovalPolicy: current.planApprovalPolicy } : {}),
+      ...(current?.autoApprovePlans !== undefined ? { autoApprovePlans: current.autoApprovePlans } : {}),
+      ...(current?.autoApproveApprovals !== undefined
+        ? { autoApproveApprovals: current.autoApproveApprovals }
+        : {}),
+      ...(current?.specPatchApprovalPolicy !== undefined
+        ? { specPatchApprovalPolicy: current.specPatchApprovalPolicy }
+        : {}),
+      ...(current?.autoApproveSpecPatches !== undefined
+        ? { autoApproveSpecPatches: current.autoApproveSpecPatches }
+        : {}),
+      ...(current?.memoryHooks !== undefined ? { memoryHooks: current.memoryHooks } : {}),
+      ...(current?.toolOverrides !== undefined ? { toolOverrides: current.toolOverrides } : {}),
+      ...(current?.disableExec !== undefined ? { disableExec: current.disableExec } : {}),
+      ...(current?.projectId !== undefined ? { projectId: current.projectId } : {}),
+      ...(current?.defaultModelRef !== undefined ? { defaultModelRef: current.defaultModelRef } : {}),
+      ...(current?.defaultThinking !== undefined ? { defaultThinking: current.defaultThinking } : {}),
+      ...(current?.defaultPermissionMode !== undefined
+        ? { defaultPermissionMode: current.defaultPermissionMode }
+        : {}),
+      ...(current?.defaultCompactionThreshold !== undefined
+        ? { defaultCompactionThreshold: current.defaultCompactionThreshold }
+        : {}),
+      ...(current?.defaultCommandTimeoutMs !== undefined
+        ? { defaultCommandTimeoutMs: current.defaultCommandTimeoutMs }
+        : {}),
+      ...(options.contextTokenBudget !== undefined
+        ? { contextTokenBudget: options.contextTokenBudget }
+        : {}),
+      ...(current?.resolveTemplate !== undefined ? { resolveTemplate: current.resolveTemplate } : {}),
+      ...(current?.resolveRole !== undefined ? { resolveRole: current.resolveRole } : {}),
+    };
+  };
   const executeChildRun =
     options.executeChildRun ??
     (async (request: ChildRunRequest): Promise<ChildRunResult> => {
@@ -259,10 +304,37 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
       if (existingRun.ok) {
         const parsedExisting = RunRecordSchema.safeParse(existingRun.data);
         if (parsedExisting.success) {
+          const record = parsedExisting.data;
+          if (record.status === 'running' || record.status === 'interrupted') {
+            // Crash recovery: finish the interrupted child attempt instead of
+            // abandoning it or re-creating side effects in a fresh child run.
+            const recovered = await continueWorkflow({
+              ...inheritedChildRunOptions(),
+              runId: childRunId,
+              ...(request.input !== undefined ? { input: request.input } : {}),
+              ...(request.signal !== undefined ? { signal: request.signal } : {}),
+            });
+            return {
+              runId: recovered.runId,
+              status: recovered.status,
+              state: recovered.state as Record<string, unknown>,
+              specHash: recovered.specHash,
+              ...(recovered.error !== undefined
+                ? {
+                    error: {
+                      code: recovered.error.code,
+                      message: recovered.error.message,
+                      ...(recovered.error.retryable !== undefined
+                        ? { retryable: recovered.error.retryable }
+                        : {}),
+                    },
+                  }
+                : {}),
+            };
+          }
           const existingState = readJsonFileSafe<{ state?: Record<string, unknown> }>(
             path.join(childRunDir, 'state.json'),
           );
-          const record = parsedExisting.data;
           return {
             runId: childRunId,
             status: record.status,

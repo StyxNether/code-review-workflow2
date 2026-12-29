@@ -234,6 +234,7 @@ describe('M4 rounds: orchestrator route contract and degradation', () => {
           },
         }),
       },
+      { toolCalls: [{ id: 'r1', name: 'read_file', arguments: { path: 'src/a.ts' } }] },
       { content: fence({ findings: [], summary: '已检查内联需求，未发现问题' }) },
     ]);
     const requests: UserApprovalRequest[] = [];
@@ -251,6 +252,7 @@ describe('M4 rounds: orchestrator route contract and degradation', () => {
         requests.push(request);
         return { decision: 'approve', reason: '同意', actor: 'user' };
       },
+      toolOverrides: { read_file: async () => ({ ok: true, content: 'const a = 1;' }) },
     });
     expect(result.status).toBe('completed');
     expect(requests.some((request) => request.kind === 'plan')).toBe(true);

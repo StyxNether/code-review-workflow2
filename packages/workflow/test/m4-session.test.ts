@@ -338,11 +338,13 @@ describe('M4 sessions: restricted plans from the orchestrator', () => {
           },
         }),
       },
+      { toolCalls: [{ id: 'r1', name: 'read_file', arguments: { path: 'src/a.ts' } }] },
       { content: fence({ findings: [], summary: '已检查内联需求，未发现问题' }) },
     ]);
     const { service } = makeService(env, model, {
       interactionMode: 'interactive',
       approvalProvider: () => ({ decision: 'approve', reason: '同意计划', actor: 'user' }),
+      toolOverrides: { read_file: async () => ({ ok: true, content: 'const a = 1;' }) },
     });
     const result = await service.runRound({
       message: '按计划审查',

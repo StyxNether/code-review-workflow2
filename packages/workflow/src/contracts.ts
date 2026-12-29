@@ -267,6 +267,23 @@ function unknownKeyWarnings(
 }
 
 /**
+ * Normalizes common model output variants without relaxing strict validation:
+ * a missing `findings` array accompanied by `clean: true` means an empty list.
+ */
+function normalizeReviewResultInput(raw: unknown): { value: unknown; warnings: string[] } {
+  if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+    const record = raw as Record<string, unknown>;
+    if (record.findings === undefined && record.clean === true) {
+      return {
+        value: { ...record, findings: [] },
+        warnings: ['review_result 缺少 findings 且 clean=true，已归一化为 findings: []'],
+      };
+    }
+  }
+  return { value: raw, warnings: [] };
+}
+
+/**
  * Validates a ReviewResult payload. Findings are renumbered f-1..f-N and
  * unknown fields produce warnings instead of hard failures.
  */
@@ -275,7 +292,10 @@ export function validateReviewResult(
   options: ContractParseOptions = {},
 ): ContractValidationResult<FindingsState> {
   const warnings: string[] = [];
-  const parsed = ReviewResultInputSchema.safeParse(raw);
+  const normalized = normalizeReviewResultInput(raw);
+  warnings.push(...normalized.warnings);
+  const candidate = normalized.value;
+  const parsed = ReviewResultInputSchema.safeParse(candidate);
   if (!parsed.success) {
     return {
       ok: false,
@@ -288,9 +308,9 @@ export function validateReviewResult(
   }
   const errors: string[] = [];
   const data = parsed.data;
-  warnings.push(...unknownKeyWarnings(raw, REVIEW_ALLOWED_TOP_KEYS, 'review_result'));
-  const rawFindings = Array.isArray((raw as Record<string, unknown>).findings)
-    ? ((raw as Record<string, unknown>).findings as unknown[])
+  warnings.push(...unknownKeyWarnings(candidate, REVIEW_ALLOWED_TOP_KEYS, 'review_result'));
+  const rawFindings = Array.isArray((candidate as Record<string, unknown>).findings)
+    ? ((candidate as Record<string, unknown>).findings as unknown[])
     : [];
   for (let index = 0; index < rawFindings.length; index += 1) {
     warnings.push(
@@ -544,6 +564,30 @@ export interface CodeResult {
   readonly summary?: string;
 }
 
+/** Accepts string file paths in code_result.files and normalizes them to `{path}`. */
+function normalizeCodeResultInput(raw: unknown): { value: unknown; warnings: string[] } {
+  if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+    const record = raw as Record<string, unknown>;
+    if (Array.isArray(record.files)) {
+      let changed = false;
+      const files = record.files.map((entry) => {
+        if (typeof entry === 'string' && entry.trim().length > 0) {
+          changed = true;
+          return { path: entry };
+        }
+        return entry;
+      });
+      if (changed) {
+        return {
+          value: { ...record, files },
+          warnings: ['code_result.files 含字符串路径，已归一化为 {path} 对象'],
+        };
+      }
+    }
+  }
+  return { value: raw, warnings: [] };
+}
+
 export function validateCodeResult(
   raw: unknown,
 ): ContractValidationResult<CodeResult> {
@@ -551,7 +595,10 @@ export function validateCodeResult(
   if (raw === null || raw === undefined) {
     return { ok: false, errors: ['code_result 缺失'], warnings };
   }
-  const parsed = CodeResultInputSchema.safeParse(raw);
+  const normalized = normalizeCodeResultInput(raw);
+  warnings.push(...normalized.warnings);
+  const candidate = normalized.value;
+  const parsed = CodeResultInputSchema.safeParse(candidate);
   if (!parsed.success) {
     return {
       ok: false,
@@ -561,7 +608,7 @@ export function validateCodeResult(
       warnings,
     };
   }
-  warnings.push(...unknownKeyWarnings(raw, CODE_ALLOWED_TOP_KEYS, 'code_result'));
+  warnings.push(...unknownKeyWarnings(candidate, CODE_ALLOWED_TOP_KEYS, 'code_result'));
   parsed.data.files.forEach((file, index) => {
     warnings.push(...unknownKeyWarnings(file, CODE_ALLOWED_FILE_KEYS, `code_result.files[${index}]`));
   });

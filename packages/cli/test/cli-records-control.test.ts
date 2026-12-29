@@ -332,7 +332,13 @@ describe('CLI control commands: continue/restart-from-version/resume', () => {
 
   it('inherits parallel-review flavour and rejects invalid/missing versions', async () => {
     const ws = makeWorkspace();
-    const parent = await invokeCli(['run', '实现 add', '--parallel-review'], {
+    const parent = await invokeCli(
+      [
+        'run',
+        '实现 add：\n```ts\nexport function add(a: number, b: number) { return a + b; }\n```',
+        '--parallel-review',
+      ],
+      {
       appHome: ws.appHome,
       homeDir: ws.homeDir,
       cwd: ws.cwd,
