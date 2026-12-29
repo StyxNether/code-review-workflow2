@@ -215,12 +215,12 @@ sequenceDiagram
 | 标识 | 格式 | 语义与生命周期 |
 |------|------|----------------|
 | `contextKey` | standalone run：`<runId>:<nodeId>`；session：`<sessionId>:<nodeId>` | 持久逻辑节点上下文身份。绑定 `specHash + rolePromptHash + toolSchemaHash`；任一漂移（或压缩）→ 开启新 context epoch（fresh context；旧 epoch 归档只读）。同一节点重复执行在同一纪元内只追加。 |
-| `executionKey` | `<nodeId>@<executionNo>` | 节点的一次执行（run 内一次调用 / 循环的一轮）；`executionNo` 在同一 run 内按节点递增（从 1 起）。 |
+| `executionKey` | `<nodeId>@<executionNo>` | 节点的一次执行（run 内一次调用 / 循环的一轮）；standalone run 的 `executionNo` 在同一 run 内按节点递增（从 1 起）；session 共享上下文（`sessionId:nodeId`）跨轮时从历史已用的最大 `executionNo` 继续递增，避免轮次间 `attemptKey` 碰撞并保持历史只追加。 |
 | `attemptKey` | `<executionKey>@<attemptNo>` | 一次尝试（含重试）；`attemptNo` 从 1 起递增；`maxAttempts` 计总尝试数。 |
 
 - 同一节点在同一纪元内的重复执行（循环轮次、`continue` 同一 run）继续其只追加上下文；不同节点即使同角色也绝不共享消息历史。
 - `continue`（中断续跑）复用原 `contextKey` / epoch / `executionKey` / `attemptKey`，按步骤日志重放已完成步骤（不新开 attempt）；中断时未完成的当前尝试继续执行。
-- `restart-from-version` 创建新 run → 新 `runId` → 新 `contextKey` 与 fresh context（旧 run 上下文不续用）；会话恢复另按 `sessionId:nodeId` 延续（绑定未漂移时）。
+- `restart-from-version` 创建新 run → 新 `runId` → 新 `contextKey` 与 fresh context（旧 run 上下文不续用）；会话恢复另按 `sessionId:nodeId` 延续（绑定未漂移时；新轮 tail 独立追加，历史轮次消息作为 committed history 进入提示词）。
 - SQLite 的 `node_contexts`、`node_context_epochs`、`node_messages`、`step_journal`、`work_logs`、`approvals` 均持久化这三层标识（见 §10.3）。
 
 ## 5. 工作流 Spec 与编译器
@@ -417,7 +417,7 @@ interface ReviewResult {
 ```
 
 - 严格 Zod 校验（severity 枚举、location/issue 非空、summary 非空）；未知字段保留但记录警告；空 findings 必须同时满足“本节点执行期间有成功工具事件/或内联输入已送达”+ 非空 summary，否则判“审查未执行”并按失败（`contract`）重试一次。
-- 输出通道：要求模型在最终回答中给出唯一 ```json 围栏（引擎提取；多余围栏/无效 JSON → 契约错误 → 重试一次）；围栏外允许简短说明（不进入 state）。
+- 输出通道：要求模型在最终回答中给出唯一 ```json 围栏（引擎提取；多余围栏/无效 JSON → 契约错误 → 重试一次）；围栏外允许简短说明（不进入 state）。提示词给出可复制 JSON 示例（不含易错的可选字段）与当前权威 `iteration`/`code_version` 值；`iteration`/`code_version` 建议省略，若填写必须与权威状态一致，否则契约失败。
 - 修复契约（FixResult）：`fixes: [{finding_id, status: 'fixed'|'partial'|'skipped', note}]` 必须覆盖**必需 finding id**——`up-to` 模式仅阻断 findings（严重+一般；`severe-only` 时仅严重），`exact` 模式覆盖上一轮全部 findings（缺失→重试；未知/重复 id 报错），`skipped` 必须有 note；`deleted?: Array<string | { path, reason?, finding_id? }>` 仅提案，由引擎创建删除审批资源（§5.5），批准后恰好一次应用、拒绝则 fix item 记 `skipped` + note 且 finding 保持未解决；文件改动通过工具写入 staging，引擎按磁盘实际内容计算版本指纹并校验（声称 fixed/partial 但整版本无变化 → 契约违规/重试；文件缺失/空文件/超限 → 重试）。
 
 ### 6.2 编码/摄入契约（CodeResult）

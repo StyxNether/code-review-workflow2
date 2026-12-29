@@ -19,7 +19,7 @@
         "usage": { "inputTokens": 5, "outputTokens": 1, "cachedTokens": 0 }
       },
       {
-        "content": "```json\n{\"findings\":[{\"severity\":\"严重\",\"location\":\"src/calc.js:2\",\"issue\":\"add 返回减法结果\",\"suggestion\":\"return a + b\",\"uncertain\":false}],\"summary\":\"发现实现错误\",\"iteration\":0,\"checked_code_version\":\"code_input\"}\n```\n",
+        "content": "```json\n{\"findings\":[{\"severity\":\"严重\",\"location\":\"src/calc.js:2\",\"issue\":\"add 返回减法结果\",\"suggestion\":\"return a + b\",\"uncertain\":false}],\"summary\":\"发现实现错误\",\"iteration\":0,\"code_version\":\"code_input\"}\n```\n",
         "usage": { "inputTokens": 5, "outputTokens": 1, "cachedTokens": 0 }
       },
       {
@@ -45,7 +45,7 @@
         "usage": { "inputTokens": 5, "outputTokens": 1, "cachedTokens": 0 }
       },
       {
-        "content": "```json\n{\"findings\":[],\"summary\":\"既有代码修复后复审通过\",\"iteration\":1,\"checked_code_version\":\"code_v1\"}\n```\n",
+        "content": "```json\n{\"findings\":[],\"summary\":\"既有代码修复后复审通过\",\"iteration\":1,\"code_version\":\"code_v1\"}\n```\n",
         "usage": { "inputTokens": 5, "outputTokens": 1, "cachedTokens": 0 }
       }
     ]

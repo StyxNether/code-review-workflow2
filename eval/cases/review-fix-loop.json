@@ -33,7 +33,7 @@
         "usage": { "inputTokens": 10, "outputTokens": 2, "cachedTokens": 4 }
       },
       {
-        "content": "```json\n{\"findings\":[{\"severity\":\"严重\",\"location\":\"src/app.ts:2\",\"issue\":\"减法替代了加法\",\"suggestion\":\"return a + b\",\"uncertain\":false}],\"summary\":\"发现实现错误\",\"iteration\":0,\"checked_code_version\":\"code_v1\"}\n```\n",
+        "content": "```json\n{\"findings\":[{\"severity\":\"严重\",\"location\":\"src/app.ts:2\",\"issue\":\"减法替代了加法\",\"suggestion\":\"return a + b\",\"uncertain\":false}],\"summary\":\"发现实现错误\",\"iteration\":0,\"code_version\":\"code_v1\"}\n```\n",
         "usage": { "inputTokens": 10, "outputTokens": 2, "cachedTokens": 4 }
       },
       {
@@ -59,7 +59,7 @@
         "usage": { "inputTokens": 10, "outputTokens": 2, "cachedTokens": 4 }
       },
       {
-        "content": "```json\n{\"findings\":[],\"summary\":\"已检查加法实现，未发现问题\",\"iteration\":1,\"checked_code_version\":\"code_v2\"}\n```\n",
+        "content": "```json\n{\"findings\":[],\"summary\":\"已检查加法实现，未发现问题\",\"iteration\":1,\"code_version\":\"code_v2\"}\n```\n",
         "usage": { "inputTokens": 10, "outputTokens": 2, "cachedTokens": 4 }
       }
     ]

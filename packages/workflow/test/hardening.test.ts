@@ -418,6 +418,7 @@ describe('B-2: role memory tools require an available scope', () => {
           decision.reason === 'scope_required',
       ),
     ).toBe(true);
+    expect(log.decisions.some((decision) => decision.kind === 'memory.remember')).toBe(false);
   });
 
   it('exposes memory tools and accepts remember when a project scope is bound', async () => {

@@ -52,7 +52,7 @@ const model = new ScriptedChatModel([
     content: fence({
       findings: [],
       summary: '已检查 add/divide 实现，除零已处理，未发现问题',
-      checked_code_version: 'code_v1',
+      code_version: 'code_v1',
     }),
     usage: { inputTokens: 1450, outputTokens: 40, cachedTokens: 640 },
   },

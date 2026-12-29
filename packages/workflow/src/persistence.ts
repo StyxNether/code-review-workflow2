@@ -199,6 +199,21 @@ export class AttemptService {
     return Math.max(row.maxNo, stateExecutionCount) + 1;
   }
 
+  /**
+   * Highest executionNo already used for a session-scoped node context by
+   * earlier runs (previous session rounds). Standalone run contexts are unique
+   * per run, so this returns 0 for them.
+   */
+  maxExecutionNoInOtherRuns(contextKey: string, nodeId: string, excludeRunId: string): number {
+    const row = this.owner
+      .prepare(
+        `SELECT COALESCE(MAX(execution_no), 0) AS maxNo FROM node_attempts
+         WHERE context_key = ? AND node_id = ? AND run_id != ?`,
+      )
+      .get(contextKey, nodeId, excludeRunId) as { maxNo: number };
+    return row.maxNo;
+  }
+
   completeAttempt(runId: string, attemptKey: string, result: unknown): void {
     const resultJson = JSON.stringify(result ?? null);
     this.owner.transaction(() => {

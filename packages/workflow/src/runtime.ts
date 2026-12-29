@@ -369,7 +369,7 @@ const DEFAULT_ROLE_PROMPTS: Record<string, string> = {
 /** Copyable JSON examples attached to the task prompt for built-in contracts. */
 const CONTRACT_OUTPUT_EXAMPLES: Record<string, string> = {
   review_result:
-    '{"findings":[{"severity":"严重","location":"src/app.ts:1","issue":"问题描述","suggestion":"修复建议","uncertain":false}],"summary":"本次审查结论","iteration":0,"code_version":"code_v1"}',
+    '{"findings":[{"severity":"严重","location":"src/app.ts:1","issue":"问题描述","suggestion":"修复建议","uncertain":false}],"summary":"本次审查结论"}',
   fix_result: '{"fixes":[{"finding_id":"f-1","status":"fixed","note":"修复说明"}]}',
   code_result: '{"files":[{"path":"src/app.ts"}],"summary":"实现说明"}',
 };
@@ -526,6 +526,7 @@ function computeAttemptPlan(
   host: NodeRuntimeHost,
   node: NodeSpec,
   state: WorkflowState,
+  contextKey: string,
 ): AttemptPlan {
   const started = host.attempts.findStartedAttempt(host.runId, node.id, host.specHash);
   if (started !== undefined) {
@@ -533,7 +534,14 @@ function computeAttemptPlan(
   }
   const executions = Array.isArray(state._nodeExecutions) ? state._nodeExecutions : [];
   const stateCount = executions.filter((entry) => entry === node.id).length;
-  const executionNo = stateCount + 1;
+  // Session node contexts persist across runs/rounds: offset execution numbers
+  // by earlier rounds so attempt keys stay unique within the shared context.
+  const priorRoundOffset = host.attempts.maxExecutionNoInOtherRuns(
+    contextKey,
+    node.id,
+    host.runId,
+  );
+  const executionNo = stateCount + 1 + priorRoundOffset;
   const executionKey = makeExecutionKey(node.id, executionNo);
   const existing = host.attempts.listAttempts(host.runId, node.id).filter((row) => row.executionKey === executionKey);
   const last = existing[existing.length - 1];
@@ -958,6 +966,7 @@ async function commitPendingMemoryCandidates(
     return;
   }
   const candidates = ctx.pendingMemoryCandidates.splice(0, ctx.pendingMemoryCandidates.length);
+  if (candidates.length === 0) return;
   const roleSpec = resolveRoleSpec(host, ctx.role);
   const scopeFields = resolveHookMemoryScope(host, roleSpec);
   if (scopeFields === undefined) {
@@ -1030,7 +1039,7 @@ async function runNodeWithAttempts(
   runner: AttemptRunner,
 ): Promise<Record<string, unknown>> {
   const policy = prepared.policyOverride ?? retryPolicyOf(node);
-  const plan = computeAttemptPlan(host, node, state);
+  const plan = computeAttemptPlan(host, node, state, prepared.contextKey);
   let attemptNo = plan.startAttemptNo;
   let lastError: NodeExecutionError | undefined;
   let priorErrorFeedback: string | undefined;
@@ -3708,13 +3717,29 @@ async function executeAgentNode(
           ctx.priorErrorFeedback !== undefined
             ? `<contract_errors>\n上一次尝试失败原因：${ctx.priorErrorFeedback}\n请修正输出格式后重试。\n</contract_errors>`
             : '';
+        const orchestratorGuide =
+          mode === 'plan'
+            ? [
+                '输出要求：最终回答只包含唯一一个 ```json 围栏，符合契约 orchestrator_plan（严格 JSON 对象，不要添加未列出的字段）：',
+                '- run_template：{"kind":"run_template","template":"<白名单模板 id>","params":{...},"rationale":"..."}',
+                '- run_nodes：{"kind":"run_nodes","nodes":[{"ref":"<模板:节点>","id":"..."}],"edges":[],"rationale":"..."}',
+                '- 直接回复：{"kind":"ask","reply":"<直接回答用户的内容>"} 或 {"kind":"finish","reply":"<结束语>"}',
+                'reply 必须是字符串（例如 ask/finish 回复），不要用 {message: ...} 替代 reply。',
+              ].join('\n')
+            : [
+                '输出要求：最终回答只包含唯一一个 ```json 围栏，符合契约 orchestrator_route（严格 JSON 对象，不要添加未列出的字段）：',
+                '- intent 必填，只能是 code / review / review_fix / ask 之一。',
+                '- reply 必填，必须是字符串：intent=ask 时是直接给用户的回答；其他 intent 时是简短说明。',
+                '- round（0–10 整数）、rounds_mode（"up-to" 或 "exact"）、plan 均为可选，不需要时省略。',
+                '- plan 仅在需要受限计划时提供，且必须是合法 OrchestratorPlan 对象，不能是 {message: ...} 之类结构。',
+                'JSON 示例：{"intent":"ask","reply":"你好，请告诉我你想处理的代码或需求。"}',
+                'JSON 示例：{"intent":"code","reply":"好的，我将编写代码。"}',
+                'JSON 示例：{"intent":"review","reply":"好的，我将审查代码。"}',
+                'JSON 示例：{"intent":"review_fix","reply":"好的，我将审查并修复代码。"}',
+              ].join('\n');
         taskText = [
           node.task ?? (mode === 'plan' ? '根据会话状态生成受限编排计划' : '将会话消息路由为 code/review/review_fix/ask'),
-          `输出要求：最终回答只包含唯一一个 \`\`\`json 围栏，符合契约 ${
-            mode === 'plan'
-              ? 'orchestrator_plan（{kind, template/nodes/..., rationale} 或 {kind:"ask"|"finish", reply}）'
-              : 'orchestrator_route（{intent: code|review|review_fix|ask, round?, rounds_mode?, reply, plan?}）'
-          }。`,
+          orchestratorGuide,
           orchestratorFeedback,
           ...inputLines,
         ]
@@ -3725,12 +3750,23 @@ async function executeAgentNode(
           node.contract !== undefined ? CONTRACT_OUTPUT_EXAMPLES[node.contract] : undefined;
         const contractNote =
           node.contract === 'review_result'
-            ? '空 findings 时必须写出 "findings":[]，并在 summary 说明检查过什么；须先成功调用 read_file/glob/grep 等只读工具检查代码。'
+            ? '空 findings 时必须写出 "findings":[]，并在 summary 说明检查过什么；须先成功调用 read_file/glob/grep 等只读工具检查代码；severity 只能是 严重 / 一般 / 建议。'
             : node.contract === 'code_result'
               ? 'files 每项必须是 {"path":"..."} 对象，不能用字符串数组。'
               : node.contract === 'fix_result'
-                ? 'fixes 必须覆盖所需 finding_id（含 status 与 note）。'
+                ? 'fixes 必须覆盖所需 finding_id（含 status 与 note）；如需删除文件，可在 fix_result 中增加 "deleted":[{"path":"...","reason":"..."}]（删除需经独立审批）；修复声明必须与实际文件改动一致。'
                 : '';
+        const reviewAuthorityParts: string[] = [];
+        if (typeof state.fixRounds === 'number') {
+          reviewAuthorityParts.push(`iteration=${state.fixRounds}`);
+        }
+        if (baseVersion !== undefined) {
+          reviewAuthorityParts.push(`code_version="${baseVersion}"`);
+        }
+        const reviewAuthorityLine =
+          node.contract === 'review_result' && reviewAuthorityParts.length > 0
+            ? `当前权威状态：${reviewAuthorityParts.join('，')}。iteration 与 code_version 为可选字段，建议省略；若填写必须与上述权威值完全一致。`
+            : '';
         const contractLine =
           node.contract !== undefined
             ? [
@@ -3738,6 +3774,7 @@ async function executeAgentNode(
                 ...(contractExample !== undefined
                   ? [`JSON 示例（字段名与类型必须一致）：${contractExample}`]
                   : []),
+                ...(reviewAuthorityLine.length > 0 ? [reviewAuthorityLine] : []),
               ].join('\n')
             : '输出要求：按任务完成并给出最终回答。';
         const polishLine =
