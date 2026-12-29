@@ -319,7 +319,7 @@ function createDefaultExecutor(node: NodeSpec): NodeExecutor {
     default:
       return ({ node: target }) => {
         throw new Error(
-          `节点 "${target.id}"（${target.type}）在 M1 编译桩中没有默认执行器，请通过 compileWorkflow 选项传入 executors["${target.id}"]`,
+          `节点 "${target.id}"（${target.type}）没有默认执行器，请通过 compileWorkflow 选项传入 executors["${target.id}"]`,
         );
       };
   }

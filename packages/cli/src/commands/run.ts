@@ -1,3 +1,4 @@
+import path from 'node:path';
 import {
   computeSpecHash,
   resolveRunExitCode,
@@ -44,6 +45,7 @@ export const RUN_HELP = `用法：crw2 run [需求...] [选项]
       --provider <p>         供应商名（与 --model 组合）
       --thinking <level>     思考挡位（共享 core 挡位表或 budget:<n>）
       --permission-mode <m>  ask | auto | full
+      --workspace <dir>      绑定工作区（登记到 workspaces.json，作为项目级角色记忆 projectId）
       --out <dir>            成对导出 code_final + report.md（重名 _2/_3）
       --no-stream            关闭增量事件输出
   -h, --help                 显示本帮助
@@ -63,6 +65,7 @@ const RUN_FLAGS: readonly FlagSpec[] = [
   { name: 'provider', takesValue: true },
   { name: 'thinking', takesValue: true },
   { name: 'permission-mode', takesValue: true },
+  { name: 'workspace', takesValue: true },
   { name: 'out', takesValue: true },
   { name: 'no-stream' },
   { name: 'help', alias: 'h' },
@@ -88,6 +91,7 @@ export async function runRun(argv: readonly string[], runtime: CliRuntime): Prom
   });
   const workflowArg = optionValue(parsed, 'workflow');
   const specArg = optionValue(parsed, 'spec');
+  const workspaceArg = optionValue(parsed, 'workspace');
   if (workflowArg !== undefined && specArg !== undefined) {
     throw new CliUsageError('--workflow 与 --spec 不能同时使用');
   }
@@ -104,6 +108,10 @@ export async function runRun(argv: readonly string[], runtime: CliRuntime): Prom
       throw new CliError(`settings.json 无效：${snapshot.errors.join('; ')}`, 2);
     }
     const settings = snapshot.settings;
+    const workspace =
+      workspaceArg !== undefined
+        ? ctx.addWorkspace({ path: path.resolve(io.cwd, workspaceArg) })
+        : undefined;
     const parallelReview = flagSet(parsed, 'parallel-review') || settings.parallelReview === true;
     const selector =
       workflowArg ?? specArg ?? (parallelReview ? 'parallel-review' : 'review-fix-loop');
@@ -158,6 +166,7 @@ export async function runRun(argv: readonly string[], runtime: CliRuntime): Prom
         input,
         kind: 'run',
         ...(seedFilesInput !== undefined ? { seedFiles: [seedFilesInput] } : {}),
+        ...(workspace !== undefined ? { projectId: workspace.id } : {}),
         ...(modelRefFlag !== undefined ? { modelRef: modelRefFlag } : {}),
         ...(flagSet(parsed, 'no-exec') ? { disableExec: true } : {}),
       });

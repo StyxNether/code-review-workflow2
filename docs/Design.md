@@ -828,7 +828,7 @@ type EventType =
 | 命令 | 说明 |
 |------|------|
 | `crw2 serve` / `crw2` | 启动本地服务并打开浏览器（Web 为主） |
-| `crw2 run [需求] / -f <文件>` | 运行工作流：`--max-iter 0–10`、`--rounds-mode up-to\|exact`、`--severe-only`、`--no-exec`、`--parallel-review`、`--out <dir>`、`--no-stream`、`--model/--provider/--thinking`、`--permission-mode`、`--workflow <template/spec>` |
+| `crw2 run [需求] / -f <文件>` | 运行工作流：`--max-iter 0–10`、`--rounds-mode up-to\|exact`、`--severe-only`、`--no-exec`、`--parallel-review`、`--out <dir>`、`--no-stream`、`--model/--provider/--thinking`、`--permission-mode`、`--workflow <template/spec>`、`--workspace <dir>`（登记并绑定项目级角色记忆作用域；无作用域时不暴露记忆工具） |
 | `crw2 chat` | 会话薄 CLI：`-f/--file <文件>`（与 `--resume` 互斥）、`--resume <sessionId>`、`--no-stream`、轮次/思考/模型等参数；不提供 `--parallel-review`、`--out`；完整交互在 Web |
 | `crw2 review <路径...> \| -` | 单 Agent 快审（经 `single-review` 单审查工作流复用 core LLM/TaskRuntime 能力）：单文件/stdin 内联，多路径/目录整项目一次会话（种子为 `code_base` 供只读工具检查）；`--per-file`、`--json`、`-o`、`--no-exec`、`--model/--provider/--thinking/--permission-mode`；`1` 仅 `--json` + 【严重】；整项目模式受 20 文件/256 KiB 单文件/1 MiB 种子限额，`--per-file` 解除批量文件数/总量限制（单文件 256 KiB，最多 2000 文件） |
 | `crw2 runs` / `crw2 sessions` / `crw2 show [id]` | 记录查询、详情（`show` 损坏降级展示退出 2；`runs`/`sessions` 记录读取恒 0，参数/用法错误=2） |

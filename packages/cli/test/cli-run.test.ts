@@ -454,4 +454,69 @@ describe('CLI run command', () => {
     const codeV2 = fs.readFileSync(path.join(dir, 'workspace', 'code_v2', 'src', 'app.ts'), 'utf8');
     expect(codeV2).toContain('return a + b;');
   });
+
+  it('binds --workspace as project scope so role memory tools work in standalone runs', async () => {
+    const ws = makeWorkspace();
+    const workspaceDir = path.join(ws.base, 'project-ws');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    const script: ScriptedModelEntry[] = [
+      {
+        toolCalls: [
+          {
+            id: 'w1',
+            name: 'write_file',
+            arguments: { path: 'src/app.ts', content: 'export const a = 1;\n' },
+          },
+        ],
+      },
+      { content: fence({ files: [{ path: 'src/app.ts' }], summary: '实现' }) },
+      { toolCalls: [{ id: 's1', name: 'memory_search', arguments: { query: 'add' } }] },
+      {
+        toolCalls: [
+          {
+            id: 'm1',
+            name: 'remember',
+            arguments: {
+              key: 'add-check',
+              content: '实现加法后检查边界',
+              kind: 'semantic',
+              importance: 0.5,
+              evidence: [{ type: 'run', ref: 'r-20260101-0001' }],
+            },
+          },
+        ],
+      },
+      { toolCalls: [{ id: 'r1', name: 'read_file', arguments: { path: 'src/app.ts' } }] },
+      { content: fence({ findings: [], summary: '检查过代码' }) },
+    ];
+    const result = await invokeCli(['run', '实现 add', '--workspace', workspaceDir], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, script).core,
+    });
+    expect(result.code).toBe(0);
+    const dir = findRunDirs(ws.appHome)[0]!;
+    const worklogPath = path.join(dir, 'worklogs', 'review@1', 'review@1@1.jsonl');
+    const log = JSON.parse(fs.readFileSync(worklogPath, 'utf8').trim().split(/\r?\n/)[0]!) as {
+      toolEvents: Array<{ name: string; status: string }>;
+      decisions: Array<{ kind: string; outcome?: string }>;
+    };
+    expect(log.toolEvents.map((event) => `${event.name}:${event.status}`)).toEqual([
+      'memory_search:ok',
+      'remember:ok',
+      'read_file:ok',
+    ]);
+    expect(
+      log.decisions.some(
+        (decision) => decision.kind === 'memory.remember' && decision.outcome === 'accepted',
+      ),
+    ).toBe(true);
+    const workspaces = JSON.parse(
+      fs.readFileSync(path.join(ws.appHome, 'workspaces.json'), 'utf8'),
+    ) as Array<{ id: string; path: string }>;
+    expect(workspaces.some((entry) => path.resolve(entry.path) === path.resolve(workspaceDir))).toBe(
+      true,
+    );
+  });
 });

@@ -261,6 +261,7 @@ function planHost(
   const host: PlanExecutionHost = {
     owner: env.owner,
     runId: 'r-20260101-bbbb',
+    runsRoot: env.runsRoot,
     nodeId: 'orchestrator',
     parentSpec: parentSpec(),
     parentSpecHash: computeSpecHash(parentSpec()),
@@ -319,8 +320,21 @@ describe('M2 dynamic plans: approval policy and bounded child runs', () => {
     expect(approved.providerCalls).toHaveLength(1);
     expect(approved.providerCalls[0]?.kind).toBe('plan');
     expect(approved.childRequests).toHaveLength(1);
+    fs.mkdirSync(path.join(env.runsRoot, 'r-20260101-cccc'), { recursive: true });
+    fs.writeFileSync(
+      path.join(env.runsRoot, 'r-20260101-cccc', 'state.json'),
+      JSON.stringify({
+        snapshotVersion: 1,
+        ts: '2026-01-01T00:00:00.000Z',
+        state: { review_result: { findings: [], summary: '回放子状态' } },
+      }),
+      'utf8',
+    );
     const replayResult = await executePlan(approved.host, runTemplatePlan);
     expect(replayResult).toMatchObject({ ok: true, status: 'executed', planRecordId: approvedResult.planRecordId });
+    expect(replayResult.childResult?.state).toEqual({
+      review_result: { findings: [], summary: '回放子状态' },
+    });
     expect(approved.providerCalls).toHaveLength(1);
     expect(approved.childRequests).toHaveLength(1);
     expect(listPlanRecords(env.owner, 'r-20260101-bbbb')).toHaveLength(1);

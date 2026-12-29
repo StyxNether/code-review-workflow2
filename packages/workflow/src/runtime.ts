@@ -1467,6 +1467,8 @@ function selectAgentTools(
     if (definition === undefined) continue;
     if ((MEMORY_TOOL_NAMES as readonly string[]).includes(name)) {
       if (host.memoryHooks === undefined) continue;
+      // Without a session/project scope the tool would always fail; do not expose it.
+      if (resolveHookMemoryScope(host, role) === undefined) continue;
       if (name === 'memory_search') {
         if (!roleMayUseMemoryTool(role.id, 'memory_search')) continue;
         if (!memoryReadAllowed(host, node, role)) continue;
@@ -1592,6 +1594,70 @@ function isInlineCodeValue(key: string, value: unknown): boolean {
 function hasInlineInput(node: NodeSpec, state: WorkflowState): boolean {
   const inputs = 'inputs' in node && node.inputs !== undefined ? node.inputs : [];
   return inputs.some((key) => isInlineCodeValue(key, state[key]));
+}
+
+/**
+ * Copies a child version referenced by subworkflow output into the parent run
+ * workspace so downstream parent nodes can resolve it. Reuses an existing
+ * parent version with the same name/fingerprint, otherwise allocates the next
+ * free code_vN name.
+ */
+function materializeChildVersionOutput(
+  host: NodeRuntimeHost,
+  child: ChildRunResult,
+  value: unknown,
+): unknown {
+  if (!isRecord(value) || value.kind !== 'version' || typeof value.ref !== 'string') return value;
+  const sourceVersion = value.ref;
+  const expectedSha = typeof value.sha256 === 'string' ? value.sha256 : undefined;
+  const hasParentVersion = (name: string): boolean => {
+    if (host.versions.getVersionRow(name) !== undefined) return true;
+    try {
+      return host.versions.readVersion(name) !== undefined;
+    } catch {
+      return false;
+    }
+  };
+  const existingParent = (() => {
+    try {
+      return host.versions.readVersion(sourceVersion);
+    } catch {
+      return undefined;
+    }
+  })();
+  if (existingParent !== undefined) {
+    if (expectedSha === undefined || existingParent.manifest.fingerprint === expectedSha) {
+      return { ...value, sha256: existingParent.manifest.fingerprint };
+    }
+  }
+  let targetName = sourceVersion;
+  if (hasParentVersion(targetName)) {
+    let max = 0;
+    for (const row of host.versions.listVersions()) {
+      if (row.versionNo !== null) max = Math.max(max, row.versionNo);
+    }
+    const numeric = /^code_v(\d+)$/.exec(sourceVersion);
+    if (numeric !== null) max = Math.max(max, Number(numeric[1]));
+    let next = max + 1;
+    while (hasParentVersion(`code_v${next}`)) next += 1;
+    targetName = `code_v${next}`;
+  }
+  try {
+    const seeded = host.versions.seedVersionFromDir({
+      sourceRunDir: path.join(host.runsRoot, child.runId),
+      sourceVersion,
+      targetName,
+    });
+    return { ...value, ref: seeded.versionName, sha256: seeded.fingerprint };
+  } catch (error) {
+    throw new NodeExecutionError(
+      'fatal',
+      'subworkflow_version_missing',
+      `子工作流 ${child.runId} 的版本 ${sourceVersion} 无法复制到父 run：${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
 }
 
 /**
@@ -2982,6 +3048,37 @@ function buildPlanChildInput(
       input.input_kind = state.input_kind;
     }
   }
+  if (declarations.has('requirement')) {
+    const explicit = childSpec.state?.requirement?.initial;
+    if (
+      (typeof explicit !== 'string' || explicit.trim().length === 0) &&
+      typeof state.requirement === 'string' &&
+      state.requirement.trim().length > 0
+    ) {
+      input.requirement = state.requirement;
+    }
+  }
+  if (
+    declarations.has('maxIterations') &&
+    childSpec.state?.maxIterations === undefined &&
+    typeof state.maxIterations === 'number'
+  ) {
+    input.maxIterations = state.maxIterations;
+  }
+  if (
+    declarations.has('roundsMode') &&
+    childSpec.state?.roundsMode === undefined &&
+    typeof state.roundsMode === 'string'
+  ) {
+    input.roundsMode = state.roundsMode;
+  }
+  if (
+    declarations.has('severeOnly') &&
+    childSpec.state?.severeOnly === undefined &&
+    typeof state.severeOnly === 'boolean'
+  ) {
+    input.severeOnly = state.severeOnly;
+  }
   return input;
 }
 
@@ -2996,6 +3093,7 @@ function buildPlanHostForOrchestrator(
     owner: host.owner,
     runId: host.runId,
     nodeId: node.id,
+    runsRoot: host.runsRoot,
     parentSpec: host.spec,
     parentSpecHash: host.specHash,
     depth: host.depth,
@@ -4308,7 +4406,7 @@ async function executeSubworkflowNode(
       const delta: Record<string, unknown> = {};
       for (const output of node.outputs ?? []) {
         if (child.state[output] !== undefined) {
-          delta[output] = child.state[output];
+          delta[output] = materializeChildVersionOutput(host, child, child.state[output]);
         }
       }
       const childUsage = child.state.usage;

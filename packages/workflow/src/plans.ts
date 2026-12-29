@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import path from 'node:path';
 import { z } from 'zod';
 import {
   BUILTIN_TEMPLATES,
@@ -18,7 +19,7 @@ import { CappedBudget, type BudgetPort, type BudgetLimits } from './persistence.
 import type { SeededVersionSpec } from './staging.js';
 import type { SqliteConnectionOwner } from './sqlite.js';
 import type { ApprovalDecisionValue, ApprovalService } from './persistence.js';
-import { generateRunId } from './records.js';
+import { generateRunId, readStateSnapshotSafe } from './records.js';
 import { validateWorkflowSpec, IDENTIFIER_PATTERN } from './spec.js';
 
 /**
@@ -722,6 +723,8 @@ export interface PlanExecutionHost {
   /** Seed input/version sources attached to the child request (optional). */
   readonly childInput?: Record<string, unknown>;
   readonly seedVersions?: readonly SeededVersionSpec[];
+  /** Runs root used to reload child state when replaying an executed plan. */
+  readonly runsRoot?: string;
   readonly now?: () => Date;
 }
 
@@ -806,6 +809,14 @@ export async function executePlan(
     }
     if (existingRecord.status === 'executed' && existingRecord.childRunId !== undefined) {
       const childSpecHash = existingRecord.specHash ?? '';
+      const snapshot =
+        host.runsRoot !== undefined
+          ? readStateSnapshotSafe(path.join(host.runsRoot, existingRecord.childRunId))
+          : undefined;
+      const childState =
+        snapshot !== undefined && snapshot.ok && snapshot.data !== undefined
+          ? snapshot.data.state
+          : {};
       return {
         ok: true,
         status: 'executed',
@@ -816,7 +827,7 @@ export async function executePlan(
         childResult: {
           runId: existingRecord.childRunId,
           status: 'completed',
-          state: {},
+          state: childState,
           specHash: childSpecHash,
         },
         decision: existingRecord.decision,

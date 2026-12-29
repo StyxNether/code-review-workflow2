@@ -966,14 +966,16 @@ export class SessionService {
         ? (findingsState.findings as Array<{ severity: '严重' | '一般' | '建议' }>)
         : undefined;
     const findingCount = findingList?.length ?? 0;
-    const roundBlockingCount =
-      findingList !== undefined
-        ? computeBlockingCount(findingList, severeOnly)
-        : planChildState !== undefined && typeof planChildState.blockingCount === 'number'
-          ? planChildState.blockingCount
-          : typeof state.blockingCount === 'number'
-            ? state.blockingCount
-            : undefined;
+    let roundBlockingCount: number | undefined;
+    if (planChildState !== undefined && typeof planChildState.blockingCount === 'number') {
+      // A plan child's own blockingCount is authoritative even when its state
+      // carries no review_result (custom plan nodes); do not fall back to 0.
+      roundBlockingCount = planChildState.blockingCount;
+    } else if (findingList !== undefined) {
+      roundBlockingCount = computeBlockingCount(findingList, severeOnly);
+    } else if (typeof state.blockingCount === 'number') {
+      roundBlockingCount = state.blockingCount;
+    }
     let reply =
       typeof route?.reply === 'string' && route.reply.length > 0 ? route.reply : '';
     if (reply.length === 0) {

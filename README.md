@@ -305,6 +305,7 @@ pnpm crw2 run "写一个命令行四则运算计算器，除数为 0 时报错�
 pnpm crw2 run -f path/to/source.py
 pnpm crw2 run "需求…" --max-iter 2 --rounds-mode exact --parallel-review --out ./out --no-stream
 pnpm crw2 run "需求…" --no-exec --permission-mode ask --thinking high --model <name> --provider <provider>
+pnpm crw2 run "需求…" --workspace .      # 绑定工作区（项目级角色记忆作用域）
 pnpm crw2 review src/                       # 整项目一次会话审查
 pnpm crw2 review a.py --json                # 内联快审 + 结构化输出（严重才退出 1）
 pnpm crw2 review a.py b.py --per-file -o r.md
@@ -359,7 +360,7 @@ pnpm crw2 serve                             # 本地 Web 服务
 - **`pnpm crw2 run` 为什么有时出现 `node.retried` / 审批拒绝？** 契约校验严格，模型首次输出不合契约会附错误清单重试一次（失败尝试标 `abandoned`）；`ask` 权限下高风险命令在非交互 CLI 会被 fail-closed 拒绝并记录原因——需要自动执行可用 `--permission-mode auto/full`，不需要命令执行用 `--no-exec`（ reviewer 等角色工具集也可由 Spec 裁剪）。
 - **`review` 整项目为何提示文件过多**：整项目模式受版本种子限额（20 文件 / 单文件 256 KiB / 总量 1 MiB）；可用 `--per-file` 逐文件隔离审查（不限制文件数/总量，仍限单文件 256 KiB 与最多 2000 个工作流）。
 - **`continue` 后为什么仍是 `interrupted`**：存在待定审批时 `continue` 不消费审批，保持 `interrupted`；请在 Web 或交互模式处理审批。非交互 CLI 审批一律 fail-closed 拒绝。
-- **角色记忆为什么单次 `run` 不生效**：角色记忆需要作用域（会话/项目）；最简 standalone `run` 没有会话或工作区绑定时不会写入项目记忆，使用 Web 会话绑定工作区或 `chat` 即可启用。
+- **角色记忆为什么单次 `run` 不生效**：角色记忆需要作用域（会话/项目）；单次 `run` 加 `--workspace <dir>`（登记到 `workspaces.json` 并作为项目作用域）即可启用记忆工具；未绑定作用域时运行时会隐藏 `memory_search`/`remember` 工具，避免模型白调报错。Web 会话绑定工作区或 `chat` 会话同样可用。
 - **Windows 路径/换行问题**：仓库使用 `.gitattributes` 统一 LF；运行目录路径会出现在 `show` 输出中，请使用引号包裹含空格的路径。
 
 ## 限制

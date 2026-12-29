@@ -198,14 +198,16 @@ describe('M4 sessions: multi-round orchestration', () => {
     expect(round4Locations.map((location) => location.versionName)).toEqual(
       expect.arrayContaining(['code_v1', 'code_base', 'code_v2']),
     );
-    const v2Location = round4Locations.find((location) => location.versionName === 'code_v2')!;
-    expect(v2Location.runId).not.toBe(round4.round.runId);
-    expect(v2Location.versionNo).toBe(2);
-    const v2Content = fs.readFileSync(
-      path.join(v2Location.runDir, 'workspace', 'code_v2', 'src', 'app.ts'),
-      'utf8',
-    );
-    expect(v2Content).toContain('// fixed');
+    const v2Locations = round4Locations.filter((location) => location.versionName === 'code_v2');
+    expect(v2Locations.some((location) => location.runId !== round4.round.runId)).toBe(true);
+    expect(v2Locations[0]?.versionNo).toBe(2);
+    for (const location of v2Locations) {
+      const v2Content = fs.readFileSync(
+        path.join(location.runDir, 'workspace', 'code_v2', 'src', 'app.ts'),
+        'utf8',
+      );
+      expect(v2Content).toContain('// fixed');
+    }
 
     const round5 = await service.runRound({
       sessionId,

@@ -635,9 +635,9 @@ function rowToMessage(row: MessageDbRow): NodeMessageRow {
 }
 
 /**
- * SQLite-backed NodeContext store stub (M1): creates contexts/epochs, opens a
- * new epoch on binding drift or force, appends messages monotonically and
- * marks failed attempts abandoned. Compaction/prefix fingerprints are M3.
+ * SQLite-backed NodeContext store: creates contexts/epochs, opens a new epoch
+ * on binding drift or compaction, appends messages monotonically, marks failed
+ * attempts abandoned and verifies prefix fingerprints during rebuild.
  */
 export class SqliteNodeContextStore implements NodeContextStore {
   constructor(private readonly owner: SqliteConnectionOwner) {}

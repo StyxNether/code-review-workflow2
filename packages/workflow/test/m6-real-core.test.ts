@@ -4,9 +4,15 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   ScriptedChatModel,
+  closeAllSqliteOwners,
   createCoreRuntimePort,
   createFakeCoreRuntime,
+  getBuiltinTemplate,
+  getSqliteOwner,
+  migrateSqliteSchema,
   probeRealCore,
+  runWorkflow,
+  type CoreRuntimePort,
   type ToolDefinition,
 } from '../src/index.js';
 import { jsonSchemaToZod } from '../src/real-core-adapter.js';
@@ -19,6 +25,7 @@ function tempDir(): string {
 }
 
 afterEach(() => {
+  closeAllSqliteOwners();
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 8, retryDelay: 40 });
   }
@@ -381,6 +388,74 @@ describe('M6 real vendored core adapter', () => {
     expect(asked).toBe(0);
     expect(calls).toEqual(['read', 'write']);
     expect(result.toolEvents.every((event) => event.status === 'ok')).toBe(true);
+    await core.close();
+  });
+
+  it('runs review-fix-loop end-to-end through the real H1 TaskRuntime with one contract retry', async () => {
+    const dir = tempDir();
+    const owner = getSqliteOwner(path.join(dir, 'db.sqlite'));
+    migrateSqliteSchema(owner);
+    const realCore = await createCoreRuntimePort({ appHome: dir, envPrefix: 'CRW2', env: {} });
+    const fence = (value: unknown): string => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``;
+    const scripted = new ScriptedChatModel([
+      {
+        toolCalls: [
+          {
+            id: 'w1',
+            name: 'write_file',
+            arguments: { path: 'src/app.ts', content: 'export const a = 1;\n' },
+          },
+        ],
+      },
+      // Attempt 1 violates code_result (empty files) and must be retried.
+      { content: fence({ files: [], summary: '缺少文件' }) },
+      {
+        toolCalls: [
+          {
+            id: 'w2',
+            name: 'write_file',
+            arguments: { path: 'src/app.ts', content: 'export const a = 1;\n' },
+          },
+        ],
+      },
+      { content: fence({ files: [{ path: 'src/app.ts' }], summary: '实现完成' }) },
+      { toolCalls: [{ id: 'r1', name: 'read_file', arguments: { path: 'src/app.ts' } }] },
+      { content: fence({ findings: [], summary: '已检查代码，未发现问题' }) },
+    ]);
+    const core: CoreRuntimePort = {
+      ...realCore,
+      llm: {
+        ...realCore.llm,
+        createModel: () => ({
+          modelRef: scripted.modelRef,
+          model: scripted.model,
+          invoke: (messages, options) => scripted.invoke(messages, options),
+          stream: (messages, options) => scripted.stream(messages, options),
+        }),
+      },
+    };
+    const result = await runWorkflow({
+      spec: getBuiltinTemplate('review-fix-loop'),
+      input: { requirement: '实现 add 函数' },
+      owner,
+      core,
+      runsRoot: path.join(dir, 'runs'),
+      runId: 'r-20260101-f001',
+    });
+    expect(result.status).toBe('completed');
+    expect(result.versions.map((version) => version.versionName)).toContain('code_v1');
+    const encodeLogs = result.workLogs.filter((log) => log.nodeId === 'encode');
+    expect(encodeLogs.map((log) => log.outcome)).toEqual(['abandoned', 'completed']);
+    expect(encodeLogs[0]?.error?.category).toBe('contract');
+    expect(scripted.requests).toHaveLength(6);
+    // state.usage only aggregates completed attempts (the abandoned first attempt stays in WorkLog/budget).
+    expect((result.state.usage as { calls: number }).calls).toBe(4);
+    const workLogUsageCalls = result.workLogs.reduce((sum, log) => sum + log.usage.length, 0);
+    expect(workLogUsageCalls).toBe(6);
+    const reviewLog = result.workLogs.find((log) => log.nodeId === 'review');
+    expect(reviewLog?.toolEvents.map((event) => `${event.name}:${event.status}`)).toEqual([
+      'read_file:ok',
+    ]);
     await core.close();
   });
 });

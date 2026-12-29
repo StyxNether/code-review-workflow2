@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   BUILTIN_ROLE_TOOLS,
   CrashSignalError,
+  RoleMemoryService,
   RunLockService,
   ScriptedChatModel,
   SessionService,
@@ -338,6 +339,167 @@ describe('B-8: evidence gate and untruncated prompt inputs', () => {
   });
 });
 
+describe('B-2: role memory tools require an available scope', () => {
+  function memoryScopeSpec(): WorkflowSpec {
+    return parseWorkflowSpec({
+      specVersion: 1,
+      id: 'memory-scope-demo',
+      name: '记忆作用域',
+      roles: [
+        {
+          id: 'reviewer',
+          prompt: '审查',
+          tools: ['memory_search', 'remember', 'read_file'],
+          permissions: 'auto',
+          memory: { scope: 'project', enabled: true },
+        },
+      ],
+      state: {
+        requirement: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+        review_result: {
+          reducer: { kind: 'replace' },
+          type: 'findings',
+          initial: { findings: [], summary: '' },
+        },
+      },
+      nodes: [
+        {
+          id: 'review',
+          type: 'agent',
+          role: 'reviewer',
+          task: '审查',
+          inputs: ['requirement'],
+          outputs: ['review_result'],
+          contract: 'review_result',
+          memory: { read: 'role', write: 'role', topK: 3 },
+        },
+      ],
+      edges: [],
+      entry: 'review',
+      limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 5, maxTotalTokens: 100_000 },
+      memory: { enabled: true, read: 'role', write: 'role', topK: 3 },
+    });
+  }
+
+  it('does not expose memory_search/remember when no project or session scope is bound', async () => {
+    const env = setupEnv();
+    const service = new RoleMemoryService({ rootDir: env.dir, owner: env.owner });
+    const model = new ScriptedChatModel([
+      { toolCalls: [{ id: 's1', name: 'memory_search', arguments: { query: '边界' } }] },
+      { toolCalls: [{ id: 'r1', name: 'read_file', arguments: { path: 'src/a.ts' } }] },
+      { content: fence({ findings: [], summary: '检查过代码' }) },
+    ]);
+    const core = createFakeCoreRuntime({ llm: model, appHome: env.dir });
+    const result = await runWorkflow({
+      spec: memoryScopeSpec(),
+      input: { requirement: '检查代码' },
+      owner: env.owner,
+      core,
+      runsRoot: env.runsRoot,
+      runId: 'r-20260101-a00b',
+      roleMemory: service,
+      toolOverrides: { read_file: async () => ({ ok: true, content: 'const a = 1;' }) },
+    });
+    expect(result.status).toBe('completed');
+    const log = result.workLogs.find((entry) => entry.nodeId === 'review')!;
+    expect(log.toolEvents[0]).toMatchObject({ name: 'memory_search', status: 'error' });
+    const messages = model.requests[1]!.map((message) => message.content).join('\n');
+    expect(messages).toContain('节点未注册工具 "memory_search"');
+    expect(messages).not.toContain('缺少角色记忆作用域');
+  });
+
+  it('exposes memory tools and accepts remember when a project scope is bound', async () => {
+    const env = setupEnv();
+    const service = new RoleMemoryService({ rootDir: env.dir, owner: env.owner });
+    const model = new ScriptedChatModel([
+      { toolCalls: [{ id: 's1', name: 'memory_search', arguments: { query: '边界' } }] },
+      {
+        toolCalls: [
+          {
+            id: 'r1',
+            name: 'remember',
+            arguments: {
+              key: 'add-check',
+              content: '实现加法后检查除零边界',
+              kind: 'semantic',
+              importance: 0.5,
+              evidence: [{ type: 'run', ref: 'r-20260101-a00c' }],
+            },
+          },
+        ],
+      },
+      { toolCalls: [{ id: 'r2', name: 'read_file', arguments: { path: 'src/a.ts' } }] },
+      { content: fence({ findings: [], summary: '检查过代码' }) },
+    ]);
+    const core = createFakeCoreRuntime({ llm: model, appHome: env.dir });
+    const result = await runWorkflow({
+      spec: memoryScopeSpec(),
+      input: { requirement: '检查代码' },
+      owner: env.owner,
+      core,
+      runsRoot: env.runsRoot,
+      runId: 'r-20260101-a00c',
+      roleMemory: service,
+      projectId: 'ws_test0001',
+      toolOverrides: { read_file: async () => ({ ok: true, content: 'const a = 1;' }) },
+    });
+    expect(result.status).toBe('completed');
+    const log = result.workLogs.find((entry) => entry.nodeId === 'review')!;
+    expect(log.toolEvents.map((event) => `${event.name}:${event.status}`)).toEqual([
+      'memory_search:ok',
+      'remember:ok',
+      'read_file:ok',
+    ]);
+    expect(
+      log.decisions.some(
+        (decision) => decision.kind === 'memory.remember' && decision.outcome === 'accepted',
+      ),
+    ).toBe(true);
+  });
+});
+
+describe('B-7: session blockingCount prefers plan child result', () => {
+  it('keeps plan child blockingCount when the child state has no review_result', async () => {
+    const env = setupEnv();
+    const model = new ScriptedChatModel([
+      {
+        content: fence({
+          intent: 'code',
+          reply: '按计划审查',
+          plan: {
+            kind: 'run_template',
+            template: 'single-review',
+            params: { requirement: '内联需求' },
+            rationale: '计划审查',
+          },
+        }),
+      },
+    ]);
+    const core: CoreRuntimePort = createFakeCoreRuntime({ llm: model, appHome: env.dir });
+    const service = new SessionService({
+      owner: env.owner,
+      core,
+      runsRoot: env.runsRoot,
+      sessionsRoot: env.sessionsRoot,
+      interactionMode: 'interactive',
+      approvalProvider: () => ({ decision: 'approve', reason: 'ok', actor: 'user' }),
+      executeChildRun: async (request) => ({
+        runId: request.runId ?? 'r-20260101-00ff',
+        status: 'completed',
+        state: { blockingCount: 2 },
+        specHash: 'sha256:planchild',
+      }),
+    });
+    const result = await service.runRound({
+      message: '按计划审查',
+      runId: 'r-20260101-a00d',
+    });
+    expect(result.run.status).toBe('completed');
+    expect(result.round.planStatus).toBe('executed');
+    expect(result.round.blockingCount).toBe(2);
+  });
+});
+
 describe('B-5: stale hard-crash locks recover by PID liveness', () => {
   it('stores owner pid/host and lets continue/resume take over a fresh dead-process lock', async () => {
     const env = setupEnv();
@@ -608,5 +770,115 @@ describe('B-9: subworkflow and plan child run crash recovery', () => {
       .get(parentRunId) as { count: number };
     expect(childCount.count).toBe(1);
     expect(model.callCount).toBe(3);
+  });
+
+  it('inherits parent requirement and round settings into plan child runs', async () => {
+    const env = setupEnv();
+    const model = new ScriptedChatModel([
+      {
+        content: fence({
+          kind: 'run_template',
+          template: 'single-review',
+          rationale: '继承输入',
+        }),
+      },
+    ]);
+    const core: CoreRuntimePort = createFakeCoreRuntime({ llm: model, appHome: env.dir });
+    const captured: Array<Record<string, unknown> | undefined> = [];
+    const result = await runWorkflow({
+      spec: planParentSpec(),
+      input: {
+        user_message: '按计划审查',
+        requirement: '父级需求文本',
+        maxIterations: 2,
+        roundsMode: 'exact',
+        severeOnly: true,
+      },
+      owner: env.owner,
+      core,
+      runsRoot: env.runsRoot,
+      runId: 'r-20260101-a00e',
+      interactionMode: 'interactive',
+      approvalProvider: () => ({ decision: 'approve', reason: 'ok', actor: 'user' }),
+      executeChildRun: async (request) => {
+        captured.push(request.input);
+        return {
+          runId: request.runId ?? 'r-20260101-00ef',
+          status: 'completed',
+          state: {},
+          specHash: 'sha256:planchild',
+        };
+      },
+    });
+    expect(result.status).toBe('completed');
+    expect(captured).toHaveLength(1);
+    expect(captured[0]).toMatchObject({
+      requirement: '父级需求文本',
+      maxIterations: 2,
+      roundsMode: 'exact',
+      severeOnly: true,
+    });
+  });
+
+  it('copies subworkflow version outputs into the parent run workspace', async () => {
+    const env = setupEnv();
+    const parentSpec = parseWorkflowSpec({
+      specVersion: 1,
+      id: 'parent-sub-version',
+      name: '父级子版本',
+      roles: [],
+      state: {
+        requirement: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+        code_v1: { reducer: { kind: 'replace' }, type: 'ref' },
+      },
+      nodes: [
+        {
+          id: 'sub',
+          type: 'subworkflow',
+          specRef: 'review-fix-loop',
+          inputs: ['requirement'],
+          outputs: ['code_v1'],
+        },
+      ],
+      edges: [],
+      entry: 'sub',
+      limits: {
+        maxNodeExecutions: 10,
+        maxSteps: 20,
+        maxToolRounds: 5,
+        maxTotalTokens: 100_000,
+        maxSubworkflowDepth: 2,
+      },
+    });
+    const model = new ScriptedChatModel([
+      {
+        toolCalls: [
+          {
+            id: 'w1',
+            name: 'write_file',
+            arguments: { path: 'src/child.ts', content: 'export const child = 1;\n' },
+          },
+        ],
+      },
+      { content: fence({ files: [{ path: 'src/child.ts' }], summary: '子实现' }) },
+      { toolCalls: [{ id: 'r1', name: 'read_file', arguments: { path: 'src/child.ts' } }] },
+      { content: fence({ findings: [], summary: '子审查通过' }) },
+    ]);
+    const core: CoreRuntimePort = createFakeCoreRuntime({ llm: model, appHome: env.dir });
+    const result = await runWorkflow({
+      spec: parentSpec,
+      input: { requirement: '写子文件' },
+      owner: env.owner,
+      core,
+      runsRoot: env.runsRoot,
+      runId: 'r-20260101-a00f',
+    });
+    expect(result.status).toBe('completed');
+    const ref = result.state.code_v1 as { kind: string; ref: string; sha256?: string };
+    expect(ref.kind).toBe('version');
+    expect(ref.ref).toBe('code_v1');
+    expect(ref.sha256).toBeTruthy();
+    const copied = path.join(env.runsRoot, 'r-20260101-a00f', 'workspace', ref.ref, 'src', 'child.ts');
+    expect(fs.readFileSync(copied, 'utf8')).toContain('export const child = 1;');
   });
 });
