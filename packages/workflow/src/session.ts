@@ -277,6 +277,8 @@ export interface RunRoundOptions {
   readonly severeOnly?: boolean;
   readonly roundsConfig?: RoundsConfig | unknown;
   readonly runId?: string;
+  /** Per-round cancellation signal (Web cancel); combined with the service-level signal. */
+  readonly signal?: AbortSignal;
 }
 
 export interface SessionRoundResult {
@@ -376,11 +378,11 @@ export class SessionService {
     const validated = SessionRecordSchema.parse(record);
     const dir = this.sessionDir(validated.id);
     fs.mkdirSync(dir, { recursive: true });
-    // Write projections first so a failed write never leaves SQLite claiming a
-    // newer session state than the readable session.json projection.
+    // SQLite is the commit authority; session.json/session.md are idempotent
+    // projections written afterwards (repaired on the next save if needed).
+    upsertSessionRow(this.owner, validated);
     writeJsonAtomic(this.sessionJsonPath(validated.id), validated);
     writeFileAtomic(path.join(dir, 'session.md'), this.renderSessionMarkdown(validated));
-    upsertSessionRow(this.owner, validated);
     return validated;
   }
 
@@ -618,6 +620,7 @@ export class SessionService {
     readonly modelRef?: string;
     readonly disableExec?: boolean;
     readonly projectId?: string;
+    readonly signal?: AbortSignal;
   }): RunWorkflowOptions {
     const options = this.options;
     const extra: Record<string, unknown> = {};
@@ -646,7 +649,13 @@ export class SessionService {
     if (options.resolveTemplate !== undefined) extra.resolveTemplate = options.resolveTemplate;
     if (options.executeChildRun !== undefined) extra.executeChildRun = options.executeChildRun;
     if (options.emitEvent !== undefined) extra.emitEvent = options.emitEvent;
-    if (options.signal !== undefined) extra.signal = options.signal;
+    if (input.signal !== undefined && options.signal !== undefined) {
+      extra.signal = AbortSignal.any([options.signal, input.signal]);
+    } else if (input.signal !== undefined) {
+      extra.signal = input.signal;
+    } else if (options.signal !== undefined) {
+      extra.signal = options.signal;
+    }
     return {
       owner: this.owner,
       core: this.core,
@@ -711,9 +720,19 @@ export class SessionService {
       }
       throw error;
     }
+    const heartbeat = setInterval(() => {
+      try {
+        locks.renew(lockKey, lockOwnerId);
+      } catch {
+        // Renewal failures are non-fatal; the lock is still released below.
+      }
+    }, 60_000);
+    const timer = heartbeat as { unref?: () => void };
+    timer.unref?.();
     try {
       return await this.runRoundLocked(options, cliRound);
     } finally {
+      clearInterval(heartbeat);
       locks.release(lockKey, lockOwnerId);
     }
   }
@@ -829,6 +848,7 @@ export class SessionService {
         ...(modelRef !== undefined ? { modelRef } : {}),
         ...(disableExec !== undefined ? { disableExec } : {}),
         ...(projectId !== undefined ? { projectId } : {}),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
       }),
     );
 

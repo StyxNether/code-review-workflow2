@@ -1,0 +1,452 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  SessionDetailResponseDto,
+  SessionMessageResponse,
+} from '@crw2/workflow/protocol';
+import { api, errorMessage, subscribeRunEvents } from '../api';
+import { StatusBadge } from '../components/StatusBadge';
+import { useApp } from '../App';
+
+type SessionRecord = SessionDetailResponseDto['session'];
+type SessionRound = SessionRecord['rounds'][number];
+
+/** Chat sessions: create/select, orchestrator rounds, live run progress, resume. */
+export function SessionsPage(): React.JSX.Element {
+  const { bootstrap, navigate, refreshBootstrap, refreshApprovals } = useApp();
+  const [sessions, setSessions] = useState<SessionRecord[]>(bootstrap.sessions);
+  const [selectedId, setSelectedId] = useState<string | null>(
+    bootstrap.sessions[0]?.id ?? null,
+  );
+  const [detail, setDetail] = useState<SessionDetailResponseDto | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+
+  // Create-session form state.
+  const [workspaceId, setWorkspaceId] = useState('');
+  const [maxIterations, setMaxIterations] = useState('');
+  const [roundsMode, setRoundsMode] = useState('up-to');
+  const [severeOnly, setSevereOnly] = useState(false);
+  const [modelRef, setModelRef] = useState('');
+  const [disableExec, setDisableExec] = useState(false);
+
+  // Message form state.
+  const [message, setMessage] = useState('');
+  const [round, setRound] = useState('');
+  const [sending, setSending] = useState(false);
+  const [tracked, setTracked] = useState<{ sessionId: string; runId: string } | null>(null);
+  const [liveEvent, setLiveEvent] = useState<string | null>(null);
+  const selectedIdRef = useRef<string | null>(selectedId);
+
+  const loadSessions = useCallback(async (): Promise<void> => {
+    try {
+      const data = await api<{ sessions: SessionRecord[] }>('/api/sessions');
+      setSessions(data.sessions);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  }, []);
+
+  const loadDetail = useCallback(async (sessionId: string): Promise<SessionDetailResponseDto | null> => {
+    try {
+      const data = await api<SessionDetailResponseDto>(`/api/sessions/${encodeURIComponent(sessionId)}`);
+      if (selectedIdRef.current !== sessionId) return null;
+      setDetail(data);
+      return data;
+    } catch (caught) {
+      if (selectedIdRef.current === sessionId) setError(errorMessage(caught));
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSessions();
+  }, [loadSessions]);
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+    setTracked((prev) => (prev !== null && prev.sessionId !== selectedId ? null : prev));
+    if (selectedId !== null) {
+      void loadDetail(selectedId);
+    } else {
+      setDetail(null);
+    }
+  }, [selectedId, loadDetail]);
+
+  const trackedForSelected = tracked !== null && tracked.sessionId === selectedId ? tracked : null;
+  const serverActiveRunId =
+    detail !== null && detail.session.id === selectedId ? detail.activeRunId : undefined;
+  const activeRunId = trackedForSelected?.runId ?? serverActiveRunId ?? null;
+
+  // Poll the session while the current round runs (driven by the server's
+  // activeRunId so a page refresh also shows/cancels an in-flight round).
+  useEffect(() => {
+    if (selectedId === null || activeRunId === null) {
+      setLiveEvent(null);
+      return;
+    }
+    const sessionId = selectedId;
+    const runId = activeRunId;
+    setLiveEvent((prev) => prev ?? 'run.started');
+    const unsubscribe = subscribeRunEvents(runId, {
+      onEvent: (event) => {
+        setLiveEvent(event.type);
+        if (event.type === 'approval.requested' || event.type === 'approval.resolved') {
+          void refreshApprovals();
+        }
+      },
+    });
+    let stopped = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stop = (): void => {
+      stopped = true;
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      unsubscribe();
+    };
+    const poll = async (): Promise<void> => {
+      try {
+        const data = await api<SessionDetailResponseDto>(
+          `/api/sessions/${encodeURIComponent(sessionId)}`,
+        );
+        if (stopped || selectedIdRef.current !== sessionId) return;
+        const hasRound = data.session.rounds.some((item) => item.runId === runId);
+        setDetail(data);
+        if (hasRound) {
+          stop();
+          setTracked(null);
+          setLiveEvent(null);
+          void loadSessions();
+          void refreshBootstrap();
+        } else if (data.activeRunId === undefined) {
+          stop();
+          setTracked(null);
+          setLiveEvent(null);
+          setNotice(`本轮运行未生成轮次记录（run ${runId}），请查看运行日志或重试`);
+          void loadSessions();
+        }
+      } catch {
+        // Transient poll failures retry on the next tick.
+      }
+    };
+    timer = setInterval(() => {
+      if (!stopped) void poll();
+    }, 400);
+    return () => {
+      stop();
+    };
+  }, [selectedId, activeRunId, loadSessions, refreshBootstrap, refreshApprovals]);
+
+  const createSession = async (event: React.FormEvent): Promise<void> => {
+    event.preventDefault();
+    setError(null);
+    setNotice(null);
+    setCreating(true);
+    try {
+      const body: Record<string, unknown> = {
+        roundsMode,
+        severeOnly,
+        disableExec,
+      };
+      if (workspaceId !== '') body.workspaceId = workspaceId;
+      if (maxIterations.trim().length > 0) body.maxIterations = Number(maxIterations);
+      if (modelRef.trim().length > 0) body.modelRef = modelRef.trim();
+      const created = await api<SessionDetailResponseDto>('/api/sessions', { method: 'POST', body });
+      setDetail(created);
+      setSelectedId(created.session.id);
+      await loadSessions();
+      await refreshBootstrap();
+      setNotice(`会话 ${created.session.id} 已创建`);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const sendMessage = async (event: React.FormEvent): Promise<void> => {
+    event.preventDefault();
+    if (selectedId === null || message.trim().length === 0) return;
+    setError(null);
+    setNotice(null);
+    setSending(true);
+    try {
+      const body: Record<string, unknown> = { message: message.trim() };
+      if (round.trim().length > 0) body.round = Number(round);
+      const response = await api<SessionMessageResponse>(
+        `/api/sessions/${encodeURIComponent(selectedId)}/messages`,
+        { method: 'POST', body },
+      );
+      setMessage('');
+      setRound('');
+      setNotice(`第 ${response.roundNo} 轮已开始（run ${response.runId}）`);
+      setTracked({ sessionId: selectedId, runId: response.runId });
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const resumeSession = async (): Promise<void> => {
+    if (selectedId === null) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const fresh = await api<SessionDetailResponseDto>(
+        `/api/sessions/${encodeURIComponent(selectedId)}/resume`,
+        { method: 'POST', body: {} },
+      );
+      setDetail(fresh);
+      const latest = fresh.session.latestVersion;
+      setNotice(
+        `会话已恢复：轮次 ${String(fresh.session.rounds.length)}，最新版本 ${latest?.versionName ?? '无'}，设置已恢复`,
+      );
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  };
+
+  const cancelRound = async (): Promise<void> => {
+    if (selectedId === null) return;
+    setError(null);
+    try {
+      await api<{ cancelled: boolean; status?: string }>(
+        `/api/sessions/${encodeURIComponent(selectedId)}/cancel`,
+        { method: 'POST', body: {} },
+      );
+      setNotice('已请求取消当前轮次');
+      await loadDetail(selectedId);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  };
+
+  const renderRound = (item: SessionRound): React.JSX.Element => (
+    <div key={item.runId} className="round-card" data-testid="session-round" data-run-id={item.runId}>
+      <div className="round-head">
+        <strong>第 {item.roundNo} 轮</strong>
+        <StatusBadge status={item.status} />
+        <span className="badge">{item.intent}</span>
+        <span className="muted small">{item.runId}</span>
+        <a
+          href={`/runs/${item.runId}`}
+          onClick={(event) => {
+            event.preventDefault();
+            navigate(`/runs/${encodeURIComponent(item.runId)}`);
+          }}
+        >
+          查看运行详情
+        </a>
+      </div>
+      <div className="bubble bubble-user">
+        <span className="bubble-label">用户</span>
+        <p>{item.message}</p>
+      </div>
+      <div className="bubble bubble-assistant" data-testid="session-reply">
+        <span className="bubble-label">orchestrator</span>
+        <p>{item.reply}</p>
+      </div>
+      <div className="round-meta muted small">
+        工作流：{item.selectedWorkflow}（{item.selectionReason}） · 轮次 {item.maxIterations}/{item.roundsMode}
+        {item.roundsSource !== undefined ? `（来源 ${item.roundsSource}）` : ''}
+        {item.roundsModeSource !== undefined ? `（模式来源 ${item.roundsModeSource}）` : ''}
+        {item.clampedFrom !== undefined ? ` · 消息轮次由 ${item.clampedFrom} 夹取` : ''}
+        {item.baseVersion !== undefined ? ` · 起点 ${item.baseVersion}` : ''}
+        {item.latestVersion !== undefined ? ` → 终点 ${item.latestVersion}` : ''}
+        {item.blockingCount !== undefined ? ` · 阻塞 ${item.blockingCount}` : ''}
+        {item.planKind !== undefined ? ` · 计划 ${item.planKind}/${item.planStatus ?? ''}` : ''}
+        {item.degraded === true ? ` · 已降级：${item.degradationReason ?? ''}` : ''}
+        {item.error !== undefined ? ` · 错误：${item.error}` : ''}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="page page-wide" data-testid="sessions-page">
+      <h1>会话</h1>
+      {error !== null && (
+        <div className="notice notice-error" role="alert" data-testid="sessions-error">
+          {error}
+        </div>
+      )}
+      {notice !== null && (
+        <div className="notice notice-ok" data-testid="sessions-notice">
+          {notice}
+        </div>
+      )}
+      <div className="two-col">
+        <div className="col">
+          <form className="card form-grid" onSubmit={(event) => void createSession(event)} data-testid="create-session-form">
+            <h2>新建会话</h2>
+            <label className="field">
+              <span>工作区（项目记忆隔离，可选）</span>
+              <select value={workspaceId} onChange={(event) => setWorkspaceId(event.target.value)}>
+                <option value="">不绑定工作区</option>
+                {bootstrap.workspaces.map((workspace) => (
+                  <option key={workspace.id} value={workspace.id}>
+                    {workspace.name}（{workspace.id}）
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="form-row">
+              <label className="field">
+                <span>初始轮次（0–20）</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={20}
+                  value={maxIterations}
+                  onChange={(event) => setMaxIterations(event.target.value)}
+                  placeholder="默认"
+                />
+              </label>
+              <label className="field">
+                <span>轮次模式</span>
+                <select value={roundsMode} onChange={(event) => setRoundsMode(event.target.value)}>
+                  <option value="up-to">up-to</option>
+                  <option value="exact">exact</option>
+                </select>
+              </label>
+            </div>
+            <label className="field">
+              <span>模型（可选）</span>
+              <input value={modelRef} onChange={(event) => setModelRef(event.target.value)} placeholder="留空使用默认" />
+            </label>
+            <label className="checkbox-row">
+              <input type="checkbox" checked={severeOnly} onChange={(event) => setSevereOnly(event.target.checked)} />
+              <span>仅严重阻塞</span>
+            </label>
+            <label className="checkbox-row">
+              <input type="checkbox" checked={disableExec} onChange={(event) => setDisableExec(event.target.checked)} />
+              <span>禁用命令执行</span>
+            </label>
+            <div className="form-actions">
+              <button type="submit" className="btn btn-primary" data-testid="create-session-btn" disabled={creating}>
+                {creating ? '创建中…' : '新建会话'}
+              </button>
+            </div>
+          </form>
+
+          <div className="card">
+            <h2>会话列表</h2>
+            {sessions.length === 0 ? (
+              <p className="muted">暂无会话</p>
+            ) : (
+              <ul className="plain-list" data-testid="session-list">
+                {sessions.map((session) => (
+                  <li key={session.id}>
+                    <button
+                      type="button"
+                      className={`list-item ${session.id === selectedId ? 'list-item-active' : ''}`}
+                      data-testid="session-item"
+                      data-session-id={session.id}
+                      onClick={() => setSelectedId(session.id)}
+                    >
+                      <span>{session.id}</span>
+                      <span className="muted small">
+                        {session.rounds.length} 轮 · 更新 {session.updatedAt.slice(0, 19).replace('T', ' ')}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+
+        <div className="col col-grow">
+          {detail === null ? (
+            <div className="card">
+              <p className="muted">选择或新建一个会话开始编排对话。</p>
+            </div>
+          ) : (
+            <div className="card" data-testid="session-detail">
+              <div className="list-toolbar">
+                <div>
+                  <h2>会话 {detail.session.id}</h2>
+                  <div className="muted small">
+                    状态 {detail.session.status} · 轮次 {detail.session.rounds.length}
+                    {detail.session.latestVersion !== undefined
+                      ? ` · 最新版本 ${detail.session.latestVersion.versionName}`
+                      : ''}
+                    {detail.session.totalUsage !== undefined
+                      ? ` · 累计调用 ${String(detail.session.totalUsage.calls ?? 0)} 次`
+                      : ''}
+                  </div>
+                </div>
+                <div className="inline-form">
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    data-testid="session-resume-btn"
+                    onClick={() => void resumeSession()}
+                  >
+                    恢复会话
+                  </button>
+                  {activeRunId !== null && (
+                    <button type="button" className="btn btn-small btn-danger" onClick={() => void cancelRound()}>
+                      取消当前轮
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {activeRunId !== null && (
+                <div className="notice" data-testid="session-live-status">
+                  运行中：{activeRunId} · 最新事件 {liveEvent ?? '—'}
+                </div>
+              )}
+
+              <div className="rounds" data-testid="session-rounds">
+                {detail.session.rounds.length === 0 ? (
+                  <p className="muted">还没有轮次，发送消息开始编排。</p>
+                ) : (
+                  detail.session.rounds.map(renderRound)
+                )}
+              </div>
+
+              <form className="message-form" onSubmit={(event) => void sendMessage(event)}>
+                <label className="field field-grow">
+                  <span>消息</span>
+                  <textarea
+                    data-testid="session-message-input"
+                    rows={3}
+                    value={message}
+                    onChange={(event) => setMessage(event.target.value)}
+                    placeholder="描述你的需求，orchestrator 将路由到 code / review / review_fix / ask 或受限计划"
+                  />
+                </label>
+                <div className="message-controls">
+                  <label className="field">
+                    <span>CLI 轮次（0–10，可选）</span>
+                    <input
+                      data-testid="session-round-input"
+                      type="number"
+                      min={0}
+                      max={10}
+                      value={round}
+                      onChange={(event) => setRound(event.target.value)}
+                      placeholder="默认"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    data-testid="session-send-btn"
+                    disabled={sending || message.trim().length === 0 || activeRunId !== null}
+                  >
+                    {sending ? '发送中…' : '发送'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -19,3 +19,10 @@ export interface WorkflowValidationIssueDto {
 }
 
 export * from './dto.js';
+export * from './api-dto.js';
+export type {
+  EffectiveSettings,
+  H2PermissionMode,
+  LegacyImportResult,
+  SettingsSnapshot,
+} from './settings.js';

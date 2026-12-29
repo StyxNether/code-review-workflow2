@@ -34,7 +34,7 @@ const allowedInternalDependencies: Record<WorkspacePackageName, readonly Workspa
   '@cra2/core': ['@cra2/protocol'],
   '@crw2/workflow': ['@cra2/core', '@cra2/protocol'],
   '@crw2/server': ['@crw2/workflow'],
-  '@crw2/web': [],
+  '@crw2/web': ['@crw2/workflow'],
   '@crw2/cli': ['@crw2/server', '@crw2/workflow'],
 };
 
@@ -203,14 +203,19 @@ describe('workspace dependency direction', () => {
     }
   });
 
-  it('server never imports web or cli, and web stays dependency-free at M0', () => {
+  it('server never imports web or cli, and web only consumes the workflow protocol DTOs', () => {
     const serverImports = new Set(collectInternalImports('@crw2/server').map((e) => e.target));
     expect([...serverImports].sort()).toEqual(['@crw2/workflow']);
 
     const webImports = collectInternalImports('@crw2/web');
-    expect(webImports).toEqual([]);
-    expect(readManifest('@crw2/web').dependencies ?? {}).toEqual({});
-    expect(declaredInternalDependencies('@crw2/web')).toEqual([]);
+    for (const entry of webImports) {
+      expect(entry.target, `${entry.file} imports ${entry.specifier}`).toBe('@crw2/workflow');
+      expect(
+        entry.specifier === '@crw2/workflow/protocol' || entry.specifier === '@crw2/workflow',
+        `${entry.file} must import protocol DTOs only (got ${entry.specifier})`,
+      ).toBe(true);
+    }
+    expect(declaredInternalDependencies('@crw2/web')).toEqual(['@crw2/workflow']);
   });
 
   it('cli does not import vendored packages directly', () => {

@@ -164,6 +164,27 @@ const defaultApprovalProvider: UserApprovalProvider = () => ({
   actor: 'system',
 });
 
+/**
+ * Keeps an exclusive run lock fresh during long executions so a healthy run is
+ * never mistaken for a stale (>30 min heartbeat) lock and preempted.
+ */
+function startLockHeartbeat(
+  locks: RunLockService,
+  runId: string,
+  lockOwnerId: string,
+): ReturnType<typeof setInterval> {
+  const timer = setInterval(() => {
+    try {
+      locks.renew(runId, lockOwnerId);
+    } catch {
+      // Renewal failures are surfaced when the lock is next needed/released.
+    }
+  }, 60_000);
+  const handle = timer as { unref?: () => void };
+  handle.unref?.();
+  return timer;
+}
+
 export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBundle {
   const now = options.now ?? (() => new Date());
   const contextStore = new SqliteNodeContextStore(options.owner);
@@ -567,6 +588,7 @@ function finalizeRun(input: {
   readonly planRecordId?: string;
   readonly depth?: number;
   readonly interactionMode?: 'interactive' | 'non_interactive';
+  readonly disableExec?: boolean;
   readonly spec: WorkflowSpec;
   readonly specHash: string;
   readonly kind: string;
@@ -613,6 +635,7 @@ function finalizeRun(input: {
     ...(input.planRecordId !== undefined ? { planRecordId: input.planRecordId } : {}),
     ...(input.depth !== undefined ? { depth: input.depth } : {}),
     ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
+    ...(input.disableExec !== undefined ? { disableExec: input.disableExec } : {}),
     status: input.status,
     specId: input.spec.id,
     ...(input.specRevision !== undefined ? { specRevision: input.specRevision } : {}),
@@ -749,6 +772,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<RunWorkf
     options.lockOwnerId ?? `engine-${process.pid}-${randomBytes(4).toString('hex')}`;
   const locks = new RunLockService(options.owner, now);
   locks.acquire(runId, lockOwnerId);
+  const lockHeartbeat = startLockHeartbeat(locks, runId, lockOwnerId);
   try {
     const initialRecord = createRunRecord({
       id: runId,
@@ -759,6 +783,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<RunWorkf
       ...(options.planRecordId !== undefined ? { planRecordId: options.planRecordId } : {}),
       ...(options.depth !== undefined ? { depth: options.depth } : {}),
       ...(options.interactionMode !== undefined ? { interactionMode: options.interactionMode } : {}),
+      ...(options.disableExec !== undefined ? { disableExec: options.disableExec } : {}),
       status: 'running',
       specId: spec.id,
       ...(options.specRevision !== undefined ? { specRevision: options.specRevision } : {}),
@@ -876,6 +901,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<RunWorkf
       ...(options.planRecordId !== undefined ? { planRecordId: options.planRecordId } : {}),
       ...(options.depth !== undefined ? { depth: options.depth } : {}),
       ...(options.interactionMode !== undefined ? { interactionMode: options.interactionMode } : {}),
+      ...(options.disableExec !== undefined ? { disableExec: options.disableExec } : {}),
       spec,
       specHash,
       kind,
@@ -891,6 +917,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<RunWorkf
     });
     return result;
   } finally {
+    clearInterval(lockHeartbeat);
     locks.release(runId, lockOwnerId);
   }
 }
@@ -943,6 +970,8 @@ export async function resumeWorkflow(options: ResumeWorkflowOptions): Promise<Ru
   const lockOwnerId =
     options.lockOwnerId ?? `resume-${process.pid}-${randomBytes(4).toString('hex')}`;
   locks.acquire(options.runId, lockOwnerId);
+  const lockHeartbeat = startLockHeartbeat(locks, options.runId, lockOwnerId);
+  const effectiveDisableExec = options.disableExec ?? record.disableExec ?? false;
   try {
     appendRunEvent(options.owner, {
       runDir,
@@ -953,6 +982,7 @@ export async function resumeWorkflow(options: ResumeWorkflowOptions): Promise<Ru
     });
     const hostBundle = createWorkflowHost({
       ...options,
+      disableExec: effectiveDisableExec,
       spec,
       specHash,
       runId: options.runId,
@@ -1055,6 +1085,7 @@ export async function resumeWorkflow(options: ResumeWorkflowOptions): Promise<Ru
         : options.interactionMode !== undefined
           ? { interactionMode: options.interactionMode }
           : {}),
+      disableExec: effectiveDisableExec,
       spec,
       specHash,
       kind: record.kind,
@@ -1069,6 +1100,7 @@ export async function resumeWorkflow(options: ResumeWorkflowOptions): Promise<Ru
       now,
     });
   } finally {
+    clearInterval(lockHeartbeat);
     locks.release(options.runId, lockOwnerId);
   }
 }
@@ -1316,11 +1348,14 @@ export async function continueWorkflow(
     }
     throw error;
   }
+  const lockHeartbeat = startLockHeartbeat(locks, options.runId, lockOwnerId);
+  const effectiveDisableExec = options.disableExec ?? record.disableExec ?? false;
   try {
     const effectiveInteractionMode =
       record.interactionMode ?? options.interactionMode ?? 'non_interactive';
     const hostBundle = createWorkflowHost({
       ...options,
+      disableExec: effectiveDisableExec,
       spec,
       specHash,
       runId: options.runId,
@@ -1382,6 +1417,7 @@ export async function continueWorkflow(
         ...(record.planRecordId !== undefined ? { planRecordId: record.planRecordId } : {}),
         ...(record.depth !== undefined ? { depth: record.depth } : {}),
         interactionMode: effectiveInteractionMode,
+        disableExec: effectiveDisableExec,
         spec,
         specHash,
         kind: record.kind,
@@ -1440,6 +1476,7 @@ export async function continueWorkflow(
       ...(record.planRecordId !== undefined ? { planRecordId: record.planRecordId } : {}),
       ...(record.depth !== undefined ? { depth: record.depth } : {}),
       interactionMode: effectiveInteractionMode,
+      disableExec: effectiveDisableExec,
       spec,
       specHash,
       kind: record.kind,
@@ -1459,6 +1496,7 @@ export async function continueWorkflow(
       interrupted: outcome.status === 'interrupted',
     };
   } finally {
+    clearInterval(lockHeartbeat);
     locks.release(options.runId, lockOwnerId);
   }
 }

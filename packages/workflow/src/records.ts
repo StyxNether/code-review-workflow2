@@ -286,6 +286,7 @@ export const RunRecordSchema = z.strictObject({
   planRecordId: z.string().min(1).optional(),
   depth: z.number().int().min(0).optional(),
   interactionMode: z.enum(['interactive', 'non_interactive']).optional(),
+  disableExec: z.boolean().optional(),
   status: z.enum(RUN_STATUSES),
   specId: z.string().min(1),
   specRevision: z.string().min(1).optional(),
@@ -357,6 +358,7 @@ export interface CreateRunRecordInput {
   readonly planRecordId?: string;
   readonly depth?: number;
   readonly interactionMode?: 'interactive' | 'non_interactive';
+  readonly disableExec?: boolean;
   readonly status?: RunRecord['status'];
   readonly specId: string;
   readonly specRevision?: string;
@@ -391,6 +393,7 @@ export function createRunRecord(input: CreateRunRecordInput): RunRecord {
     'planRecordId',
     'depth',
     'interactionMode',
+    'disableExec',
     'specRevision',
     'modelRef',
     'finishedAt',
@@ -1235,17 +1238,67 @@ export function appendRunEvent(
   });
   const entry: RunLogEntry = { seq, ts, type, data };
   appendRunLogEntry(input.runDir, entry);
+  notifyRunEventListeners({
+    runId,
+    ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+    seq,
+    type,
+    data,
+    ts,
+  });
   return entry;
 }
 
-/** Lists persisted run events for a run ordered by seq. */
-export function listRunEventsForRun(owner: SqliteConnectionOwner, runId: string): RunEventRow[] {
+/** Persisted run event delivered to in-process listeners (server SSE bridge). */
+export interface PersistedRunEvent {
+  readonly runId: string;
+  readonly sessionId?: string;
+  readonly seq: number;
+  readonly type: WorkflowEventType;
+  readonly data: unknown;
+  readonly ts: string;
+}
+
+export type RunEventListener = (event: PersistedRunEvent) => void;
+
+const runEventListeners = new Set<RunEventListener>();
+
+/**
+ * Subscribes to persisted run events after the SQLite authority and `log.jsonl`
+ * projection have both been written. Returns an unsubscribe function.
+ */
+export function subscribeRunEvents(listener: RunEventListener): () => void {
+  runEventListeners.add(listener);
+  return () => {
+    runEventListeners.delete(listener);
+  };
+}
+
+function notifyRunEventListeners(event: PersistedRunEvent): void {
+  for (const listener of [...runEventListeners]) {
+    try {
+      listener(event);
+    } catch {
+      // A broken subscriber must never disrupt event persistence.
+    }
+  }
+}
+
+/** Lists persisted run events for a run ordered by seq (optionally after a cursor). */
+export function listRunEventsForRun(
+  owner: SqliteConnectionOwner,
+  runId: string,
+  options: { readonly afterSeq?: number; readonly limit?: number } = {},
+): RunEventRow[] {
+  const afterSeq = options.afterSeq ?? -1;
+  const limitClause =
+    options.limit !== undefined ? ` LIMIT ${Math.max(0, Math.floor(options.limit))}` : '';
   const rows = owner
     .prepare(
       `SELECT run_id, seq, type, data_json, created_at FROM run_events
-       WHERE run_id = ? ORDER BY seq ASC`,
+       WHERE run_id = ? AND seq > ? ORDER BY seq ASC${limitClause}`,
     )
-    .all(runId) as Array<{
+    .all(runId, afterSeq) as Array<{
     run_id: string;
     seq: number;
     type: string;

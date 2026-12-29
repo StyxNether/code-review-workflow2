@@ -1,4 +1,36 @@
 {
-  "extends": "../../tsconfig.dev.json",
-  "include": ["src/**/*.ts", "test/**/*.ts"]
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": [
+      "ES2024",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "jsx": "react-jsx",
+    "noEmit": true,
+    "types": [
+      "vite/client"
+    ],
+    "paths": {
+      "@crw2/workflow/protocol": [
+        "../../packages/workflow/src/protocol.ts"
+      ],
+      "@crw2/workflow": [
+        "../../packages/workflow/src/index.ts"
+      ],
+      "@cra2/protocol": [
+        "../../vendor/agent-protocol/src/index.ts"
+      ],
+      "@cra2/core": [
+        "../../vendor/agent-core/src/index.ts"
+      ]
+    }
+  },
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "test/**/*.ts"
+  ]
 }

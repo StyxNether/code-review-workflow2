@@ -1,7 +1,19 @@
 import { z } from 'zod';
 import { IsoDateTimeSchema } from '@cra2/protocol';
-import { RUN_STATUSES } from './state.js';
-import { RUN_ID_PATTERN, SESSION_ID_PATTERN } from './records.js';
+
+// Kept local so the browser-facing protocol module stays free of Node-only
+// imports (records/sqlite/fs). Values mirror state.ts and records.ts.
+const RUN_ID_PATTERN = /^r-\d{8}-[a-f0-9]{4}$/;
+const SESSION_ID_PATTERN = /^s-\d{8}-[a-f0-9]{4}$/;
+const RUN_STATUSES = [
+  'queued',
+  'running',
+  'cancelled',
+  'failed',
+  'budget_exhausted',
+  'interrupted',
+  'completed',
+] as const;
 
 /**
  * Versioned protocol DTOs shared by server/web/cli. Only schemas and types —
@@ -151,18 +163,25 @@ export interface ReplayCursor {
 /** Parses a Last-Event-ID header value into a sequence number (+ optional scope). */
 export function parseLastEventId(value: string): { after: number; scopeId?: string } {
   const trimmed = value.trim();
+  const toSafeSeq = (part: string): number => {
+    const parsed = Number(part);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      throw new Error(`无效的 Last-Event-ID：${JSON.stringify(value)}`);
+    }
+    return parsed;
+  };
   if (!/^\d+$/.test(trimmed)) {
     const separator = trimmed.lastIndexOf(':');
     if (separator > 0) {
       const scopeId = trimmed.slice(0, separator);
       const seqPart = trimmed.slice(separator + 1);
       if (/^\d+$/.test(seqPart)) {
-        return { after: Number(seqPart), scopeId };
+        return { after: toSafeSeq(seqPart), scopeId };
       }
     }
     throw new Error(`无效的 Last-Event-ID：${JSON.stringify(value)}`);
   }
-  return { after: Number(trimmed) };
+  return { after: toSafeSeq(trimmed) };
 }
 
 /**

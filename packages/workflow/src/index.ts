@@ -30,6 +30,8 @@ export * from './exit-codes.js';
 export * from './json-patch.js';
 export * from './spec-patches.js';
 export * from './session.js';
+export * from './settings.js';
+export * from './api-dto.js';
 export * from './protocol.js';
 
 export type WorkflowEventEnvelope = EventEnvelope<unknown>;

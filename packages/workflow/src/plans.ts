@@ -1101,7 +1101,11 @@ export async function executePlan(
   const childRunId = generateRunId(new Date(record.createdAt), childSeed);
   updatePlanRecord(host.owner, record.id, {
     status: 'approved',
-    decision: { decision: 'approve', reason: decision.reason, actor: decision.actor },
+    decision: {
+      decision: 'approve',
+      ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
+      actor: decision.actor,
+    },
     childRunId,
   });
   if (existingRecord === undefined || existingRecord.status === 'proposed') {
@@ -1114,7 +1118,11 @@ export async function executePlan(
       parentRunId: host.runId,
       parentSpecHash: host.parentSpecHash,
       depth: host.depth + 1,
-      decision: { decision: 'approve', reason: decision.reason, actor: decision.actor },
+      decision: {
+        decision: 'approve',
+        ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
+        actor: decision.actor,
+      },
     });
   }
   const childBudget = new CappedBudget(host.budget, effectiveBudget);
@@ -1145,7 +1153,11 @@ export async function executePlan(
         specHash: materialized.specHash,
         childRunId: childResult.runId,
         childResult,
-        decision: { decision: 'approve', reason: decision.reason, actor: decision.actor },
+        decision: {
+          decision: 'approve',
+          ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
+          actor: decision.actor,
+        },
         mermaid: materialized.mermaid,
       };
     }
@@ -1172,7 +1184,11 @@ export async function executePlan(
       childRunId: childResult.runId,
       childResult,
       reason,
-      decision: { decision: 'approve', reason: decision.reason, actor: decision.actor },
+      decision: {
+        decision: 'approve',
+        ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
+        actor: decision.actor,
+      },
       mermaid: materialized.mermaid,
       reply: planFallbackReply(reason),
     };
