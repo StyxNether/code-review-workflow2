@@ -960,11 +960,28 @@ export class VersionStore {
         `源版本不存在：${input.sourceVersion}（${resolvedSourceRunDir}）`,
       );
     }
-    const manifest = computeManifestFromEntries(
-      input.targetName,
-      [...source.files.entries()].map(([filePath, content]) => ({ path: filePath, content })),
-      this.limits,
-    );
+    const entries = [...source.files.entries()].map(([filePath, content]) => ({
+      path: filePath,
+      content,
+    }));
+    return this.seedVersionFromEntries({
+      targetName: input.targetName,
+      entries,
+      idempotencyKey: `${resolvedSourceRunDir}|${input.sourceVersion}|${input.targetName}`,
+    });
+  }
+
+  /**
+   * Seeds a version from in-memory files (CLI `-f` / session initial code).
+   * Idempotent when the target already exists with the same fingerprint.
+   */
+  seedVersionFromEntries(input: {
+    readonly targetName: string;
+    readonly entries: ReadonlyArray<{ readonly path: string; readonly content: Buffer }>;
+    readonly idempotencyKey?: string;
+  }): VersionRow {
+    assertVersionName(input.targetName);
+    const manifest = computeManifestFromEntries(input.targetName, input.entries, this.limits);
     const existingRow = this.getVersionRow(input.targetName);
     if (fs.existsSync(this.versionDir(input.targetName))) {
       const existing = this.readVersion(input.targetName);
@@ -974,7 +991,15 @@ export class VersionStore {
           `目标版本已存在且内容不同：${input.targetName}`,
         );
       }
-      if (existingRow !== undefined) return existingRow;
+      if (existingRow !== undefined) {
+        if (existingRow.fingerprint !== manifest.fingerprint) {
+          throw new StagingError(
+            'version_conflict',
+            `目标版本索引指纹与目录不一致：${input.targetName}`,
+          );
+        }
+        return existingRow;
+      }
       const match = /^code_v(\d+)$/.exec(input.targetName);
       return this.insertVersionRow({
         versionName: input.targetName,
@@ -994,10 +1019,15 @@ export class VersionStore {
         `目标版本索引已存在但目录缺失：${input.targetName}`,
       );
     }
+    const contentByPath = new Map<string, Buffer>();
+    for (const entry of input.entries) {
+      contentByPath.set(normalizeVersionPath(entry.path), entry.content);
+    }
     const finalDir = this.versionDir(input.targetName);
+    const sourceKey = `${input.idempotencyKey ?? input.entries.map((entry) => entry.path).join(',')}|${manifest.fingerprint}`;
     const tmpDir = path.join(
       this.workspaceDir,
-      `${input.targetName}.tmp-seed-${sha256Hex(`${input.sourceRunDir}|${input.sourceVersion}|${input.targetName}`).slice(0, 8)}`,
+      `${input.targetName}.tmp-seed-${sha256Hex(sourceKey).slice(0, 8)}`,
     );
     if (fs.existsSync(tmpDir)) {
       withFsRetrySync(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
@@ -1005,8 +1035,10 @@ export class VersionStore {
     let renamed = false;
     try {
       fs.mkdirSync(tmpDir, { recursive: true });
-      for (const [filePath, content] of source.files) {
-        const target = path.join(tmpDir, ...filePath.split('/'));
+      for (const file of manifest.files) {
+        const content = contentByPath.get(file.path);
+        if (content === undefined) continue;
+        const target = path.join(tmpDir, ...file.path.split('/'));
         fs.mkdirSync(path.dirname(target), { recursive: true });
         writeFileWithRetry(target, content);
       }

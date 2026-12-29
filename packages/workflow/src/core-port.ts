@@ -1,11 +1,5 @@
 import { type CallUsage, type UsageSummary } from '@cra2/protocol';
-import {
-  canonicalMessageRecord,
-  computeRequestPrefixFingerprint,
-  computeRolePrefixFingerprint,
-  computeSystemPromptPrefixFingerprint,
-  hashHistoryMessages,
-} from './fingerprints.js';
+import { checkPortPermission, createPortContextBuilder } from './port-context.js';
 
 /**
  * CoreRuntimePort v1 (Design §9.1/§19): the only boundary through which the
@@ -74,6 +68,12 @@ export type ChatStreamEvent =
 
 export interface ChatModelInvokeOptions {
   readonly signal?: AbortSignal;
+  readonly tools?: readonly {
+    readonly name: string;
+    readonly description: string;
+    readonly parameters: Record<string, unknown>;
+  }[];
+  readonly toolChoice?: 'auto' | 'none' | 'required';
 }
 
 export interface ChatModelPort {
@@ -348,10 +348,18 @@ export class CoreUnavailableError extends Error {
   }
 }
 
+const REAL_CORE_REQUIRED_EXPORTS = [
+  'createConfigService',
+  'createModel',
+  'probe',
+  'createTaskRuntime',
+  'createWorkspace',
+] as const;
+
 /**
- * Checks whether the vendored `@cra2/core` currently exposes the v1 runtime
- * (H1 delivers `createCore`/`TaskRuntime` in its later milestones). Used by
- * cross-repo contract tests to switch between fake and real core.
+ * Checks whether the vendored `@cra2/core` exposes the building blocks needed
+ * to assemble the v1 runtime (H1 M2–M5). Used by cross-repo contract tests to
+ * switch between the fake port and the real core.
  */
 export async function probeRealCore(): Promise<{
   readonly available: boolean;
@@ -361,15 +369,11 @@ export async function probeRealCore(): Promise<{
   try {
     const mod = (await import('@cra2/core')) as Record<string, unknown>;
     const exports = Object.keys(mod).sort();
-    const createCore = mod.createCore;
-    const version = mod.CORE_API_VERSION;
-    if (typeof createCore !== 'function') {
-      return { available: false, reason: '@cra2/core 未导出 createCore（H1 TaskRuntime 尚未交付）', exports };
-    }
-    if (version !== CORE_PORT_API_VERSION) {
+    const missing = REAL_CORE_REQUIRED_EXPORTS.filter((name) => typeof mod[name] !== 'function');
+    if (missing.length > 0) {
       return {
         available: false,
-        reason: `@cra2/core CORE_API_VERSION=${String(version)} 与端口 v${CORE_PORT_API_VERSION} 不兼容`,
+        reason: `@cra2/core 缺少真实 core 入口（createCore/createConfigService/createTaskRuntime 等）：${missing.join(', ')}；请先同步 H1 里程碑并重跑契约测试`,
         exports,
       };
     }
@@ -384,23 +388,18 @@ export async function probeRealCore(): Promise<{
 }
 
 /**
- * Binds the real vendored core through the port. Throws CoreUnavailableError
- * with an actionable message when the synchronized H1 build lacks the runtime.
+ * Builds the CoreRuntimePort over the vendored real core (H1 M5): config,
+ * LLM, canonical H2 context/permission semantics and an adapted TaskRuntime
+ * that plugs H2 tools/permissions/approvals into H1's agent loop without
+ * touching H1's storage database (H2 keeps its own SQLite authority).
  */
 export async function createCoreRuntimePort(options: CoreOptions): Promise<CoreRuntimePort> {
-  const mod = (await import('@cra2/core')) as Record<string, unknown>;
-  const version = mod.CORE_API_VERSION;
-  if (version !== CORE_PORT_API_VERSION) {
-    throw new CoreUnavailableError(
-      `@cra2/core 未提供兼容的 CoreRuntimePort v${CORE_PORT_API_VERSION}（当前 CORE_API_VERSION=${String(version)}）；请先同步 H1 里程碑并重跑契约测试`,
-    );
+  const probe = await probeRealCore();
+  if (!probe.available) {
+    throw new CoreUnavailableError(probe.reason ?? '@cra2/core 真实 core 不可用');
   }
-  const createCore = mod.createCore as ((input: CoreOptions) => Promise<CoreRuntime>) | undefined;
-  if (typeof createCore !== 'function') {
-    throw new CoreUnavailableError('@cra2/core 未导出 createCore');
-  }
-  const core = await createCore(options);
-  return adaptCoreRuntime(core);
+  const { createRealCoreRuntimePort } = await import('./real-core-adapter.js');
+  return createRealCoreRuntimePort(options);
 }
 
 /** Validates the structural surface of a real core runtime and returns it as a port. */
@@ -647,91 +646,8 @@ export class ScriptedChatModel implements ChatModelPort {
   }
 }
 
-function canonicalToolInputs(tools: readonly ToolDefinition[]) {
-  return tools.map((tool) => ({
-    name: tool.name,
-    description: tool.description,
-    parameters: tool.parameters,
-  }));
-}
-
 function createFakeContextBuilder(): ContextBuilder {
-  const roleFingerprint = (input: {
-    systemPrompt: string;
-    tools: readonly ToolDefinition[];
-    roleId?: string;
-    rolePromptVersion?: string | null;
-    rolePromptHash?: string;
-  }): string =>
-    input.roleId !== undefined && input.rolePromptHash !== undefined
-      ? computeRolePrefixFingerprint({
-          roleId: input.roleId,
-          rolePromptVersion: input.rolePromptVersion ?? null,
-          rolePromptHash: input.rolePromptHash,
-          tools: canonicalToolInputs(input.tools),
-        })
-      : computeSystemPromptPrefixFingerprint({
-          systemPrompt: input.systemPrompt,
-          tools: canonicalToolInputs(input.tools),
-        });
-  const requestFingerprint = (
-    rolePrefixFingerprint: string,
-    epochNo: number,
-    summaryHash: string | null | undefined,
-    messages: readonly ChatMessage[],
-  ): string =>
-    computeRequestPrefixFingerprint({
-      rolePrefixFingerprint,
-      epochNo,
-      summaryHash: summaryHash ?? null,
-      committedHistoryHash: hashHistoryMessages(messages.map((message) => canonicalMessageRecord(message))),
-    });
-  return {
-    buildRequest(input) {
-      const messages: ChatMessage[] = [{ role: 'system', content: input.systemPrompt }];
-      for (const message of input.history) messages.push(message);
-      if (input.status !== undefined) {
-        messages.push({ role: 'user', content: `<agent_status>\n${input.status}\n</agent_status>` });
-      }
-      for (const memory of input.memories ?? []) {
-        messages.push({
-          role: 'user',
-          content: `<role_memory>\n${memory.id ? `[${memory.id}] ` : ''}${memory.content}\n</role_memory>`,
-        });
-      }
-      const rolePrefixFingerprint = roleFingerprint(input);
-      const requestPrefixFingerprint = requestFingerprint(
-        rolePrefixFingerprint,
-        input.epoch ?? 1,
-        input.summaryHash,
-        messages.slice(1),
-      );
-      return {
-        messages,
-        tools: input.tools,
-        rolePrefixFingerprint,
-        requestPrefixFingerprint,
-      };
-    },
-    compact(input) {
-      return {
-        summary: input.summary,
-        retainedFromSeq: input.retainedFromSeq,
-        epoch: input.epoch,
-      };
-    },
-    fingerprint(input) {
-      const rolePrefixFingerprint = roleFingerprint(input);
-      const requestPrefixFingerprint = requestFingerprint(
-        rolePrefixFingerprint,
-        input.epoch ?? 1,
-        input.summaryHash,
-        input.history,
-      );
-      return { rolePrefixFingerprint, requestPrefixFingerprint };
-    },
-    estimateTokens,
-  };
+  return createPortContextBuilder();
 }
 
 class FakePermissionEngine implements PermissionEngine {
@@ -745,28 +661,7 @@ class FakePermissionEngine implements PermissionEngine {
   ) {}
 
   check(request: PermissionCheckRequest): PermissionCheckResult {
-    // Role-memory tools are governed by node exposure/memory policy, not permission modes.
-    if (request.kind === 'memory') return 'allow';
-    if (this.options.deny?.includes(request.tool) === true) return 'deny';
-    for (const rule of this.options.rules ?? []) {
-      if (rule.tools !== undefined && !rule.tools.includes(request.tool)) continue;
-      if (
-        rule.sideEffects !== undefined &&
-        (request.sideEffect === undefined || !rule.sideEffects.includes(request.sideEffect))
-      ) {
-        continue;
-      }
-      return rule.effect;
-    }
-    if (this.options.allow?.includes(request.tool) === true) return 'allow';
-    if (this.options.mode === 'full' || this.options.mode === 'auto') return 'allow';
-    // ask mode: read-only tools proceed, mutating/external tools ask.
-    return request.sideEffect === undefined ||
-      request.sideEffect === 'none' ||
-      request.kind === 'read' ||
-      request.kind === 'search'
-      ? 'allow'
-      : 'ask';
+    return checkPortPermission(this.options, request);
   }
 }
 

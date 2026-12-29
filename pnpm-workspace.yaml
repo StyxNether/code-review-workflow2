@@ -16,3 +16,4 @@ minimumReleaseAgeExclude:
   - '@typescript-eslint/utils@8.79.0'
   - '@typescript-eslint/visitor-keys@8.79.0'
   - typescript-eslint@8.79.0
+  - langchain@1.6.16

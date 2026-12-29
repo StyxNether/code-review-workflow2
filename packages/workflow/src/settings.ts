@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
-import { KNOWN_THINKING_LEVELS } from '@cra2/protocol';
+import { KNOWN_THINKING_LEVELS, ModelsConfigSchema, type ModelsConfig } from '@cra2/protocol';
 import { DEFAULT_ROUNDS_CONFIG, validateRoundsConfig, type RoundsConfig } from './rounds.js';
-import { readJsonFileSafe, writeJsonAtomic } from './records.js';
+import { readJsonFileSafe, redactSecrets, writeJsonAtomic } from './records.js';
 
 /**
  * H2 settings validation shared by Web and CLI (Design §14): thinking levels
@@ -210,6 +210,96 @@ function parseSettingsCandidate(input: unknown): ParsedSettings {
   return { raw: normalizedRaw, effective };
 }
 
+function sanitizeLegacyModelEntry(entry: unknown): unknown {
+  if (!isPlainObject(entry)) return entry;
+  const out: Record<string, unknown> = {};
+  for (const key of ['name', 'thinking', 'temperature']) {
+    if (key in entry) out[key] = entry[key];
+  }
+  return out;
+}
+
+function sanitizeLegacyModelsRaw(raw: unknown): unknown {
+  if (!isPlainObject(raw)) return raw;
+  const out: Record<string, unknown> = {};
+  if ('default' in raw) out.default = raw.default;
+  if (raw.providers !== undefined) {
+    out.providers = Array.isArray(raw.providers)
+      ? raw.providers.map((provider) => {
+          if (!isPlainObject(provider)) return provider;
+          const providerOut: Record<string, unknown> = {};
+          for (const key of ['name', 'base_url', 'api_key']) {
+            if (key in provider) providerOut[key] = provider[key];
+          }
+          if (Array.isArray(provider.models)) {
+            providerOut.models = provider.models.map(sanitizeLegacyModelEntry);
+          } else if (provider.models !== undefined) {
+            providerOut.models = provider.models;
+          }
+          return providerOut;
+        })
+      : raw.providers;
+  }
+  return out;
+}
+
+function prepareLegacyModels(raw: unknown): { readonly ok: true; readonly value: ModelsConfig } | { readonly ok: false; readonly error: string } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: '旧 models.json 必须是 JSON 对象' };
+  }
+  let candidate: Record<string, unknown> = { ...raw };
+  if (typeof candidate.default !== 'string' || candidate.default.trim() === '') {
+    const providers = candidate.providers;
+    if (Array.isArray(providers) && providers.length > 0) {
+      const first = providers[0];
+      if (isPlainObject(first) && typeof first.name === 'string' && Array.isArray(first.models) && first.models.length > 0) {
+        const firstModel = first.models[0];
+        const modelName =
+          typeof firstModel === 'string'
+            ? firstModel
+            : isPlainObject(firstModel) && typeof firstModel.name === 'string'
+              ? firstModel.name
+              : undefined;
+        if (modelName !== undefined && modelName.length > 0) {
+          candidate = { ...candidate, default: `${first.name}/${modelName}` };
+        }
+      }
+    }
+  }
+  const sanitized = sanitizeLegacyModelsRaw(candidate);
+  if (
+    isPlainObject(sanitized) &&
+    typeof sanitized.default === 'string' &&
+    Array.isArray(sanitized.providers)
+  ) {
+    const separator = sanitized.default.indexOf('/');
+    if (separator > 0 && separator < sanitized.default.length - 1) {
+      const providerName = sanitized.default.slice(0, separator);
+      const modelName = sanitized.default.slice(separator + 1);
+      sanitized.providers = sanitized.providers.map((provider) => {
+        if (
+          isPlainObject(provider) &&
+          provider.name === providerName &&
+          (provider.models === undefined ||
+            (Array.isArray(provider.models) && provider.models.length === 0))
+        ) {
+          return { ...provider, models: [modelName] };
+        }
+        return provider;
+      });
+    }
+  }
+  const parsed = ModelsConfigSchema.safeParse(sanitized);
+  if (!parsed.success) {
+    return { ok: false, error: `旧 models.json 校验失败：${redactSecrets(formatZodIssues(parsed.error))}` };
+  }
+  return { ok: true, value: parsed.data };
+}
+
+function sameModelsConfig(left: ModelsConfig, right: ModelsConfig): boolean {
+  return stableJson(left) === stableJson(right);
+}
+
 /**
  * Reads and validates `settings.json` under the data directory. Writes are
  * atomic; invalid existing files are reported but never silently overwritten.
@@ -371,30 +461,86 @@ export class SettingsStore {
       models = { status: 'not_found', conflicts: [] };
     } else {
       const legacyRead = readJsonFileSafe<unknown>(legacyModels);
-      if (!legacyRead.ok || !isPlainObject(legacyRead.data)) {
-        models = { status: 'invalid', conflicts: ['旧 models.json 无法解析，已跳过'] };
-      } else {
-        const targetRead = readJsonFileSafe<unknown>(this.modelsPath);
-        if (!targetRead.ok && targetRead.missing) {
-          fs.mkdirSync(this.rootDir, { recursive: true });
-          writeJsonAtomic(this.modelsPath, legacyRead.data);
-          try {
-            fs.chmodSync(this.modelsPath, 0o600);
-          } catch {
-            // Best-effort permission tightening on platforms without chmod.
-          }
-          models = { status: 'imported', conflicts: [] };
-        } else if (
-          targetRead.ok &&
-          stableJson(targetRead.data) === stableJson(legacyRead.data)
-        ) {
-          models = { status: 'already_imported', conflicts: [] };
-        } else {
-          models = {
-            status: 'conflict',
-            conflicts: ['models.json 已存在且与旧配置不同，已保留目标值（未覆盖）'],
-          };
+      const targetRead = readJsonFileSafe<unknown>(this.modelsPath);
+      const targetExists = !targetRead.missing;
+      const targetParsed =
+        targetRead.ok ? ModelsConfigSchema.safeParse(targetRead.data) : undefined;
+      const legacyPrepared = legacyRead.ok
+        ? prepareLegacyModels(legacyRead.data)
+        : ({ ok: false, error: `旧 models.json 无法解析：${redactSecrets(legacyRead.error ?? '解析失败')}` } as const);
+      if (!legacyPrepared.ok) {
+        models = {
+          status: targetExists ? 'conflict' : 'invalid',
+          conflicts: [
+            targetExists
+              ? `${legacyPrepared.error}；已保留目标值（未覆盖）`
+              : legacyPrepared.error,
+          ],
+        };
+      } else if (!targetExists) {
+        fs.mkdirSync(this.rootDir, { recursive: true });
+        writeJsonAtomic(this.modelsPath, legacyPrepared.value);
+        try {
+          fs.chmodSync(this.modelsPath, 0o600);
+        } catch {
+          // Best-effort permission tightening on platforms without chmod.
         }
+        models = { status: 'imported', conflicts: [] };
+      } else if (targetParsed === undefined || !targetParsed.success) {
+        models = {
+          status: 'conflict',
+          conflicts: ['目标 models.json 无效或无法解析，已保留目标文件（未覆盖）'],
+        };
+      } else if (sameModelsConfig(targetParsed.data, legacyPrepared.value)) {
+        models = { status: 'already_imported', conflicts: [] };
+      } else {
+        const target = targetParsed.data;
+        const legacy = legacyPrepared.value;
+        const conflicts: string[] = [];
+        if (target.default !== legacy.default) {
+          conflicts.push('default: 与目标 models.json 不同，保留目标值');
+        }
+        const targetNames = new Set(target.providers.map((provider) => provider.name));
+        const addedProviders = [];
+        for (const provider of legacy.providers) {
+          const existing = target.providers.find((item) => item.name === provider.name);
+          if (existing !== undefined) {
+            if (stableJson(existing) !== stableJson(provider)) {
+              conflicts.push(`providers.${provider.name}: 与目标 models.json 同名供应商配置不同，保留目标值`);
+            }
+            continue;
+          }
+          if (targetNames.has(provider.name)) {
+            conflicts.push(`providers.${provider.name}: 名称冲突，保留目标值`);
+            continue;
+          }
+          addedProviders.push(provider);
+        }
+        let merged = false;
+        if (addedProviders.length > 0) {
+          const candidate = {
+            default: target.default,
+            providers: [...target.providers, ...addedProviders],
+          };
+          const mergedParsed = ModelsConfigSchema.safeParse(candidate);
+          if (mergedParsed.success) {
+            writeJsonAtomic(this.modelsPath, mergedParsed.data);
+            try {
+              fs.chmodSync(this.modelsPath, 0o600);
+            } catch {
+              // Best-effort permission tightening on platforms without chmod.
+            }
+            merged = true;
+          } else {
+            conflicts.push(`models.json 合并校验失败：${redactSecrets(formatZodIssues(mergedParsed.error))}`);
+          }
+        }
+        models =
+          conflicts.length > 0
+            ? { status: 'conflict', conflicts }
+            : merged
+              ? { status: 'imported', conflicts: [] }
+              : { status: 'already_imported', conflicts: [] };
       }
     }
 
@@ -430,7 +576,9 @@ export class SettingsStore {
             try {
               parseSettingsCandidate({ [key]: rawValue });
             } catch (error) {
-              conflicts.push(`${key}: 旧值不合法（${error instanceof Error ? error.message : String(error)}）`);
+              conflicts.push(
+                `${key}: 旧值不合法（${redactSecrets(error instanceof Error ? error.message : String(error))}）`,
+              );
               continue;
             }
             if (key in candidate) {

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { IsoDateTimeSchema } from './common.js';
 
 export const ReviewSeveritySchema = z.enum(['严重', '一般', '建议']);
 export type ReviewSeverity = z.infer<typeof ReviewSeveritySchema>;
@@ -24,3 +25,31 @@ export const ReviewResultSchema = z.strictObject({
   summary: z.string(),
 });
 export type ReviewResult = z.infer<typeof ReviewResultSchema>;
+
+/** Review execution modes supported by the ReviewRunner (Design §10.3). */
+export const ReviewKindSchema = z.enum(['inline', 'stdin', 'project', 'per-file']);
+export type ReviewKind = z.infer<typeof ReviewKindSchema>;
+
+export const ReviewTargetSchema = z.strictObject({
+  kind: ReviewKindSchema,
+  root: z.string().min(1),
+  /** POSIX relative paths to the reviewed files; `<stdin>` for stdin input. */
+  files: z.array(z.string().min(1)),
+  /** True when the project scan hit the file/size gate. */
+  truncated: z.boolean().optional(),
+});
+export type ReviewTarget = z.infer<typeof ReviewTargetSchema>;
+
+/** Persisted row shape of `reviews` (Design §11.1 / §10.3). */
+export const ReviewRecordSchema = z.strictObject({
+  id: z.string().min(1),
+  runId: z.string().min(1),
+  sessionId: z.string().min(1),
+  workspaceId: z.string().min(1).optional(),
+  kind: ReviewKindSchema,
+  target: ReviewTargetSchema,
+  result: ReviewResultSchema,
+  reportPath: z.string().min(1).optional(),
+  createdAt: IsoDateTimeSchema,
+});
+export type ReviewRecord = z.infer<typeof ReviewRecordSchema>;

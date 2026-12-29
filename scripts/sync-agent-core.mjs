@@ -107,6 +107,24 @@ function resolveSourceRepo(sourceDir, rootDir) {
 function sha256(filePath) {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex');
 }
+function copyTreeNormalizedLf(sourceDir, targetDir) {
+  mkdirSync(targetDir, { recursive: true });
+  for (const entry of readdirSync(sourceDir, { withFileTypes: true })) {
+    const sourcePath = path.join(sourceDir, entry.name);
+    const targetPath = path.join(targetDir, entry.name);
+    if (entry.isDirectory()) {
+      copyTreeNormalizedLf(sourcePath, targetPath);
+    } else if (entry.isFile()) {
+      const raw = readFileSync(sourcePath);
+      let text = raw.toString("utf8");
+      if (text.includes("\r\n")) {
+        text = text.split("\r\n").join("\n");
+      }
+      writeFileSync(targetPath, text, "utf8");
+    }
+  }
+}
+
 
 function listFilesRecursively(dir) {
   const files = [];
@@ -143,9 +161,12 @@ function copyVendorPackage(sourceRoot, targetRoot, target) {
   }
 
   // Rebuild the vendor directory so deleted or renamed upstream files disappear.
+  // Copy sources with LF line endings so VENDOR.json hashes are stable across
+  // Windows CRLF checkouts and Linux/macOS CI (the repository stores LF via
+  // .gitattributes eol=lf).
   rmSync(targetPkgDir, { recursive: true, force: true });
   mkdirSync(targetPkgDir, { recursive: true });
-  cpSync(sourceSrcDir, path.join(targetPkgDir, 'src'), { recursive: true });
+  copyTreeNormalizedLf(sourceSrcDir, path.join(targetPkgDir, 'src'));
 
   for (const entry of readdirSync(sourcePkgDir, { withFileTypes: true })) {
     if (entry.isFile() && /^tsconfig.*\.json$/.test(entry.name)) {

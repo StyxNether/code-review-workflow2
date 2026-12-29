@@ -1,4 +1,4 @@
-import { AIMessage, HumanMessage, SystemMessage, type BaseMessage } from '@langchain/core/messages';
+import { AIMessage, HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages';
 import { ChatOpenAI } from '@langchain/openai';
 import type { CallUsage } from '@cra2/protocol';
 import type { ResolvedModel } from '../config/service.js';
@@ -12,15 +12,30 @@ export const DEFAULT_MAX_RETRIES = 3;
 export const PROBE_TIMEOUT_MS = 15_000;
 export const PROBE_MAX_TOKENS = 1;
 
-export type ChatRole = 'system' | 'user' | 'assistant';
+export type ChatRole = 'system' | 'user' | 'assistant' | 'tool';
+
+/** Tool definition sent to the model (JSON-schema form, already canonicalized by the runtime). */
+export interface ChatToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
 
 export interface ChatMessage {
   role: ChatRole;
   content: string;
+  /** Tool calls requested by an assistant message. */
+  toolCalls?: ChatToolCall[];
+  /** Correlation id for a tool result message. */
+  toolCallId?: string;
+  /** Optional tool name for a tool result message. */
+  name?: string;
 }
 
 export interface ChatModelInvokeOptions {
   signal?: AbortSignal;
+  tools?: readonly ChatToolDefinition[];
+  toolChoice?: 'auto' | 'none' | 'required';
 }
 
 export interface ChatToolCall {
@@ -74,17 +89,77 @@ export function resolveTemperature(
   return resolved.reasoning ? undefined : DEFAULT_TEMPERATURE;
 }
 
+function parseToolArguments(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 function toLangChainMessages(messages: readonly ChatMessage[]): BaseMessage[] {
   return messages.map((message) => {
     switch (message.role) {
       case 'system':
         return new SystemMessage(message.content);
       case 'assistant':
-        return new AIMessage(message.content);
+        return new AIMessage({
+          content: message.content,
+          ...(message.toolCalls !== undefined && message.toolCalls.length > 0
+            ? {
+                tool_calls: message.toolCalls.map((call) => ({
+                  id: call.id ?? '',
+                  name: call.name,
+                  args: parseToolArguments(call.arguments),
+                  type: 'tool_call' as const,
+                })),
+              }
+            : {}),
+        });
+      case 'tool':
+        return new ToolMessage({
+          content: message.content,
+          tool_call_id: message.toolCallId ?? '',
+          ...(message.name !== undefined ? { name: message.name } : {}),
+        });
       case 'user':
         return new HumanMessage(message.content);
     }
   });
+}
+
+function bindClientTools(
+  chat: ChatOpenAI,
+  options: ChatModelInvokeOptions,
+): {
+  invoke: (input: BaseMessage[], config?: unknown) => Promise<unknown>;
+  stream: (input: BaseMessage[], config?: unknown) => Promise<AsyncIterable<unknown>>;
+} {
+  if (options.tools === undefined || options.tools.length === 0) {
+    return chat as unknown as {
+      invoke: (input: BaseMessage[], config?: unknown) => Promise<unknown>;
+      stream: (input: BaseMessage[], config?: unknown) => Promise<AsyncIterable<unknown>>;
+    };
+  }
+  const openAiTools = options.tools.map((tool) => ({
+    type: 'function' as const,
+    function: {
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+    },
+  }));
+  const bound = chat.bindTools(
+    openAiTools as Parameters<ChatOpenAI['bindTools']>[0],
+    options.toolChoice !== undefined ? { tool_choice: options.toolChoice } : {},
+  );
+  return bound as unknown as {
+    invoke: (input: BaseMessage[], config?: unknown) => Promise<unknown>;
+    stream: (input: BaseMessage[], config?: unknown) => Promise<AsyncIterable<unknown>>;
+  };
 }
 
 function textFromContent(content: unknown): string {
@@ -278,7 +353,8 @@ class ChatOpenAIModel implements ChatModelPort {
     options: ChatModelInvokeOptions = {},
   ): Promise<ChatModelResponse> {
     try {
-      const result = await this.chat.invoke(toLangChainMessages(messages), {
+      const client = bindClientTools(this.chat, options);
+      const result = await client.invoke(toLangChainMessages(messages), {
         ...(options.signal !== undefined ? { signal: options.signal } : {}),
       });
       return toModelResponse(result);
@@ -301,7 +377,8 @@ class ChatOpenAIModel implements ChatModelPort {
       // Any transport failure from here on belongs to the stream path; HTTP
       // status errors still keep their normal classification in translateLLMError.
       started = true;
-      const stream = await this.chat.stream(toLangChainMessages(messages), {
+      const client = bindClientTools(this.chat, options);
+      const stream = await client.stream(toLangChainMessages(messages), {
         ...(options.signal !== undefined ? { signal: options.signal } : {}),
       });
       for await (const chunk of stream) {

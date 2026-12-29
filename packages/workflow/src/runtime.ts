@@ -299,6 +299,13 @@ export interface NodeRuntimeHost {
   readonly disableExec?: boolean;
   readonly projectId?: string;
   readonly defaultModelRef?: string;
+  readonly defaultThinking?: string;
+  /** Fallback permission mode when a role declares no explicit permissions. */
+  readonly defaultPermissionMode?: 'ask' | 'auto' | 'full';
+  /** Fallback compaction threshold when a node does not override it. */
+  readonly defaultCompactionThreshold?: number;
+  /** Fallback run_command timeout (ms) when the tool call omits timeoutMs. */
+  readonly defaultCommandTimeoutMs?: number;
   /** Context budget used to trigger epoch compaction (defaults to 8192 tokens). */
   readonly contextTokenBudget?: number;
   readonly signal: AbortSignal;
@@ -390,11 +397,16 @@ interface ResolvedPermission {
   readonly deny?: readonly string[];
 }
 
-function resolvePermission(role: RoleSpec): ResolvedPermission {
+function resolvePermission(
+  role: RoleSpec,
+  defaultMode?: 'ask' | 'auto' | 'full',
+): ResolvedPermission {
   const permissions = role.permissions;
   if (permissions === undefined) {
     return {
-      mode: role.id === 'reviewer' || role.id === 'orchestrator' ? 'ask' : 'auto',
+      mode:
+        defaultMode ??
+        (role.id === 'reviewer' || role.id === 'orchestrator' ? 'ask' : 'auto'),
     };
   }
   if (typeof permissions === 'string') return { mode: permissions };
@@ -744,8 +756,10 @@ function maybeCompactContext(
   const budget = resolveContextTokenBudget(host, node);
   const threshold =
     node.type === 'agent'
-      ? node.config?.compactionThreshold ?? COMPACTION_DEFAULT_THRESHOLD
-      : COMPACTION_DEFAULT_THRESHOLD;
+      ? node.config?.compactionThreshold ??
+        host.defaultCompactionThreshold ??
+        COMPACTION_DEFAULT_THRESHOLD
+      : host.defaultCompactionThreshold ?? COMPACTION_DEFAULT_THRESHOLD;
   const state = promptStateFor(host, ctx.contextKey, ctx.epochNo, ctx.rolePrefixFingerprint);
   if (state.tokenCount <= threshold * budget) return undefined;
   const rows = [...state.messages];
@@ -1730,7 +1744,10 @@ function executeStagingTool(
       workspace.ensure();
       const command = String(args.command);
       const cwd = workspace.stagingDir;
-      const timeout = typeof args.timeoutMs === 'number' ? args.timeoutMs : 30_000;
+      const timeout =
+        typeof args.timeoutMs === 'number'
+          ? args.timeoutMs
+          : host.defaultCommandTimeoutMs ?? 30_000;
       const result = spawnSync(command, {
         shell: true,
         cwd,
@@ -3238,7 +3255,7 @@ async function executeAgentNode(
       const baseVersion = resolveBaseVersion(host, node, state);
       verifyBaseVersionStateRef(host, node, state, baseVersion);
       const workspace = new AttemptWorkspace(host.versions, ctx.executionKey, ctx.attemptKey, baseVersion);
-      const permission = resolvePermission(role);
+      const permission = resolvePermission(role, host.defaultPermissionMode);
       const permissionEngine: PermissionEngine = host.core.permission.create({
         mode: permission.mode,
         ...(permission.allow !== undefined ? { allow: permission.allow } : {}),
@@ -3419,14 +3436,12 @@ async function executeAgentNode(
 
       const agentConfig = node.type === 'agent' ? node.config : undefined;
       const modelRef = role.model ?? agentConfig?.model ?? host.defaultModelRef ?? 'default';
+      const effectiveThinking =
+        agentConfig?.thinking ?? role.thinking ?? host.defaultThinking;
       const baseModel = host.core.llm.createModel({
         modelRef,
         model: modelRef,
-        ...(agentConfig?.thinking !== undefined
-          ? { thinking: agentConfig.thinking }
-          : role.thinking !== undefined
-            ? { thinking: role.thinking }
-            : {}),
+        ...(effectiveThinking !== undefined ? { thinking: effectiveThinking } : {}),
       });
       const journaledModel = createJournaledChatModel(host, baseModel, ctx, {
         systemPrompt: rolePrompt,

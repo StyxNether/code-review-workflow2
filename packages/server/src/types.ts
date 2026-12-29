@@ -27,6 +27,8 @@ export interface ServerOptions {
   legacyHome?: string;
   /** Slow SSE consumer buffer limit before disconnecting (client replays from Last-Event-ID). */
   sseBufferLimit?: number;
+  /** Approval interaction mode (Web defaults to interactive; CLI uses non_interactive). */
+  interactionMode?: 'interactive' | 'non_interactive';
 }
 
 /** Server handle usable without a listening socket (tests via `fetch`). */

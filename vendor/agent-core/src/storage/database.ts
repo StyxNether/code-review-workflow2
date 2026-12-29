@@ -85,6 +85,7 @@ class StorageDatabaseImpl implements StorageDatabase {
       this.sqlite.pragma('foreign_keys = ON');
       this.sqlite.pragma(`busy_timeout = ${Math.max(0, Math.floor(options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS))}`);
       this.sqlite.pragma('synchronous = NORMAL');
+      assertSqliteSupportsTrigram(this.sqlite);
       this.migrationResult = runMigrations(this.sqlite, options.migrations, this.clock);
     } catch (error) {
       try {
@@ -154,6 +155,20 @@ class StorageDatabaseImpl implements StorageDatabase {
     }
     this.closed = true;
     this.sqlite.close();
+  }
+}
+
+/** FTS5 trigram tokenization (Design §9.2) requires SQLite >= 3.34. */
+function assertSqliteSupportsTrigram(sqlite: Database.Database): void {
+  const row = sqlite.prepare('SELECT sqlite_version() AS version').get() as { version: string };
+  const [majorRaw = '0', minorRaw = '0'] = row.version.split('.');
+  const major = Number(majorRaw);
+  const minor = Number(minorRaw);
+  if (!(major > 3 || (major === 3 && minor >= 34))) {
+    throw new StorageError(
+      `SQLite ${row.version} 版本过旧：记忆检索需要 >= 3.34 以支持 FTS5 trigram 分词器`,
+      'open_failed',
+    );
   }
 }
 

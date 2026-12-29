@@ -269,7 +269,11 @@ export function createWorkspace(options: WorkspaceOptions): Workspace {
     const credentialTarget = insideWorkspace
       ? relativePath || impl.basename(realPath)
       : `${toPosixPath(absolutePath)}`;
-    const credential = isCredentialPath(credentialTarget, { extraPatterns: options.credentialPatterns });
+    const credentialPatterns = { extraPatterns: options.credentialPatterns };
+    const credential =
+      isCredentialPath(credentialTarget, credentialPatterns) ||
+      isCredentialPath(toPosixPath(absolutePath), credentialPatterns) ||
+      isCredentialPath(toPosixPath(realPath), credentialPatterns);
     let fileExists = false;
     let isDirectory = false;
     if (exists(absolutePath)) {
@@ -332,9 +336,12 @@ export function createWorkspace(options: WorkspaceOptions): Workspace {
     isCredential(absolutePath: string): boolean {
       const resolved = impl.isAbsolute(absolutePath) ? impl.resolve(absolutePath) : impl.resolve(root, absolutePath);
       const relative = relativeIfInside(resolved);
-      return isCredentialPath(relative || toPosixPath(resolved), {
-        extraPatterns: options.credentialPatterns,
-      });
+      return (
+        isCredentialPath(relative || toPosixPath(resolved), {
+          extraPatterns: options.credentialPatterns,
+        }) ||
+        isCredentialPath(toPosixPath(resolved), { extraPatterns: options.credentialPatterns })
+      );
     },
   };
 }

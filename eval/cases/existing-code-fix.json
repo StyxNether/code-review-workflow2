@@ -1,0 +1,96 @@
+{
+  "id": "existing-code-fix",
+  "title": "既有代码摄入（code_base）→ 审查 → 修复提交 code_v1 → 复审干净",
+  "kind": "workflow",
+  "workflow": "review-fix-loop",
+  "input": {
+    "input_kind": "existing",
+    "requirement": "审查并修复既有计算器代码",
+    "maxIterations": 2,
+    "roundsMode": "up-to"
+  },
+  "files": {
+    "src/calc.js": "function add(a, b) {\n  return a - b;\n}\n"
+  },
+  "model": {
+    "steps": [
+      {
+        "toolCalls": [{ "id": "c1", "name": "read_file", "arguments": { "path": "src/calc.js" } }],
+        "usage": { "inputTokens": 5, "outputTokens": 1, "cachedTokens": 0 }
+      },
+      {
+        "content": "```json\n{\"findings\":[{\"severity\":\"严重\",\"location\":\"src/calc.js:2\",\"issue\":\"add 返回减法结果\",\"suggestion\":\"return a + b\",\"uncertain\":false}],\"summary\":\"发现实现错误\",\"iteration\":0,\"checked_code_version\":\"code_input\"}\n```\n",
+        "usage": { "inputTokens": 5, "outputTokens": 1, "cachedTokens": 0 }
+      },
+      {
+        "toolCalls": [
+          {
+            "id": "c2",
+            "name": "edit_file",
+            "arguments": {
+              "path": "src/calc.js",
+              "oldText": "return a - b;",
+              "newText": "return a + b;"
+            }
+          }
+        ],
+        "usage": { "inputTokens": 5, "outputTokens": 1, "cachedTokens": 0 }
+      },
+      {
+        "content": "```json\n{\"fixes\":[{\"finding_id\":\"f-1\",\"status\":\"fixed\",\"note\":\"改为加法\"}]}\n```\n",
+        "usage": { "inputTokens": 5, "outputTokens": 1, "cachedTokens": 0 }
+      },
+      {
+        "toolCalls": [{ "id": "c3", "name": "read_file", "arguments": { "path": "src/calc.js" } }],
+        "usage": { "inputTokens": 5, "outputTokens": 1, "cachedTokens": 0 }
+      },
+      {
+        "content": "```json\n{\"findings\":[],\"summary\":\"既有代码修复后复审通过\",\"iteration\":1,\"checked_code_version\":\"code_v1\"}\n```\n",
+        "usage": { "inputTokens": 5, "outputTokens": 1, "cachedTokens": 0 }
+      }
+    ]
+  },
+  "expect": {
+    "status": "completed",
+    "blockingCount": 0,
+    "state": {
+      "fixRounds": 1,
+      "review_result": { "findings": [] }
+    },
+    "versions": ["code_base", "code_input", "code_v1"],
+    "findingsCount": 0,
+    "fixesCount": 1,
+    "files": {
+      "code_base": {
+        "src/calc.js": { "contains": "return a - b;" }
+      },
+      "code_v1": {
+        "src/calc.js": { "contains": "return a + b;", "notContains": "return a - b;" }
+      }
+    },
+    "contracts": {
+      "reviewResult": true,
+      "fixResult": true,
+      "stateKeys": ["code_v1", "code_input"]
+    },
+    "trajectory": {
+      "modelCalls": 6,
+      "requiredTools": ["read_file", "edit_file"],
+      "allowedTools": ["read_file", "edit_file"],
+      "forbiddenTools": ["write_file"],
+      "toolEventCount": 3,
+      "nodeWorkLogs": { "encode": 0, "ingest": 1, "review": 2, "fix": 1 },
+      "maxAttemptsPerNode": 1,
+      "noDuplicateConsecutiveModelCalls": true,
+      "deniedApprovalDecisions": 0
+    },
+    "usage": {
+      "calls": 6,
+      "inputTokens": 30,
+      "outputTokens": 6,
+      "cachedTokens": 0,
+      "minCacheHitRate": 0,
+      "maxCacheHitRate": 0
+    }
+  }
+}

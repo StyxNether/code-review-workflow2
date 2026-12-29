@@ -1,0 +1,440 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  getBuiltinTemplate,
+  readStateSnapshotSafe,
+  type ScriptedModelEntry,
+} from '@crw2/workflow';
+import {
+  CLEAN_ENCODE_SCRIPT,
+  FIX_LOOP_SCRIPT,
+  cleanupTemp,
+  fakeCore,
+  fence,
+  invokeCli,
+  makeWorkspace,
+} from './helpers.js';
+
+afterEach(() => {
+  cleanupTemp();
+});
+
+function findRunDirs(appHome: string): string[] {
+  const runsRoot = path.join(appHome, 'runs');
+  if (!fs.existsSync(runsRoot)) return [];
+  return fs
+    .readdirSync(runsRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => path.join(runsRoot, entry.name))
+    .sort();
+}
+
+function readRunJson(runDir: string): Record<string, unknown> {
+  return JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8')) as Record<
+    string,
+    unknown
+  >;
+}
+
+describe('CLI run command', () => {
+  it('runs a workflow with streaming by default and --no-stream suppresses incremental events', async () => {
+    const ws = makeWorkspace();
+    const first = fakeCore(ws.appHome, CLEAN_ENCODE_SCRIPT);
+    const run1 = await invokeCli(['run', '实现 add 函数'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: first.core,
+    });
+    expect(run1.code).toBe(0);
+    expect(run1.stdout).toContain('阻塞 findings：0');
+    expect(run1.stdout).toMatch(/run\.completed|node\.completed/);
+    const dirs = findRunDirs(ws.appHome);
+    expect(dirs).toHaveLength(1);
+    expect(readRunJson(dirs[0]!).status).toBe('completed');
+
+    const second = fakeCore(ws.appHome, CLEAN_ENCODE_SCRIPT);
+    const run2 = await invokeCli(['run', '实现 add 函数', '--no-stream'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: second.core,
+    });
+    expect(run2.code).toBe(0);
+    expect(run2.stdout).not.toMatch(/\[\d+\] (run|node|tool)\./);
+    expect(run2.stdout).toContain('阻塞 findings：0');
+  });
+
+  it('exits 1 when blocked findings remain at the round limit and honours --severe-only', async () => {
+    const ws = makeWorkspace();
+    const blockingScript: ScriptedModelEntry[] = [
+      {
+        toolCalls: [
+          {
+            id: 'w1',
+            name: 'write_file',
+            arguments: { path: 'src/app.ts', content: 'export const x = 1;\n' },
+          },
+        ],
+      },
+      { content: fence({ files: [{ path: 'src/app.ts' }], summary: '实现' }) },
+      {
+        content: fence({
+          findings: [
+            {
+              severity: '严重',
+              location: 'src/app.ts:1',
+              issue: '问题',
+              suggestion: '修复',
+            },
+          ],
+          summary: '发现严重问题',
+        }),
+      },
+    ];
+    const r1 = await invokeCli(['run', '实现', '--max-iter', '0'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, blockingScript).core,
+    });
+    expect(r1.code).toBe(1);
+    expect(r1.stdout).toContain('阻塞 findings：1');
+
+    const minimalScript: ScriptedModelEntry[] = [
+      {
+        toolCalls: [
+          {
+            id: 'w1',
+            name: 'write_file',
+            arguments: { path: 'src/app.ts', content: 'export const x = 1;\n' },
+          },
+        ],
+      },
+      { content: fence({ files: [{ path: 'src/app.ts' }], summary: '实现' }) },
+      {
+        content: fence({
+          findings: [
+            {
+              severity: '一般',
+              location: 'src/app.ts:1',
+              issue: '小问题',
+              suggestion: '可选优化',
+            },
+          ],
+          summary: '发现一般问题',
+        }),
+      },
+    ];
+    const r2 = await invokeCli(['run', '实现', '--max-iter', '0'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, minimalScript).core,
+    });
+    expect(r2.code).toBe(1);
+    const r3 = await invokeCli(['run', '实现', '--max-iter', '0', '--severe-only'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, minimalScript).core,
+    });
+    expect(r3.code).toBe(0);
+    expect(r3.stdout).toContain('阻塞 findings：0');
+  });
+
+  it('exports --out as paired code_final + report.md with _2/_3 numbering and failures never change the exit code', async () => {
+    const ws = makeWorkspace();
+    const outDir = path.join(ws.base, 'exports');
+    const first = await invokeCli(['run', '实现 add', '--out', outDir], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, CLEAN_ENCODE_SCRIPT).core,
+    });
+    expect(first.code).toBe(0);
+    expect(fs.existsSync(path.join(outDir, 'code_final', 'manifest.json'))).toBe(true);
+    expect(fs.existsSync(path.join(outDir, 'code_final', 'src', 'app.ts'))).toBe(true);
+    const report1 = fs.readFileSync(path.join(outDir, 'report.md'), 'utf8');
+    expect(report1).toContain('# 运行报告');
+    expect(report1).toContain('## 审查结论');
+
+    const second = await invokeCli(['run', '实现 add', '--out', outDir], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, CLEAN_ENCODE_SCRIPT).core,
+    });
+    expect(second.code).toBe(0);
+    expect(fs.existsSync(path.join(outDir, 'code_final_2', 'manifest.json'))).toBe(true);
+    expect(fs.existsSync(path.join(outDir, 'report_2.md'))).toBe(true);
+    expect(fs.existsSync(path.join(outDir, 'report.md'))).toBe(true);
+
+    // Failure to create the output directory only warns on stderr.
+    const blocker = path.join(ws.base, 'not-a-directory');
+    fs.writeFileSync(blocker, 'x', 'utf8');
+    const failedOut = await invokeCli(['run', '实现 add', '--out', blocker], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, CLEAN_ENCODE_SCRIPT).core,
+    });
+    expect(failedOut.code).toBe(0);
+    expect(failedOut.stderr).toContain('警告：--out 导出失败');
+    expect(failedOut.stderr).toContain('不影响退出码');
+
+    // No artifact versions: skip with a hint, exit code unchanged.
+    const reviewOnly = fakeCore(ws.appHome, [
+      { content: fence({ findings: [], summary: '无问题' }) },
+    ]);
+    const noVersion = await invokeCli(
+      ['run', '审查这段需求', '--workflow', 'single-review', '--out', path.join(ws.base, 'out-empty')],
+      {
+        appHome: ws.appHome,
+        homeDir: ws.homeDir,
+        cwd: ws.cwd,
+        core: reviewOnly.core,
+      },
+    );
+    expect(noVersion.code).toBe(0);
+    expect(noVersion.stderr).toContain('没有代码版本产物');
+  });
+
+  it('supports -f existing code ingestion and fixes from code_input into code_v1', async () => {
+    const ws = makeWorkspace();
+    const sourceFile = path.join(ws.cwd, 'calc.js');
+    fs.writeFileSync(sourceFile, 'function add(a, b) {\n  return a - b;\n}\n', 'utf8');
+    const script: ScriptedModelEntry[] = [
+      { toolCalls: [{ id: 'r1', name: 'read_file', arguments: { path: 'calc.js' } }] },
+      {
+        content: fence({
+          findings: [
+            {
+              severity: '严重',
+              location: 'calc.js:2',
+              issue: 'add 返回减法结果',
+              suggestion: 'return a + b',
+            },
+          ],
+          summary: '发现实现错误',
+        }),
+      },
+      {
+        toolCalls: [
+          {
+            id: 'e1',
+            name: 'edit_file',
+            arguments: { path: 'calc.js', oldText: 'return a - b;', newText: 'return a + b;' },
+          },
+        ],
+      },
+      { content: fence({ fixes: [{ finding_id: 'f-1', status: 'fixed', note: '改为加法' }] }) },
+      { toolCalls: [{ id: 'r2', name: 'read_file', arguments: { path: 'calc.js' } }] },
+      { content: fence({ findings: [], summary: '复检通过' }) },
+    ];
+    const result = await invokeCli(['run', '-f', 'calc.js'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, script).core,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('阻塞 findings：0');
+    const dirs = findRunDirs(ws.appHome);
+    expect(dirs).toHaveLength(1);
+    const workspaceDir = path.join(dirs[0]!, 'workspace');
+    expect(fs.existsSync(path.join(workspaceDir, 'code_base', 'calc.js'))).toBe(true);
+    expect(
+      fs.readFileSync(path.join(workspaceDir, 'code_v1', 'calc.js'), 'utf8'),
+    ).toContain('return a + b;');
+  });
+
+  it('validates CLI parameters and applies model/thinking/permission overrides to the Spec snapshot', async () => {
+    const ws = makeWorkspace();
+    const invalidRound = await invokeCli(['run', '实现', '--max-iter', '11'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(invalidRound.code).toBe(2);
+    expect(invalidRound.stderr).toContain('0–10');
+    const badThinking = await invokeCli(['run', '实现', '--thinking', 'ultra'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(badThinking.code).toBe(2);
+    expect(badThinking.stderr).toContain('可用挡位');
+    const missingRequirement = await invokeCli(['run'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(missingRequirement.code).toBe(2);
+
+    const result = await invokeCli(
+      [
+        'run',
+        '实现 add',
+        '--max-iter',
+        '0',
+        '--rounds-mode',
+        'exact',
+        '--severe-only',
+        '--no-exec',
+        '--provider',
+        'test-provider',
+        '--model',
+        'test-model',
+        '--thinking',
+        'high',
+        '--permission-mode',
+        'auto',
+      ],
+      {
+        appHome: ws.appHome,
+        homeDir: ws.homeDir,
+        cwd: ws.cwd,
+        core: fakeCore(ws.appHome, CLEAN_ENCODE_SCRIPT).core,
+      },
+    );
+    expect(result.code).toBe(0);
+    const dirs = findRunDirs(ws.appHome);
+    expect(dirs).toHaveLength(1);
+    const record = readRunJson(dirs[0]!);
+    expect(record.disableExec).toBe(true);
+    const state = readStateSnapshotSafe(dirs[0]!);
+    expect(state.ok).toBe(true);
+    expect(state.data?.state).toMatchObject({
+      maxIterations: 0,
+      roundsMode: 'exact',
+      severeOnly: true,
+    });
+    const spec = JSON.parse(fs.readFileSync(path.join(dirs[0]!, 'spec.json'), 'utf8')) as {
+      roles: Array<{ model?: string; thinking?: string; permissions?: unknown }>;
+      nodes: Array<{ config?: { model?: string; thinking?: string } }>;
+    };
+    for (const role of spec.roles) {
+      expect(role.model).toBe('test-provider/test-model');
+      expect(role.thinking).toBe('high');
+      expect(role.permissions).toBe('auto');
+    }
+    const agentConfig = spec.nodes.find((node) => node.config?.model !== undefined)?.config;
+    expect(agentConfig?.model).toBe('test-provider/test-model');
+    expect(agentConfig?.thinking).toBe('high');
+  });
+
+  it('supports --parallel-review, --spec file loading and non-interactive approval fail-closed', async () => {
+    const ws = makeWorkspace();
+    const parallel = await invokeCli(['run', '实现 add', '--parallel-review'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, [
+        { content: fence({ findings: [], summary: '正确性通过' }) },
+        { content: fence({ findings: [], summary: '安全性通过' }) },
+      ]).core,
+    });
+    expect(parallel.code).toBe(0);
+    const parallelDir = findRunDirs(ws.appHome)[0]!;
+    expect(readRunJson(parallelDir).specId).toBe('parallel-review');
+
+    const single = getBuiltinTemplate('single-review');
+    expect(single).toBeDefined();
+    const specFile = path.join(ws.base, 'single-review.json');
+    fs.writeFileSync(specFile, JSON.stringify(single), 'utf8');
+    const fromSpec = await invokeCli(['run', '审查需求', '--spec', specFile], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, [
+        { content: fence({ findings: [], summary: '审查通过' }) },
+      ]).core,
+    });
+    expect(fromSpec.code).toBe(0);
+    const specRun = findRunDirs(ws.appHome).find(
+      (dir) => readRunJson(dir).specId === 'single-review',
+    );
+    expect(specRun).toBeDefined();
+
+    const approvalSpec = {
+      specVersion: 1,
+      id: 'approval-cli',
+      name: 'approval cli',
+      roles: [
+        {
+          id: 'reviewer',
+          prompt: '审查',
+          tools: [],
+          permissions: 'ask',
+        },
+      ],
+      state: {
+        result: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+      },
+      nodes: [
+        {
+          id: 'approve',
+          type: 'human_approval',
+          prompt: '是否批准？',
+          onDeny: 'denied_path',
+          config: { approvalKind: 'manual', autoPolicy: 'never' },
+        },
+        {
+          id: 'approved_path',
+          type: 'agent',
+          role: 'reviewer',
+          task: 'approved branch',
+          outputs: ['result'],
+        },
+        {
+          id: 'denied_path',
+          type: 'agent',
+          role: 'reviewer',
+          task: 'denied branch',
+          outputs: ['result'],
+        },
+      ],
+      edges: [{ from: 'approve', to: 'approved_path', when: 'approved' }],
+      entry: 'approve',
+      limits: { maxNodeExecutions: 10, maxSteps: 20, maxToolRounds: 5, maxTotalTokens: 100_000 },
+    };
+    const approvalFile = path.join(ws.base, 'approval.json');
+    fs.writeFileSync(approvalFile, JSON.stringify(approvalSpec), 'utf8');
+    const approvalRun = await invokeCli(['run', '--spec', approvalFile], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, [{ content: 'denied-result' }]).core,
+    });
+    expect(approvalRun.code).toBe(0);
+    const approvalDir = findRunDirs(ws.appHome).find(
+      (dir) => readRunJson(dir).specId === 'approval-cli',
+    )!;
+    const approvalState = readStateSnapshotSafe(approvalDir);
+    expect(approvalState.data?.state.approvalDecision).toBe('deny');
+    const logLines = fs
+      .readFileSync(path.join(approvalDir, 'log.jsonl'), 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line) as { type: string; data?: Record<string, unknown> });
+    const resolved = logLines.find((entry) => entry.type === 'approval.resolved');
+    expect(resolved?.data?.decision).toBe('deny');
+    expect(resolved?.data?.reason).toBe('non_interactive');
+  });
+
+  it('runs a blocking review-fix loop to completion (exit 0) when fixes resolve findings', async () => {
+    const ws = makeWorkspace();
+    const result = await invokeCli(['run', '实现 add'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, FIX_LOOP_SCRIPT).core,
+    });
+    expect(result.code).toBe(0);
+    const dir = findRunDirs(ws.appHome)[0]!;
+    const codeV2 = fs.readFileSync(path.join(dir, 'workspace', 'code_v2', 'src', 'app.ts'), 'utf8');
+    expect(codeV2).toContain('return a + b;');
+  });
+});

@@ -23,6 +23,8 @@ export type {
   WorkflowEntry,
 } from './context.js';
 export { RunEventBroker, createSseResponse, formatDurableSse } from './sse.js';
+export { buildRunReportMarkdown, buildRunReportJson, diffRunVersions } from './report.js';
+export type { ReportInput } from './report.js';
 export { SECURITY_HEADERS, CSP_HEADER, SESSION_COOKIE } from './http.js';
 export type { ServerApp, RunningServer, ServerLogger, ServerOptions } from './types.js';
 

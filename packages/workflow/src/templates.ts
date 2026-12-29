@@ -82,7 +82,7 @@ export const reviewFixLoopTemplate: WorkflowSpec = {
       type: 'agent',
       role: 'fixer',
       task: '修复上一轮阻塞 findings',
-      inputs: ['review_result', 'code_v1'],
+      inputs: ['review_result', 'code_v1', 'code_input'],
       outputs: ['fixes', 'code_v1'],
       contract: 'fix_result',
       memory: { read: 'role', write: 'role', topK: 6 },

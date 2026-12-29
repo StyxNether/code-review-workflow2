@@ -1,9 +1,11 @@
+import { PlanItemSchema } from '@cra2/protocol';
 import { z } from 'zod';
 import { createCommandRunner } from '../command/runner.js';
 import { applyPatch } from '../files/apply-patch.js';
 import { editFile } from '../files/edit-file.js';
 import { readFile } from '../files/read-file.js';
 import { writeFile } from '../files/write-file.js';
+import { createMemoryTools } from '../memory/tools.js';
 import { globFiles } from '../search/glob.js';
 import { grepFiles } from '../search/grep.js';
 import { listDir } from '../search/list-dir.js';
@@ -81,9 +83,24 @@ const RunCommandParams = z
   })
   .strict();
 
+const UpdatePlanParams = z
+  .object({
+    items: z
+      .array(
+        z
+          .object({
+            id: z.string().min(1).optional(),
+            title: z.string().min(1),
+            status: z.enum(['pending', 'in_progress', 'completed', 'cancelled']),
+          })
+          .strict(),
+      )
+      .max(100),
+  })
+  .strict();
+
 /**
- * Built-in file/search/command tools (Design §6.4). Memory and plan tools are
- * added in M3/M4.
+ * Built-in file/search/command/plan/memory tools (Design §6.4).
  */
 export function createBuiltinTools(): ToolDef<never>[] {
   const readFileTool: ToolDef<z.infer<typeof ReadFileParams>> = {
@@ -216,7 +233,40 @@ export function createBuiltinTools(): ToolDef<never>[] {
         sessionId: ctx.sessionId,
         ...(ctx.toolCallId !== undefined ? { callId: ctx.toolCallId } : {}),
         ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+        ...(ctx.onOutput !== undefined ? { onOutput: ctx.onOutput } : {}),
       });
+    },
+  };
+
+  const updatePlanTool: ToolDef<z.infer<typeof UpdatePlanParams>> = {
+    name: 'update_plan',
+    description:
+      '更新任务计划（状态栏与 UI 展示）。参数：items（[{id?, title, status: pending|in_progress|completed|cancelled}]）。不写入长期记忆。',
+    parameters: UpdatePlanParams,
+    kind: 'plan',
+    async handler(args, ctx) {
+      const items = args.items.map((item, index) => {
+        const parsed = PlanItemSchema.safeParse({
+          id: item.id ?? `plan-${String(index + 1)}`,
+          title: item.title,
+          status: item.status,
+        });
+        if (!parsed.success) {
+          return undefined;
+        }
+        return parsed.data;
+      });
+      if (items.some((item) => item === undefined)) {
+        return errorResult('计划项校验失败。');
+      }
+      const normalized = items as NonNullable<(typeof items)[number]>[];
+      await ctx.updatePlan?.(normalized);
+      return {
+        ok: true,
+        content: `已更新计划：${normalized
+          .map((item) => `[${item.status}] ${item.id} ${item.title}`)
+          .join('；')}`,
+      };
     },
   };
 
@@ -229,5 +279,7 @@ export function createBuiltinTools(): ToolDef<never>[] {
     globTool,
     grepTool,
     runCommandTool,
+    updatePlanTool,
+    ...createMemoryTools(),
   ] as unknown as ToolDef<never>[];
 }

@@ -11,6 +11,7 @@ import {
   runWorkflow,
   type RunWorkflowOptions,
   type RunWorkflowResult,
+  type SeedFileVersion,
 } from './engine.js';
 import {
   RUN_ID_PATTERN,
@@ -216,6 +217,10 @@ export interface SessionServiceOptions {
   readonly memoryHooks?: MemoryNodeHooks;
   readonly projectId?: string;
   readonly defaultModelRef?: string;
+  readonly defaultThinking?: string;
+  readonly defaultPermissionMode?: 'ask' | 'auto' | 'full';
+  readonly defaultCompactionThreshold?: number;
+  readonly defaultCommandTimeoutMs?: number;
   readonly contextTokenBudget?: number;
   readonly interactionMode?: 'interactive' | 'non_interactive';
   readonly approvalProvider?: UserApprovalProvider;
@@ -279,6 +284,14 @@ export interface RunRoundOptions {
   readonly runId?: string;
   /** Per-round cancellation signal (Web cancel); combined with the service-level signal. */
   readonly signal?: AbortSignal;
+  /** Initial code files seeded as `code_base` in the first round (`chat -f`). */
+  readonly seedFiles?: readonly SeedFileVersion[];
+  /** Per-round thinking override (CLI `--thinking`). */
+  readonly thinking?: string;
+  /** Per-round model override (CLI `--model`/`--provider`). */
+  readonly modelRef?: string;
+  /** Per-round disable-exec override (CLI `--no-exec`). */
+  readonly disableExec?: boolean;
 }
 
 export interface SessionRoundResult {
@@ -617,7 +630,9 @@ export class SessionService {
     readonly kind: string;
     readonly runInput: Record<string, unknown>;
     readonly seedVersions: readonly SeededVersionSpec[];
+    readonly seedFiles?: readonly SeedFileVersion[];
     readonly modelRef?: string;
+    readonly thinking?: string;
     readonly disableExec?: boolean;
     readonly projectId?: string;
     readonly signal?: AbortSignal;
@@ -626,6 +641,19 @@ export class SessionService {
     const extra: Record<string, unknown> = {};
     if (options.roleMemory !== undefined) extra.roleMemory = options.roleMemory;
     if (options.memoryHooks !== undefined) extra.memoryHooks = options.memoryHooks;
+    const effectiveThinking = input.thinking ?? options.defaultThinking;
+    if (effectiveThinking !== undefined) {
+      extra.defaultThinking = effectiveThinking;
+    }
+    if (options.defaultPermissionMode !== undefined) {
+      extra.defaultPermissionMode = options.defaultPermissionMode;
+    }
+    if (options.defaultCompactionThreshold !== undefined) {
+      extra.defaultCompactionThreshold = options.defaultCompactionThreshold;
+    }
+    if (options.defaultCommandTimeoutMs !== undefined) {
+      extra.defaultCommandTimeoutMs = options.defaultCommandTimeoutMs;
+    }
     if (options.contextTokenBudget !== undefined) {
       extra.contextTokenBudget = options.contextTokenBudget;
     }
@@ -667,6 +695,9 @@ export class SessionService {
       ...(input.parentRunId !== undefined ? { parentRunId: input.parentRunId } : {}),
       input: input.runInput,
       ...(input.seedVersions.length > 0 ? { seedVersions: input.seedVersions } : {}),
+      ...(input.seedFiles !== undefined && input.seedFiles.length > 0
+        ? { seedFiles: input.seedFiles }
+        : {}),
       ...(input.modelRef !== undefined ? { defaultModelRef: input.modelRef } : {}),
       ...(input.disableExec !== undefined ? { disableExec: input.disableExec } : {}),
       ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
@@ -788,6 +819,9 @@ export class SessionService {
     const roundNo = session.rounds.length + 1;
     const base = session.latestVersion;
     const seedVersions = this.buildSeedVersions(base);
+    const seedFiles = base === undefined ? options.seedFiles : undefined;
+    const initialSeedName =
+      seedFiles !== undefined && seedFiles.length > 0 ? seedFiles[0]!.targetName : undefined;
     const sessionRounds = session.settings.rounds;
     const severeOnly = options.severeOnly === true || session.settings.severeOnly === true;
     const baseline = resolveRoundSettings({
@@ -812,7 +846,7 @@ export class SessionService {
     const runInput: Record<string, unknown> = {
       user_message: options.message,
       requirement: options.message,
-      input_kind: base !== undefined ? 'existing' : 'requirement',
+      input_kind: base !== undefined || initialSeedName !== undefined ? 'existing' : 'requirement',
       round_context: roundContext,
       maxIterations: baseline.rounds,
       roundsMode: baseline.roundsMode,
@@ -825,16 +859,20 @@ export class SessionService {
               sha256: base.fingerprint,
             },
           }
-        : {}),
+        : initialSeedName !== undefined
+          ? { code_ref: { kind: 'version', ref: initialSeedName } }
+          : {}),
     };
     const runId = options.runId ?? generateRunId(now);
     const previousRound = session.rounds[session.rounds.length - 1];
     const modelRef =
-      session.settings.modelRef ?? this.options.defaultModelRef;
+      options.modelRef ?? session.settings.modelRef ?? this.options.defaultModelRef;
     const disableExec =
-      session.settings.disableExec !== undefined
-        ? session.settings.disableExec
-        : this.options.disableExec;
+      options.disableExec !== undefined
+        ? options.disableExec
+        : session.settings.disableExec !== undefined
+          ? session.settings.disableExec
+          : this.options.disableExec;
     const projectId = session.settings.projectId ?? this.options.projectId;
     const run = await runWorkflow(
       this.buildRunOptions({
@@ -845,7 +883,9 @@ export class SessionService {
         kind: 'session_round',
         runInput,
         seedVersions,
+        ...(seedFiles !== undefined && seedFiles.length > 0 ? { seedFiles } : {}),
         ...(modelRef !== undefined ? { modelRef } : {}),
+        ...(options.thinking !== undefined ? { thinking: options.thinking } : {}),
         ...(disableExec !== undefined ? { disableExec } : {}),
         ...(projectId !== undefined ? { projectId } : {}),
         ...(options.signal !== undefined ? { signal: options.signal } : {}),
@@ -954,6 +994,16 @@ export class SessionService {
       };
     } else if (base !== undefined) {
       nextLatest = base;
+    } else if (initialSeedName !== undefined) {
+      const seeded = run.versions.find((version) => version.versionName === initialSeedName);
+      if (seeded !== undefined) {
+        nextLatest = {
+          versionName: seeded.versionName,
+          runId: run.runId,
+          fingerprint: seeded.fingerprint,
+          versionNo: seeded.versionNo,
+        };
+      }
     }
     const roundRecord = SessionRoundRecordSchema.parse({
       roundNo,
@@ -1028,6 +1078,8 @@ export class SessionService {
         severeOnly,
         rounds: { maxIterations: effectiveRounds, roundsMode: effectiveRoundsMode },
         roundsConfig: { default: config.default, limit: config.limit },
+        ...(options.modelRef !== undefined ? { modelRef: options.modelRef } : {}),
+        ...(options.disableExec !== undefined ? { disableExec: options.disableExec } : {}),
         ...(projectId !== undefined ? { projectId } : {}),
       },
       ...(nextLatest !== undefined ? { latestVersion: nextLatest } : {}),

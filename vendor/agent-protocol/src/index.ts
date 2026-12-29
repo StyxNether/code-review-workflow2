@@ -1,3 +1,4 @@
+export * from './api.js';
 export * from './canonical-json.js';
 export * from './common.js';
 export * from './config.js';
@@ -6,5 +7,6 @@ export * from './memory.js';
 export * from './messages.js';
 export * from './permissions.js';
 export * from './review.js';
+export * from './session.js';
 export * from './tools.js';
 export * from './usage.js';

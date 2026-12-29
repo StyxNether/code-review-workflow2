@@ -192,7 +192,17 @@ describe('M5 server: security baseline, auth, error envelopes and config', () =>
     const legacyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'crw2-legacy-'));
     fs.writeFileSync(
       path.join(legacyHome, 'models.json'),
-      JSON.stringify({ default: 'Provider/model-x', providers: [] }),
+      JSON.stringify({
+        default: 'Provider/model-x',
+        providers: [
+          {
+            name: 'Provider',
+            base_url: 'https://example.invalid',
+            api_key: 'sk-test-not-real',
+            models: ['model-x'],
+          },
+        ],
+      }),
     );
     fs.writeFileSync(
       path.join(legacyHome, 'settings.json'),

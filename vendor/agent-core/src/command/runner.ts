@@ -282,6 +282,8 @@ export interface RunCommandContext {
   sessionId?: string;
   callId?: string;
   signal?: AbortSignal;
+  /** Optional live output callback (masked text chunks for ephemeral tool.delta). */
+  onOutput?: (stream: 'stdout' | 'stderr', delta: string) => void;
 }
 
 export interface CommandRunner {
@@ -496,8 +498,18 @@ export function createCommandRunner(options: CommandRunnerOptions): CommandRunne
           });
         };
 
-        child.stdout?.on('data', (chunk: Buffer) => stdout.push(chunk));
-        child.stderr?.on('data', (chunk: Buffer) => stderr.push(chunk));
+        child.stdout?.on('data', (chunk: Buffer) => {
+          stdout.push(chunk);
+          if (context.onOutput !== undefined) {
+            context.onOutput('stdout', maskSecrets(chunk.toString('utf8')));
+          }
+        });
+        child.stderr?.on('data', (chunk: Buffer) => {
+          stderr.push(chunk);
+          if (context.onOutput !== undefined) {
+            context.onOutput('stderr', maskSecrets(chunk.toString('utf8')));
+          }
+        });
         child.on('error', (error) => finish(null, null, error));
         child.on('close', (code, signal) => finish(code, signal));
         child.on('exit', (code, signal) => {

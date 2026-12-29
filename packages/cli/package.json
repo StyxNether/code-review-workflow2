@@ -20,6 +20,10 @@
   },
   "dependencies": {
     "@crw2/server": "workspace:*",
-    "@crw2/workflow": "workspace:*"
+    "@crw2/workflow": "workspace:*",
+    "zod": "4.6.7"
+  },
+  "bin": {
+    "crw2": "./dist/bin.js"
   }
 }

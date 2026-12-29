@@ -133,6 +133,14 @@ export interface WorkflowHostOptions {
   readonly disableExec?: boolean;
   readonly projectId?: string;
   readonly defaultModelRef?: string;
+  /** Fallback thinking selector when neither node config nor role specifies one. */
+  readonly defaultThinking?: string;
+  /** Fallback permission mode for roles without explicit permissions. */
+  readonly defaultPermissionMode?: 'ask' | 'auto' | 'full';
+  /** Fallback compaction threshold for nodes without an explicit threshold. */
+  readonly defaultCompactionThreshold?: number;
+  /** Fallback run_command timeout when a tool call does not set timeoutMs. */
+  readonly defaultCommandTimeoutMs?: number;
   readonly contextTokenBudget?: number;
   readonly signal?: AbortSignal;
   readonly testHooks?: RuntimeTestHooks;
@@ -341,6 +349,18 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
         ...(hostHolder.current?.defaultModelRef !== undefined
           ? { defaultModelRef: hostHolder.current!.defaultModelRef }
           : {}),
+        ...(hostHolder.current?.defaultThinking !== undefined
+          ? { defaultThinking: hostHolder.current!.defaultThinking }
+          : {}),
+        ...(hostHolder.current?.defaultPermissionMode !== undefined
+          ? { defaultPermissionMode: hostHolder.current!.defaultPermissionMode }
+          : {}),
+        ...(hostHolder.current?.defaultCompactionThreshold !== undefined
+          ? { defaultCompactionThreshold: hostHolder.current!.defaultCompactionThreshold }
+          : {}),
+        ...(hostHolder.current?.defaultCommandTimeoutMs !== undefined
+          ? { defaultCommandTimeoutMs: hostHolder.current!.defaultCommandTimeoutMs }
+          : {}),
         ...(hostHolder.current?.resolveTemplate !== undefined
           ? { resolveTemplate: hostHolder.current!.resolveTemplate }
           : {}),
@@ -400,6 +420,16 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
     ...(options.disableExec !== undefined ? { disableExec: options.disableExec } : {}),
     ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),
     ...(options.defaultModelRef !== undefined ? { defaultModelRef: options.defaultModelRef } : {}),
+    ...(options.defaultThinking !== undefined ? { defaultThinking: options.defaultThinking } : {}),
+    ...(options.defaultPermissionMode !== undefined
+      ? { defaultPermissionMode: options.defaultPermissionMode }
+      : {}),
+    ...(options.defaultCompactionThreshold !== undefined
+      ? { defaultCompactionThreshold: options.defaultCompactionThreshold }
+      : {}),
+    ...(options.defaultCommandTimeoutMs !== undefined
+      ? { defaultCommandTimeoutMs: options.defaultCommandTimeoutMs }
+      : {}),
     ...(options.contextTokenBudget !== undefined
       ? { contextTokenBudget: options.contextTokenBudget }
       : {}),
@@ -438,6 +468,14 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
   };
 }
 
+export interface SeedFileVersion {
+  readonly targetName: string;
+  readonly files: readonly {
+    readonly path: string;
+    readonly content: Buffer | string;
+  }[];
+}
+
 export interface RunWorkflowOptions extends Omit<WorkflowHostOptions, 'runId' | 'runDir' | 'spec' | 'specHash'> {
   readonly spec: WorkflowSpec | unknown;
   readonly runId?: string;
@@ -448,6 +486,8 @@ export interface RunWorkflowOptions extends Omit<WorkflowHostOptions, 'runId' | 
   readonly lockOwnerId?: string;
   /** Versions seeded into the new run workspace (session/restart continuity). */
   readonly seedVersions?: readonly SeededVersionSpec[];
+  /** Initial version built from in-memory files (CLI `-f` / session initial code). */
+  readonly seedFiles?: readonly SeedFileVersion[];
 }
 
 export interface RunWorkflowResult {
@@ -738,13 +778,38 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<RunWorkf
   }
   const runDirExisted = fs.existsSync(runDir);
   fs.mkdirSync(runDir, { recursive: true });
-  if (options.seedVersions !== undefined && options.seedVersions.length > 0) {
+  if (
+    (options.seedVersions !== undefined && options.seedVersions.length > 0) ||
+    (options.seedFiles !== undefined && options.seedFiles.length > 0)
+  ) {
     const seedStore = new VersionStore({ runDir, runId, owner: options.owner, now });
+    const seededNames: string[] = [];
     try {
-      for (const seed of options.seedVersions) {
+      for (const seed of options.seedVersions ?? []) {
         seedStore.seedVersionFromDir(seed);
+        seededNames.push(seed.targetName);
+      }
+      for (const seed of options.seedFiles ?? []) {
+        seedStore.seedVersionFromEntries({
+          targetName: seed.targetName,
+          entries: seed.files.map((file) => ({
+            path: file.path,
+            content: typeof file.content === 'string' ? Buffer.from(file.content, 'utf8') : file.content,
+          })),
+          idempotencyKey: `seed-files|${seed.targetName}|${seed.files.map((file) => file.path).join(',')}`,
+        });
+        seededNames.push(seed.targetName);
       }
     } catch (error) {
+      for (const versionName of new Set(seededNames)) {
+        try {
+          options.owner
+            .prepare('DELETE FROM code_versions WHERE run_id = ? AND version_name = ?')
+            .run(runId, versionName);
+        } catch {
+          // Best-effort cleanup of partial seed index rows.
+        }
+      }
       if (!runDirExisted) {
         try {
           fs.rmSync(runDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 25 });
@@ -753,8 +818,17 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<RunWorkf
         }
       }
       const stageCode = error instanceof StagingError ? error.code : undefined;
+      const controlCode =
+        stageCode === 'version_conflict'
+          ? 'conflict'
+          : stageCode === 'limit_exceeded' ||
+              stageCode === 'path_invalid' ||
+              stageCode === 'binary_file' ||
+              stageCode === 'manifest_invalid'
+            ? 'invalid_options'
+            : 'hash_mismatch';
       throw new RunControlError(
-        stageCode === 'version_conflict' ? 'conflict' : 'hash_mismatch',
+        controlCode,
         `种子版本校验失败：${error instanceof Error ? error.message : String(error)}`,
       );
     }
@@ -993,7 +1067,10 @@ export async function resumeWorkflow(options: ResumeWorkflowOptions): Promise<Ru
       ...(record.parentSpecHash !== undefined ? { parentSpecHash: record.parentSpecHash } : {}),
       ...(record.planRecordId !== undefined ? { planRecordId: record.planRecordId } : {}),
       ...(record.depth !== undefined ? { depth: record.depth } : {}),
-      interactionMode: record.interactionMode ?? options.interactionMode ?? 'non_interactive',
+      interactionMode:
+        options.interactionMode === 'non_interactive'
+          ? 'non_interactive'
+          : record.interactionMode ?? options.interactionMode ?? 'non_interactive',
       now,
     });
     const compiled = compileWorkflow(spec, {
@@ -1352,7 +1429,9 @@ export async function continueWorkflow(
   const effectiveDisableExec = options.disableExec ?? record.disableExec ?? false;
   try {
     const effectiveInteractionMode =
-      record.interactionMode ?? options.interactionMode ?? 'non_interactive';
+      options.interactionMode === 'non_interactive'
+        ? 'non_interactive'
+        : record.interactionMode ?? options.interactionMode ?? 'non_interactive';
     const hostBundle = createWorkflowHost({
       ...options,
       disableExec: effectiveDisableExec,
@@ -1643,6 +1722,9 @@ export interface RestartFromVersionOptions
   readonly revisionId?: string;
   readonly latestRevision?: boolean;
   readonly input?: Record<string, unknown>;
+  /** Apply CLI/settings overrides to the restarted Spec (roles/nodes). */
+  readonly thinking?: string;
+  readonly permissionMode?: 'ask' | 'auto' | 'full';
 }
 
 export interface RestartFromVersionResult {
@@ -1683,6 +1765,8 @@ export async function restartFromVersion(
     revisionId,
     latestRevision,
     input: inputOption,
+    thinking: thinkingOption,
+    permissionMode: permissionModeOption,
     specRevision: _ignoredSpecRevision,
     ...rest
   } = options;
@@ -1799,9 +1883,32 @@ export async function restartFromVersion(
   const parentParallel =
     parent.spec.metadata?.templateOf === 'parallel-review' || parent.spec.id === 'parallel-review';
   const parallelReview = parallelReviewOption ?? parentParallel;
+  if (parallelReviewOption === true && !parentParallel) {
+    const parallelTemplate = getBuiltinTemplate('parallel-review');
+    if (parallelTemplate !== undefined) {
+      nextSpec = parallelTemplate;
+      specRevision = undefined;
+    }
+  }
   // --no-exec is never inherited: executable tools return to the safe default.
   const disableExec = options.disableExec === true;
 
+  if (thinkingOption !== undefined || permissionModeOption !== undefined) {
+    // The approved revision hash no longer matches once role/node overrides apply.
+    specRevision = undefined;
+    const cloned = JSON.parse(JSON.stringify(nextSpec)) as WorkflowSpec;
+    for (const role of cloned.roles) {
+      if (thinkingOption !== undefined) role.thinking = thinkingOption;
+      if (permissionModeOption !== undefined) role.permissions = permissionModeOption;
+    }
+    for (const node of cloned.nodes) {
+      if (node.type !== 'agent') continue;
+      const config = { ...(node.config ?? {}) };
+      if (thinkingOption !== undefined) config.thinking = thinkingOption;
+      if (Object.keys(config).length > 0) node.config = config;
+    }
+    nextSpec = parseWorkflowSpec(cloned);
+  }
   const declarations = resolveStateDeclarations(nextSpec);
   const input: Record<string, unknown> = {};
   const setIfDeclared = (key: string, value: unknown): void => {

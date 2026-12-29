@@ -65,6 +65,7 @@ import {
   type RunSpecResponseDto,
   type RunSummaryDto,
   type RunWorkflowResult,
+  type SeedFileVersion,
   type SeededVersionSpec,
   type SessionRoundResult,
   type SettingsSnapshotDto,
@@ -161,6 +162,7 @@ export interface StartRunParams {
   readonly disableExec?: boolean;
   readonly projectId?: string;
   readonly seedVersions?: readonly SeededVersionSpec[];
+  readonly seedFiles?: readonly SeedFileVersion[];
 }
 
 export interface StartedRun {
@@ -495,13 +497,14 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
   }
 
   const sessionSettings = safeSettings();
+  const interactionMode = options.interactionMode ?? 'interactive';
   const sessionService = new SessionService({
     owner,
     core: corePort,
     runsRoot,
     sessionsRoot,
-    roleMemory,
-    interactionMode: 'interactive',
+    ...(sessionSettings.memory.enabled ? { roleMemory } : {}),
+    interactionMode,
     approvalProvider,
     planApprovalPolicy: 'explicit',
     autoApprovePlans: false,
@@ -509,6 +512,10 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     autoApproveSpecPatches: false,
     roundsConfig: sessionSettings.rounds,
     defaultModelRef: options.defaultModelRef ?? sessionSettings.modelRef,
+    ...(sessionSettings.thinking !== undefined ? { defaultThinking: sessionSettings.thinking } : {}),
+    defaultPermissionMode: sessionSettings.permissionMode,
+    defaultCompactionThreshold: sessionSettings.compaction.threshold,
+    defaultCommandTimeoutMs: sessionSettings.command.timeoutMs,
     disableExec: sessionSettings.disableExec,
     now,
   });
@@ -977,20 +984,29 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     owner: SqliteConnectionOwner;
     core: CoreRuntimePort;
     runsRoot: string;
-    roleMemory: RoleMemoryService;
-    interactionMode: 'interactive';
+    roleMemory?: RoleMemoryService;
+    defaultThinking?: string;
+    defaultPermissionMode?: 'ask' | 'auto' | 'full';
+    defaultCompactionThreshold?: number;
+    defaultCommandTimeoutMs?: number;
+    interactionMode: 'interactive' | 'non_interactive';
     approvalProvider: UserApprovalProvider;
     planApprovalPolicy: 'explicit';
     autoApprovePlans: boolean;
     specPatchApprovalPolicy: 'explicit';
     autoApproveSpecPatches: boolean;
   } {
+    const runtimeSettings = safeSettings();
     return {
       owner,
       core: corePort,
       runsRoot,
-      roleMemory,
-      interactionMode: 'interactive',
+      ...(runtimeSettings.memory.enabled ? { roleMemory } : {}),
+      ...(runtimeSettings.thinking !== undefined ? { defaultThinking: runtimeSettings.thinking } : {}),
+      defaultPermissionMode: runtimeSettings.permissionMode,
+      defaultCompactionThreshold: runtimeSettings.compaction.threshold,
+      defaultCommandTimeoutMs: runtimeSettings.command.timeoutMs,
+      interactionMode,
       approvalProvider,
       planApprovalPolicy: 'explicit',
       autoApprovePlans: false,
@@ -1059,6 +1075,9 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
       ...(params.projectId !== undefined ? { projectId: params.projectId } : {}),
       ...(params.seedVersions !== undefined && params.seedVersions.length > 0
         ? { seedVersions: params.seedVersions }
+        : {}),
+      ...(params.seedFiles !== undefined && params.seedFiles.length > 0
+        ? { seedFiles: params.seedFiles }
         : {}),
       defaultModelRef: modelRef,
       disableExec,
@@ -1166,7 +1185,11 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
       ...(request.severeOnly !== undefined ? { severeOnly: request.severeOnly } : {}),
       ...(request.parallelReview !== undefined ? { parallelReview: request.parallelReview } : {}),
       ...(request.input !== undefined ? { input: request.input } : {}),
-      defaultModelRef: effectiveSettings.modelRef ?? options.defaultModelRef ?? 'default',
+      ...(request.disableExec !== undefined ? { disableExec: request.disableExec } : {}),
+      ...(request.thinking !== undefined ? { thinking: request.thinking } : {}),
+      ...(request.permissionMode !== undefined ? { permissionMode: request.permissionMode } : {}),
+      defaultModelRef:
+        request.modelRef ?? effectiveSettings.modelRef ?? options.defaultModelRef ?? 'default',
       signal: controller.signal,
       now,
     });

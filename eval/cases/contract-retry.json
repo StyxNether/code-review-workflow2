@@ -1,0 +1,91 @@
+{
+  "id": "contract-retry",
+  "title": "契约违规重试一次（abandoned → 重试成功）与缓存统计",
+  "kind": "workflow",
+  "workflow": "review-fix-loop",
+  "input": {
+    "input_kind": "requirement",
+    "requirement": "实现 add 函数",
+    "maxIterations": 1,
+    "roundsMode": "up-to"
+  },
+  "model": {
+    "steps": [
+      {
+        "toolCalls": [
+          {
+            "id": "c1",
+            "name": "write_file",
+            "arguments": { "path": "src/app.ts", "content": "export const x = 1;\n" }
+          }
+        ],
+        "usage": { "inputTokens": 4, "outputTokens": 1, "cachedTokens": 2 }
+      },
+      {
+        "content": "```json\n{\"files\":[]}\n```",
+        "usage": { "inputTokens": 4, "outputTokens": 1, "cachedTokens": 2 }
+      },
+      {
+        "toolCalls": [
+          {
+            "id": "c2",
+            "name": "write_file",
+            "arguments": {
+              "path": "src/app.ts",
+              "content": "export function add(a: number, b: number) {\n  return a + b;\n}\n"
+            }
+          }
+        ],
+        "usage": { "inputTokens": 4, "outputTokens": 1, "cachedTokens": 2 }
+      },
+      {
+        "content": "```json\n{\"files\":[{\"path\":\"src/app.ts\"}],\"summary\":\"实现 add\"}\n```\n",
+        "usage": { "inputTokens": 4, "outputTokens": 1, "cachedTokens": 2 }
+      },
+      {
+        "toolCalls": [{ "id": "c3", "name": "read_file", "arguments": { "path": "src/app.ts" } }],
+        "usage": { "inputTokens": 4, "outputTokens": 1, "cachedTokens": 2 }
+      },
+      {
+        "content": "```json\n{\"findings\":[],\"summary\":\"未发现问题\",\"iteration\":0,\"checked_code_version\":\"code_v1\"}\n```\n",
+        "usage": { "inputTokens": 4, "outputTokens": 1, "cachedTokens": 2 }
+      }
+    ]
+  },
+  "expect": {
+    "status": "completed",
+    "blockingCount": 0,
+    "state": {
+      "review_result": { "findings": [] }
+    },
+    "versions": ["code_v1"],
+    "findingsCount": 0,
+    "files": {
+      "code_v1": {
+        "src/app.ts": { "contains": "return a + b;", "notContains": "export const x = 1;" }
+      }
+    },
+    "contracts": {
+      "reviewResult": true,
+      "stateKeys": ["code_v1", "review_result"]
+    },
+    "trajectory": {
+      "modelCalls": 6,
+      "requiredTools": ["write_file", "read_file"],
+      "allowedTools": ["write_file", "read_file"],
+      "toolEventCount": 3,
+      "nodeWorkLogs": { "encode": 2, "review": 1 },
+      "maxAttemptsPerNode": 2,
+      "noDuplicateConsecutiveModelCalls": true,
+      "deniedApprovalDecisions": 0
+    },
+    "usage": {
+      "calls": 6,
+      "inputTokens": 24,
+      "outputTokens": 6,
+      "cachedTokens": 12,
+      "minCacheHitRate": 0.5,
+      "maxCacheHitRate": 0.5
+    }
+  }
+}

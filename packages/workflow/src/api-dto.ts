@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { IsoDateTimeSchema } from '@cra2/protocol';
+import { IsoDateTimeSchema, KNOWN_THINKING_LEVELS } from '@cra2/protocol';
 import { RunStatusSchema, SessionIdSchema, RunIdSchema, FromVersionSchema } from './dto.js';
 import type { EventEnvelopeV1 } from './dto.js';
 import type { WorkflowSpec, NodeType } from './spec.js';
@@ -192,6 +192,24 @@ export const RunStartResponseSchema = z.strictObject({
 });
 export type RunStartResponse = z.infer<typeof RunStartResponseSchema>;
 
+const BUDGET_THINKING_PATTERN = /^budget:(\d+)$/;
+
+const ThinkingSelectorSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .refine(
+    (value) => {
+      if ((KNOWN_THINKING_LEVELS as readonly string[]).includes(value)) return true;
+      const match = BUDGET_THINKING_PATTERN.exec(value);
+      if (match === null) return false;
+      const amount = Number(match[1]);
+      return Number.isSafeInteger(amount) && amount > 0;
+    },
+    { message: `thinking 必须是已知挡位（${KNOWN_THINKING_LEVELS.join(', ')}）或 budget:<n>` },
+  );
+
 export const RunRestartRequestSchema = z.strictObject({
   fromVersion: FromVersionSchema.optional(),
   revisionId: z.string().min(1).max(100).optional(),
@@ -201,6 +219,14 @@ export const RunRestartRequestSchema = z.strictObject({
   severeOnly: z.boolean().optional(),
   parallelReview: z.boolean().optional(),
   input: z.record(z.string(), z.unknown()).optional(),
+  /** CLI parity: --no-exec is explicit and never inherited from the parent run. */
+  disableExec: z.boolean().optional(),
+  /** CLI --model/--provider override for the new run. */
+  modelRef: z.string().min(1).max(200).optional(),
+  /** CLI --thinking override applied to the restarted Spec roles/nodes. */
+  thinking: ThinkingSelectorSchema.optional(),
+  /** CLI --permission-mode override applied to the restarted Spec roles. */
+  permissionMode: z.enum(['ask', 'auto', 'full']).optional(),
 });
 export type RunRestartRequest = z.infer<typeof RunRestartRequestSchema>;
 

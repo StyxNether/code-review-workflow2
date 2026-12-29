@@ -322,7 +322,22 @@ export function createPermissionEngine(options: PermissionEngineOptions = {}): P
   function requestApproval(request: PermissionRequest, decision: PermissionDecision): Approval {
     const store = requireStore();
     const paths = request.paths ?? [];
-    const credential = paths.some((item) => item.credential);
+    // A command can touch credential paths even when its cwd/path arguments do
+    // not (e.g. `cat .env`); recompute the command-level credential flag so
+    // persisted approval command/args/preview are masked consistently.
+    let commandCredential = false;
+    if (request.kind === 'execute' || request.command !== undefined) {
+      try {
+        commandCredential =
+          classifyCommand(request.command ?? '', {
+            ...(request.cwd !== undefined ? { cwd: request.cwd } : {}),
+            ...(options.workspace !== undefined ? { workspace: options.workspace } : {}),
+          }).credential === true;
+      } catch {
+        commandCredential = false;
+      }
+    }
+    const credential = paths.some((item) => item.credential) || commandCredential;
     const riskLevel: 'low' | 'medium' | 'high' =
       decision.risk.level === 'forbidden' ? 'high' : decision.risk.level;
     const reasons = decision.risk.reasons.length > 0 ? decision.risk.reasons : ['需要审批'];
@@ -337,6 +352,12 @@ export function createPermissionEngine(options: PermissionEngineOptions = {}): P
         content: credential ? maskCredentialContent(masked) : masked,
       };
     }
+    const command =
+      request.command !== undefined
+        ? credential
+          ? maskCredentialContent(maskSecrets(request.command))
+          : maskSecrets(request.command)
+        : undefined;
     const approval: Approval = {
       id: randomUUID(),
       sessionId: request.sessionId,
@@ -345,7 +366,7 @@ export function createPermissionEngine(options: PermissionEngineOptions = {}): P
       tool: request.tool,
       args: redactedArgs,
       ...(request.purpose !== undefined ? { purpose: maskSecrets(request.purpose) } : {}),
-      ...(request.command !== undefined ? { command: maskSecrets(request.command) } : {}),
+      ...(command !== undefined ? { command } : {}),
       ...(preview !== undefined ? { preview } : {}),
       risk: { level: riskLevel, reasons },
       status: 'pending',
@@ -369,6 +390,10 @@ export function createPermissionEngine(options: PermissionEngineOptions = {}): P
 
   function deriveRuleFromApproval(approval: Approval): PermissionRule | undefined {
     if (approval.tool === 'run_command' && approval.command !== undefined) {
+      // Masked (credential-touching) commands must not become session patterns.
+      if (approval.command.includes('***')) {
+        return undefined;
+      }
       return PermissionRuleSchema.parse({
         tools: ['run_command'],
         commandPattern: deriveCommandPattern(approval.command),

@@ -342,6 +342,43 @@ describe('vendor sync and verify scripts', () => {
     30_000,
   );
 
+  it(
+    'normalizes CRLF source files to LF in vendor copies and hashes',
+    () => {
+      const { root: sourceRoot } = createFakeSourceRepo();
+      writeText(
+        path.join(sourceRoot, 'packages/protocol/src/crlf.ts'),
+        `export const crlf = true;${String.fromCharCode(13)}${String.fromCharCode(10)}`,
+      );
+      const addResult = spawnSync('git', ['add', '-A'], { cwd: sourceRoot, encoding: 'utf8' });
+      expect(addResult.status).toBe(0);
+      const commitResult = spawnSync(
+        'git',
+        ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-q', '-m', 'crlf'],
+        { cwd: sourceRoot, encoding: 'utf8' },
+      );
+      expect(commitResult.status).toBe(0);
+      const targetRoot = makeTempDir('crw2-vendor-target-');
+      const syncResult = runNode(syncScript, ['--from', sourceRoot, '--root', targetRoot]);
+      expect(syncResult.status, syncResult.stderr).toBe(0);
+      const copied = readFileSync(
+        path.join(targetRoot, 'vendor/agent-protocol/src/crlf.ts'),
+        'utf8',
+      );
+      const expected = `export const crlf = true;${String.fromCharCode(10)}`;
+      expect(copied).toBe(expected);
+      expect(copied.includes(String.fromCharCode(13))).toBe(false);
+      const manifest = readManifest(targetRoot);
+      const entry = manifest.files.find(
+        (item) => item.path === 'vendor/agent-protocol/src/crlf.ts',
+      );
+      expect(entry?.sha256).toBe(createHash('sha256').update(expected, 'utf8').digest('hex'));
+      const verifyResult = runNode(verifyScript, ['--root', targetRoot]);
+      expect(verifyResult.status, verifyResult.stderr).toBe(0);
+    },
+    30_000,
+  );
+
   it('verifies the repository vendor tree by default', () => {
     const result = runNode(verifyScript, []);
     expect(result.status, result.stderr).toBe(0);

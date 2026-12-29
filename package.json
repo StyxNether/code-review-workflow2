@@ -13,7 +13,8 @@
     "test": "pnpm -r test",
     "build": "pnpm -r build",
     "verify:vendor": "node scripts/verify-vendor.mjs",
-    "sync:vendor": "node scripts/sync-agent-core.mjs"
+    "sync:vendor": "node scripts/sync-agent-core.mjs",
+    "crw2": "node packages/cli/dist/bin.js"
   },
   "devDependencies": {
     "@types/node": "24.19.5",

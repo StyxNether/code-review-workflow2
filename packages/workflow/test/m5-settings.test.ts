@@ -209,6 +209,59 @@ describe('M5 settings store: shared Web/CLI semantics', () => {
     expect(modelConflict.models.status).toBe('conflict');
     expect(modelConflict.models.conflicts.join(' ')).toContain('models.json');
   });
+
+  it('validates legacy models, merges new providers and reports conflicts without leaking keys', () => {
+    const root = tempDir();
+    const legacy = tempDir('crw2-legacy-');
+    const store = new SettingsStore({ rootDir: root, legacyHome: legacy });
+    fs.writeFileSync(
+      path.join(root, 'models.json'),
+      JSON.stringify({
+        default: 'A/a',
+        providers: [
+          { name: 'A', base_url: 'https://a.test', api_key: 'sk-target-secret', models: ['a'] },
+        ],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(legacy, 'models.json'),
+      JSON.stringify({
+        default: 'B/b',
+        providers: [
+          { name: 'A', base_url: 'https://a.test', api_key: 'sk-legacy-secret', models: ['a'] },
+          { name: 'B', base_url: 'https://b.test', api_key: 'sk-b-secret', models: ['b'] },
+        ],
+      }),
+    );
+    const imported = store.importLegacy();
+    expect(imported.models.status).toBe('conflict');
+    expect(imported.models.conflicts.join(' ')).toContain('default');
+    expect(imported.models.conflicts.join(' ')).toContain('providers.A');
+    expect(JSON.stringify(imported)).not.toContain('sk-');
+    const merged = JSON.parse(fs.readFileSync(path.join(root, 'models.json'), 'utf8')) as {
+      default: string;
+      providers: Array<{ name: string; api_key?: string }>;
+    };
+    expect(merged.default).toBe('A/a');
+    expect(merged.providers.map((provider) => provider.name)).toEqual(['A', 'B']);
+    expect(merged.providers.find((provider) => provider.name === 'A')?.api_key).toBe(
+      'sk-target-secret',
+    );
+    expect(merged.providers.find((provider) => provider.name === 'B')?.api_key).toBe(
+      'sk-b-secret',
+    );
+
+    const again = store.importLegacy();
+    expect(again.models.status).toBe('conflict');
+    const afterAgain = JSON.parse(
+      fs.readFileSync(path.join(root, 'models.json'), 'utf8'),
+    ) as { providers: Array<{ name: string }> };
+    expect(afterAgain.providers.map((provider) => provider.name)).toEqual(['A', 'B']);
+
+    fs.writeFileSync(path.join(legacy, 'models.json'), JSON.stringify(merged));
+    const identical = store.importLegacy();
+    expect(identical.models.status).toBe('already_imported');
+  });
 });
 
 describe('M5 run event subscription bridge', () => {
