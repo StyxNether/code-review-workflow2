@@ -38,6 +38,7 @@ import {
   readIndexedRunRecord,
   readJsonFileSafe,
   readStateSnapshotSafe,
+  reconcileRunsOnStartup,
   registerSpecRevision,
   restartFromVersion,
   resumeWorkflow,
@@ -364,6 +365,29 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
 
   const owner = getSqliteOwner(dbPath);
   migrateSqliteSchema(owner);
+  try {
+    const reconcile = reconcileRunsOnStartup(owner, runsRoot);
+    const repaired =
+      reconcile.rebuiltRunRecords +
+      reconcile.rebuiltWorkLogProjections +
+      reconcile.rebuiltLogProjections +
+      reconcile.quarantinedCorruptFiles +
+      reconcile.quarantinedOrphanFiles +
+      reconcile.cleanedOrphanStagingDirs +
+      reconcile.cleanedOrphanTmpDirs;
+    if (repaired > 0 || reconcile.warnings.length > 0 || reconcile.orphanRunDirs.length > 0) {
+      logger.info(
+        `启动对账完成：重建 run.json=${reconcile.rebuiltRunRecords} worklog=${reconcile.rebuiltWorkLogProjections} log=${reconcile.rebuiltLogProjections}；隔离 corrupt=${reconcile.quarantinedCorruptFiles} orphan=${reconcile.quarantinedOrphanFiles}；清理 staging=${reconcile.cleanedOrphanStagingDirs} tmp=${reconcile.cleanedOrphanTmpDirs}；孤儿 run 目录=${reconcile.orphanRunDirs.length}${
+          reconcile.warnings.length > 0 ? `；警告 ${reconcile.warnings.length} 条` : ''
+        }`,
+      );
+    }
+    for (const warning of reconcile.warnings.slice(0, 20)) {
+      logger.error(`启动对账警告：${warning}`);
+    }
+  } catch (error) {
+    logger.error('启动对账失败（服务继续启动）', error);
+  }
 
   const settings = new SettingsStore({
     rootDir: appHome,
