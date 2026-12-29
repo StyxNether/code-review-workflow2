@@ -282,6 +282,10 @@ export const RunRecordSchema = z.strictObject({
   kind: z.string().min(1),
   sessionId: z.string().regex(SESSION_ID_PATTERN, 'sessionId 格式必须为 s-YYYYMMDD-xxxx').optional(),
   parentRunId: z.string().regex(RUN_ID_PATTERN, 'parentRunId 格式必须为 r-YYYYMMDD-xxxx').optional(),
+  parentSpecHash: z.string().min(1).optional(),
+  planRecordId: z.string().min(1).optional(),
+  depth: z.number().int().min(0).optional(),
+  interactionMode: z.enum(['interactive', 'non_interactive']).optional(),
   status: z.enum(RUN_STATUSES),
   specId: z.string().min(1),
   specRevision: z.string().min(1).optional(),
@@ -339,6 +343,10 @@ export interface CreateRunRecordInput {
   readonly kind: string;
   readonly sessionId?: string;
   readonly parentRunId?: string;
+  readonly parentSpecHash?: string;
+  readonly planRecordId?: string;
+  readonly depth?: number;
+  readonly interactionMode?: 'interactive' | 'non_interactive';
   readonly status?: RunRecord['status'];
   readonly specId: string;
   readonly specRevision?: string;
@@ -368,6 +376,10 @@ export function createRunRecord(input: CreateRunRecordInput): RunRecord {
   for (const key of [
     'sessionId',
     'parentRunId',
+    'parentSpecHash',
+    'planRecordId',
+    'depth',
+    'interactionMode',
     'specRevision',
     'modelRef',
     'finishedAt',
@@ -681,6 +693,7 @@ export const WorkLogUsageEntrySchema = z.strictObject({
   cacheHitRate: z.number().min(0).max(1).optional(),
   prefixFingerprint: z.string().min(1),
 });
+export type WorkLogUsageEntry = z.infer<typeof WorkLogUsageEntrySchema>;
 
 const WORKLOG_CONTEXT_KEY_PATTERN = /^(?:r-\d{8}-[a-f0-9]{4}|s-\d{8}-[a-f0-9]{4}):[A-Za-z][A-Za-z0-9_-]*$/;
 const WORKLOG_EXECUTION_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9_-]*@[1-9]\d{0,14}$/;

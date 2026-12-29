@@ -109,7 +109,7 @@ const TOOL_DEFINITIONS = [
     name: 'remember',
     description: '向当前角色提交记忆候选（候选需校验后才提交）',
     category: 'memory',
-    sideEffect: 'staging',
+    sideEffect: 'external',
     params: z.strictObject({
       key: z.string().min(1).max(200),
       content: z.string().min(1).max(1000),

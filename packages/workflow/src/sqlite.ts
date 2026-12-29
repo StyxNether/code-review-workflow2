@@ -434,9 +434,9 @@ export function openSqliteOwnerCount(): number {
 // Schema migrations (M1 base tables)
 // ---------------------------------------------------------------------------
 
-export const CURRENT_SCHEMA_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 2;
 
-/** Tables created by M1 migrations (checkpoint tables are created by SqliteSaver.setup). */
+/** Tables created by workflow migrations (checkpoint tables are created by SqliteSaver.setup). */
 export const ALL_SQLITE_SCHEMA_TABLES = [
   'schema_migrations',
   'node_contexts',
@@ -445,6 +445,16 @@ export const ALL_SQLITE_SCHEMA_TABLES = [
   'work_logs',
   'runs',
   'run_events',
+  'node_attempts',
+  'step_journal',
+  'approvals',
+  'deletion_approvals',
+  'budget_ledger',
+  'budget_reservations',
+  'code_versions',
+  'plan_records',
+  'run_locks',
+  'spec_revisions',
 ] as const;
 
 const MIGRATION_1 = `
@@ -537,12 +547,189 @@ CREATE TABLE IF NOT EXISTS run_events (
 );
 `;
 
+const MIGRATION_2 = `
+CREATE TABLE IF NOT EXISTS node_attempts (
+  run_id TEXT NOT NULL,
+  attempt_key TEXT NOT NULL,
+  context_key TEXT NOT NULL,
+  execution_key TEXT NOT NULL,
+  execution_no INTEGER NOT NULL,
+  attempt_no INTEGER NOT NULL,
+  node_id TEXT NOT NULL,
+  node_type TEXT NOT NULL,
+  spec_hash TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('started', 'completed', 'failed', 'abandoned', 'cancelled')),
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  error_json TEXT,
+  result_json TEXT,
+  PRIMARY KEY (run_id, attempt_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_node_attempts_run_node
+  ON node_attempts (run_id, node_id, execution_no, attempt_no);
+
+CREATE TABLE IF NOT EXISTS step_journal (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  context_key TEXT NOT NULL,
+  execution_key TEXT NOT NULL,
+  attempt_key TEXT NOT NULL,
+  step_kind TEXT NOT NULL,
+  step_seq INTEGER NOT NULL,
+  call_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  request_fingerprint TEXT NOT NULL,
+  intent_json TEXT,
+  result_json TEXT,
+  result_ref TEXT,
+  status TEXT NOT NULL CHECK (status IN ('intent', 'completed', 'failed', 'interrupted')),
+  error_json TEXT,
+  created_at TEXT NOT NULL,
+  committed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_step_journal_attempt
+  ON step_journal (run_id, attempt_key, step_seq);
+
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  execution_no INTEGER NOT NULL,
+  attempt_no INTEGER NOT NULL,
+  tool_call_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'expired', 'cancelled')),
+  decision_json TEXT,
+  consumed_at TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (run_id, node_id, execution_no, attempt_no, tool_call_id)
+);
+
+CREATE TABLE IF NOT EXISTS deletion_approvals (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  finding_id TEXT,
+  execution_key TEXT,
+  attempt_key TEXT,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied')),
+  decision_json TEXT,
+  applied_at TEXT,
+  applied_version TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_deletion_approvals_run
+  ON deletion_approvals (run_id, node_id, path);
+
+CREATE TABLE IF NOT EXISTS budget_ledger (
+  run_id TEXT NOT NULL,
+  scope_kind TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  max_tokens INTEGER,
+  max_tool_rounds INTEGER,
+  max_node_executions INTEGER,
+  reserved_tokens INTEGER NOT NULL DEFAULT 0,
+  spent_tokens INTEGER NOT NULL DEFAULT 0,
+  tool_rounds INTEGER NOT NULL DEFAULT 0,
+  node_executions INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, scope_kind, scope_id)
+);
+
+CREATE TABLE IF NOT EXISTS budget_reservations (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  scope_kind TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('tokens', 'tool_rounds', 'node_executions')),
+  amount INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('held', 'settled', 'released')),
+  idempotency_key TEXT,
+  created_at TEXT NOT NULL,
+  settled_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_budget_reservations_idempotency
+  ON budget_reservations (run_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS code_versions (
+  run_id TEXT NOT NULL,
+  version_name TEXT NOT NULL,
+  version_no INTEGER,
+  fingerprint TEXT NOT NULL,
+  manifest_json TEXT NOT NULL,
+  commit_key TEXT,
+  approval_id TEXT,
+  execution_key TEXT,
+  attempt_key TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, version_name),
+  UNIQUE (run_id, version_no)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_code_versions_commit_key
+  ON code_versions (run_id, commit_key) WHERE commit_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS plan_records (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('proposed', 'approved', 'rejected', 'executed', 'failed')),
+  plan_json TEXT NOT NULL,
+  spec_hash TEXT,
+  spec_json TEXT,
+  child_run_id TEXT,
+  parent_run_id TEXT,
+  parent_spec_hash TEXT,
+  depth INTEGER NOT NULL DEFAULT 0,
+  decision_json TEXT,
+  reason TEXT,
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS run_locks (
+  run_id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  acquired_at TEXT NOT NULL,
+  heartbeat_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS spec_revisions (
+  id TEXT PRIMARY KEY,
+  workflow_id TEXT NOT NULL,
+  parent_revision_id TEXT,
+  spec_json TEXT NOT NULL,
+  spec_hash TEXT NOT NULL,
+  patch_json TEXT,
+  diff TEXT,
+  actor TEXT NOT NULL,
+  rationale TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('proposed', 'approved', 'rejected')),
+  created_at TEXT NOT NULL,
+  decided_at TEXT,
+  decided_by TEXT
+);
+`;
+
 interface Migration {
   readonly version: number;
   readonly sql: string;
 }
 
-const MIGRATIONS: readonly Migration[] = [{ version: 1, sql: MIGRATION_1 }];
+const MIGRATIONS: readonly Migration[] = [
+  { version: 1, sql: MIGRATION_1 },
+  { version: 2, sql: MIGRATION_2 },
+];
 
 export interface MigrationResult {
   readonly fromVersion: number;

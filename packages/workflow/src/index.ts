@@ -15,6 +15,13 @@ export * from './checkpoint.js';
 export * from './records.js';
 export * from './reconciler.js';
 export * from './context.js';
+export * from './core-port.js';
+export * from './contracts.js';
+export * from './persistence.js';
+export * from './staging.js';
+export * from './plans.js';
+export * from './runtime.js';
+export * from './engine.js';
 export * from './protocol.js';
 
 export type WorkflowEventEnvelope = EventEnvelope<unknown>;

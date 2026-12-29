@@ -93,7 +93,7 @@ describe('mermaid export', () => {
     const spec = parseWorkflowSpec(BUILTIN_TEMPLATES['parallel-review']);
     const mermaid = exportWorkflowMermaid(spec, 'sha256:test');
     expect(mermaid).toContain('%% specHash: sha256:test');
-    expect(mermaid).toContain('%% state.findings_correctness: reducer=mergeFindings type=findings');
+    expect(mermaid).toContain('%% state.findings_correctness: reducer=replace type=findings');
     expect(mermaid).toContain('merge_reviews{{"merge_reviews<br/>merge · findings"}}');
     expect(mermaid).toContain('reviewer');
     expect(mermaid).toContain('prepare --> review_correctness');

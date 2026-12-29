@@ -82,7 +82,7 @@ describe('SQLite single connection owner', () => {
     const first = migrateSqliteSchema(owner);
     expect(first.fromVersion).toBe(0);
     expect(first.toVersion).toBe(CURRENT_SCHEMA_VERSION);
-    expect(first.applied).toEqual([1]);
+    expect(first.applied).toEqual(Array.from({ length: CURRENT_SCHEMA_VERSION }, (_, index) => index + 1));
     const second = migrateSqliteSchema(owner);
     expect(second.applied).toEqual([]);
     expect(second.toVersion).toBe(CURRENT_SCHEMA_VERSION);

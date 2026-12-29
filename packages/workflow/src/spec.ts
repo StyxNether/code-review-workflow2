@@ -439,6 +439,11 @@ export type WorkflowMemory = z.infer<typeof WorkflowMemorySchema>;
 export const WorkflowMetadataSchema = z.strictObject({
   tags: z.array(z.string().min(1)).optional(),
   templateOf: z.string().min(1).optional(),
+  /** Plan child Spec provenance (Design §5.7): immutable parent source. */
+  parentRunId: z.string().min(1).optional(),
+  parentSpecHash: z.string().min(1).optional(),
+  planRecordId: z.string().min(1).optional(),
+  depth: z.number().int().min(0).optional(),
 });
 export type WorkflowMetadata = z.infer<typeof WorkflowMetadataSchema>;
 
@@ -1141,10 +1146,14 @@ export function validateWorkflowSpec(input: unknown): WorkflowSpecValidationResu
       for (const [outputIndex, key] of node.outputs.entries()) {
         const declaration = stateDeclarations.get(key);
         if (declaration === undefined) continue;
-        if (node.strategy === 'findings' && declaration.reducerKind !== 'mergeFindings') {
+        if (
+          node.strategy === 'findings' &&
+          (declaration.type !== 'findings' ||
+            (declaration.reducerKind !== 'mergeFindings' && declaration.reducerKind !== 'replace'))
+        ) {
           push(
             `nodes[${index}].outputs[${outputIndex}]`,
-            `merge 节点 "${node.id}" strategy=findings 的输出 "${key}" 必须使用 mergeFindings reducer（当前为 ${declaration.reducerKind}）`,
+            `merge 节点 "${node.id}" strategy=findings 的输出 "${key}" 必须使用 mergeFindings reducer 或 findings 类型 replace reducer（当前为 ${declaration.reducerKind}/${declaration.type}）`,
           );
         }
         if (node.strategy === 'usage' && declaration.reducerKind !== 'sumUsage') {
@@ -1353,7 +1362,7 @@ export function validateWorkflowSpec(input: unknown): WorkflowSpecValidationResu
           for (const b of exclusive2) {
             if (a === b) continue;
             const [first, second] = a < b ? [a, b] : [b, a];
-            parallelPairs.set(`${first} ${second}`, { a: first, b: second });
+            parallelPairs.set(`${first}\u0000${second}`, { a: first, b: second });
           }
         }
       }

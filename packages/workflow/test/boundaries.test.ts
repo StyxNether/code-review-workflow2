@@ -220,8 +220,11 @@ describe('workspace dependency direction', () => {
     }
   });
 
-  it('vendored @cra2/core depends on @cra2/protocol via workspace protocol', () => {
+  it('vendored @cra2/core depends on @cra2/protocol via workspace protocol and never on H2 packages', () => {
     const manifest = readManifest('@cra2/core');
-    expect(manifest.dependencies).toEqual({ '@cra2/protocol': 'workspace:*' });
+    expect(manifest.dependencies?.['@cra2/protocol']).toBe('workspace:*');
+    for (const name of Object.keys(manifest.dependencies ?? {})) {
+      expect(name.startsWith('@crw2/')).toBe(false);
+    }
   });
 });

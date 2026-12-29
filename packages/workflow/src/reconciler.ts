@@ -19,6 +19,7 @@ import {
   type WorkLogRecord,
 } from './records.js';
 import { WorkflowEventTypeSchema } from './event-types.js';
+import { VersionStore } from './staging.js';
 
 export interface ReconcileReport {
   readonly scannedRuns: number;
@@ -30,6 +31,9 @@ export interface ReconcileReport {
   readonly quarantinedCorruptFiles: number;
   readonly quarantinedOrphanFiles: number;
   readonly corruptIndexRows: number;
+  readonly rebuiltVersionIndexRows: number;
+  readonly cleanedOrphanTmpDirs: number;
+  readonly cleanedOrphanStagingDirs: number;
   readonly orphanRunDirs: readonly string[];
   readonly warnings: readonly string[];
 }
@@ -368,7 +372,38 @@ export function reconcileRunsOnStartup(
     rebuiltLogProjections += 1;
   }
 
-  // 5. Report run directories not present in SQLite (never touched otherwise).
+  // 5. Version index rebuild + orphan staging/tmp cleanup per indexed run.
+  let rebuiltVersionIndexRows = 0;
+  let cleanedOrphanTmpDirs = 0;
+  let cleanedOrphanStagingDirs = 0;
+  for (const runId of indexedRunIds) {
+    const runDir = resolveRunDir(runsRoot, runId);
+    if (runDir === undefined) continue;
+    try {
+      const lockRow = owner
+        .prepare('SELECT heartbeat_at FROM run_locks WHERE run_id = ?')
+        .get(runId) as { heartbeat_at: string } | undefined;
+      const lockAge = lockRow !== undefined ? Date.now() - Date.parse(lockRow.heartbeat_at) : Number.POSITIVE_INFINITY;
+      if (lockRow !== undefined && Number.isFinite(lockAge) && lockAge <= 30 * 60 * 1000) {
+        continue;
+      }
+      const store = new VersionStore({ runDir, runId, owner });
+      rebuiltVersionIndexRows += store.syncVersionIndexFromDisk();
+      const activeRows = owner
+        .prepare("SELECT attempt_key FROM node_attempts WHERE run_id = ? AND status = 'started'")
+        .all(runId) as Array<{ attempt_key: string }>;
+      const activeAttempts = new Set(activeRows.map((row) => row.attempt_key));
+      const cleaned = store.cleanupOrphans(activeAttempts);
+      cleanedOrphanTmpDirs += cleaned.removedTmpDirs.length;
+      cleanedOrphanStagingDirs += cleaned.removedStagingDirs.length;
+    } catch (error) {
+      warnings.push(
+        `run ${runId} 版本/staging 对账失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  // 6. Report run directories not present in SQLite (never touched otherwise).
   const orphanRunDirs = scannedRunDirs.filter((runId) => !indexedRunIds.has(runId));
   for (const runId of orphanRunDirs) {
     const fallback = readRunRecordWithFallback(path.join(runsRoot, runId));
@@ -387,6 +422,9 @@ export function reconcileRunsOnStartup(
     quarantinedCorruptFiles,
     quarantinedOrphanFiles,
     corruptIndexRows,
+    rebuiltVersionIndexRows,
+    cleanedOrphanTmpDirs,
+    cleanedOrphanStagingDirs,
     orphanRunDirs,
     warnings,
   };

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { Annotation, Command, END, START, StateGraph, interrupt } from '@langchain/langgraph';
 import type { BaseCheckpointSaver } from '@langchain/langgraph-checkpoint';
 import { canonicalJson } from '@cra2/protocol';
+import { BudgetExhaustedError } from './contracts.js';
 import {
   compileCondition,
   evaluateCondition,
@@ -385,7 +386,7 @@ export function compileWorkflow(
         spec.limits.maxNodeExecutions !== undefined &&
         executions + 1 > spec.limits.maxNodeExecutions
       ) {
-        throw new Error(
+        throw new BudgetExhaustedError(
           `节点执行次数超过上限 maxNodeExecutions=${spec.limits.maxNodeExecutions}（拦截节点 "${node.id}"）`,
         );
       }
@@ -395,7 +396,7 @@ export function compileWorkflow(
           ? stateRecord._fixExecutions.length
           : 0;
         if (fixExecutions + 1 > spec.limits.maxFixRounds) {
-          throw new Error(
+          throw new BudgetExhaustedError(
             `修复轮次超过上限 maxFixRounds=${spec.limits.maxFixRounds}（拦截节点 "${node.id}"）`,
           );
         }
