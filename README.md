@@ -4,7 +4,7 @@
 
 TypeScript + Web 重做版，Web 为主、薄 CLI 为辅。核心 Agent 运行时、工具、LLM、配置与记忆基础通过 `CoreRuntimePort v1` 复用 `code-review-agent2`（以源码 vendoring 方式收录于 `vendor/agent-core` 与 `vendor/agent-protocol`，来源见 `vendor/VENDOR.json`）。
 
-> **开发中：M0 完成** — 当前仓库仅包含 M0 脚手架、vendor 基线、Spec Zod 初版与测试基线；M1–M6 功能及下文 `crw2` 命令为目标形态（`crw2 run` / `crw2 review` 等命令将在 M6 交付）。
+> **开发中：M1 完成** — 当前仓库包含 M0 脚手架/vendor 基线与 M1：完整 Spec Schema 与语义校验、LangGraph 编译（条件/循环/并行/合并/mermaid/specHash）、内置模板骨架、State/reducer 与终态优先级、SqliteSaver checkpoint 中断续跑冒烟、记录原语（原子写/WorkLogRecord/SQLite 单连接/启动对账器）、协议 DTO 与 NodeContext 端口存根；M2–M6 功能及下文 `crw2` 命令为目标形态（`crw2 run` / `crw2 review` 等命令将在 M6 交付）。
 
 > 设计文档见 [docs/Design.md](docs/Design.md)。
 
@@ -101,7 +101,7 @@ crw2 serve                             # Web
 
 ## 开发
 
-当前状态：**M0 完成**（pnpm workspace、vendor 同步/校验、Spec Zod 初版与测试基线，commit `1914233`）。M1–M6 尚未实现；`crw2 run`/`crw2 review` 等命令目标在 M6 交付。
+当前状态：**M1 完成**（Spec 编译器与图、checkpoint 冒烟、记录/协议原语与 NodeContext 存根，commit `f76618a`；M0 基线 commit `1914233`）。M2–M6 尚未实现；`crw2 run`/`crw2 review` 等命令目标在 M6 交付。
 
 ```bash
 pnpm install
@@ -116,7 +116,7 @@ pnpm verify:vendor        # 校验 vendor/agent-core 与 VENDOR.json 一致
 ## 路线图
 
 - [x] M0 脚手架与 vendor 基线
-- [ ] M1 Spec 编译器与图/记录原语（含 checkpointer 冒烟与 DTO schema）
+- [x] M1 Spec 编译器与图/记录原语（含 checkpointer 冒烟与 DTO schema）
 - [ ] M2 节点运行时与契约（含 staging/持久化执行/计划执行）
 - [ ] M3 节点上下文与角色记忆
 - [ ] M4 会话与编排器（含动态计划/补丁/续跑拆分）

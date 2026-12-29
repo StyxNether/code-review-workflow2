@@ -858,7 +858,7 @@ type EventType =
 
 ## 18. 里程碑（H2）
 
-> 当前状态：**M0 已完成**（commit `1914233`，验收记录见 `docs/PROGRESS.md`；M0 交付物：pnpm workspace、TS/ESLint/Vitest 骨架、vendor 同步/校验、Spec Zod 初版与测试基线）。以下为剩余里程碑规划。
+> 当前状态：**M1 已完成**（commit `f76618a`；M0 基线 commit `1914233`，验收记录见 `docs/PROGRESS.md`；M1 交付物：完整 Spec Schema/语义校验与内置模板、LangGraph 编译与 mermaid/specHash、State/reducer/终态优先级、SqliteSaver checkpoint interrupt/resume 冒烟、记录原语/SQLite 单连接所有者/启动对账器、版本化 DTO 与 NodeContext 端口存根）。以下为剩余里程碑规划。
 
 | 里程碑 | 内容 | 验收 |
 |--------|------|------|
