@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { IsoDateTimeSchema } from './common.js';
+import { PermissionModeSchema } from './permissions.js';
 
 export const EVENT_TYPES = [
   'session.updated',
@@ -49,6 +50,22 @@ export const EventEnvelopeBaseSchema = z.strictObject({
   type: EventTypeSchema,
   data: z.unknown(),
 });
+
+/** Payload of `session.model_changed` (Design §12.3). */
+export const SessionModelChangedDataSchema = z.strictObject({
+  from: z.string().min(1),
+  to: z.string().min(1),
+  reEvaluatedBudget: z.boolean(),
+});
+export type SessionModelChangedData = z.infer<typeof SessionModelChangedDataSchema>;
+
+/** Payload of `permission.mode_changed` (Design §12.3). */
+export const PermissionModeChangedDataSchema = z.strictObject({
+  from: PermissionModeSchema,
+  to: PermissionModeSchema,
+  changedBy: z.string().min(1),
+});
+export type PermissionModeChangedData = z.infer<typeof PermissionModeChangedDataSchema>;
 
 /** Builds an envelope schema with a typed `data` payload. */
 export function eventEnvelopeSchema<T>(dataSchema: z.ZodType<T>): z.ZodType<EventEnvelope<T>> {

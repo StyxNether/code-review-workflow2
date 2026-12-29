@@ -1,15 +1,263 @@
 {
   "sourceRepo": "https://github.com/StyxNether/code-review-agent2.git",
-  "sourceCommit": "b1cf4135abc43365d260628bf3f114d1b7959eb2",
-  "syncedAt": "2026-12-29T03:38:56.690Z",
+  "sourceCommit": "802b81a4181934cfea2fc509eb0d3cf220b90df0",
+  "syncedAt": "2026-12-29T07:34:40.679Z",
   "files": [
     {
       "path": "vendor/agent-core/package.json",
-      "sha256": "3f91a554e9a5616692580b32f10458794127238767e41b6ca86e4f705519d502"
+      "sha256": "607c014717f790a22fb788b8a384e4e08793eb9d1755c6475b5550072aa3de91"
+    },
+    {
+      "path": "vendor/agent-core/src/command/env.ts",
+      "sha256": "9831182d0256061b0abe76731cc1360158d7c18a499fef89d92051361d798a22"
+    },
+    {
+      "path": "vendor/agent-core/src/command/index.ts",
+      "sha256": "27793f15db68d8721bac940a68fb1bbbbd41c31a1391ff922625c4bb7b19811a"
+    },
+    {
+      "path": "vendor/agent-core/src/command/runner.ts",
+      "sha256": "5357af78b063c21090e3253b207f9bf1cd888242314e8747376bc0e9d34b2e20"
+    },
+    {
+      "path": "vendor/agent-core/src/command/shell.ts",
+      "sha256": "7bf1b835a316a3107b1bf24c9eda682f21e90e726b412afd292bd232238ab532"
+    },
+    {
+      "path": "vendor/agent-core/src/config/env-vars.ts",
+      "sha256": "09952061c6475c74830bb15b7ecc4835fa1be3457ac5164fb04b0c740de71a0d"
+    },
+    {
+      "path": "vendor/agent-core/src/config/errors.ts",
+      "sha256": "1a3a997a9c4c95556678158b854988fccdd3579dc15e90e094b72183948cc417"
+    },
+    {
+      "path": "vendor/agent-core/src/config/file-io.ts",
+      "sha256": "3a608b74355a9ace707f239f8decb6576b99cf85165bf18c56540626bc24667a"
+    },
+    {
+      "path": "vendor/agent-core/src/config/index.ts",
+      "sha256": "3c921ce7bbd4062bf56b50a6b26d30c3114ed78087b6d7fa829f2f013d39c898"
+    },
+    {
+      "path": "vendor/agent-core/src/config/key-mask.ts",
+      "sha256": "6567051e342952e8ec2655d1abb8b1d043167b0edc9a97398a73b198d7748d6e"
+    },
+    {
+      "path": "vendor/agent-core/src/config/legacy.ts",
+      "sha256": "1b0ef6ec47b59818363c18bcd4e2ee6fce595f5b3ea779571ca989b811d517e9"
+    },
+    {
+      "path": "vendor/agent-core/src/config/models.ts",
+      "sha256": "d07a872ae8570cfdd5267327a193416c9087aa84ba9ed397f33e8be3415b89e1"
+    },
+    {
+      "path": "vendor/agent-core/src/config/paths.ts",
+      "sha256": "d80962c9a82c043325cc3de99e21378f6e82ada8cf551352337c39f74ce4ca7f"
+    },
+    {
+      "path": "vendor/agent-core/src/config/presets.ts",
+      "sha256": "ba223c876508140c30b8de99528689965acbe6800557167e300fc2a90d2ab5c8"
+    },
+    {
+      "path": "vendor/agent-core/src/config/service.ts",
+      "sha256": "bbd4bc3c96f71e8cd3870d30920d565f7204f313dcdac42efa44298748597621"
+    },
+    {
+      "path": "vendor/agent-core/src/config/settings.ts",
+      "sha256": "9316164cda9c983e1aee5c1a57bbe29a217dd195d73fbf034e7e8008eea593a1"
+    },
+    {
+      "path": "vendor/agent-core/src/config/validation.ts",
+      "sha256": "23ec3eb539f9bd0ca433a87bd4e029b31db70c186be89bb8ffc48b86d267ca9d"
+    },
+    {
+      "path": "vendor/agent-core/src/files/apply-patch.ts",
+      "sha256": "b1628f4173bbc4a3ab6ae522d15b5073fc823ac4c519bf5b0e3893091023f82c"
+    },
+    {
+      "path": "vendor/agent-core/src/files/binary.ts",
+      "sha256": "c9ff498dfb61637565d2655b6322bdeba31c037b5bace1f9e1db38683552e9f8"
+    },
+    {
+      "path": "vendor/agent-core/src/files/diff.ts",
+      "sha256": "1c9f2e4b3545de5bcf62ba81bd7edc1c1252771958469934a068c00c23af3493"
+    },
+    {
+      "path": "vendor/agent-core/src/files/edit-file.ts",
+      "sha256": "ed373d81bcabdfbbad36abfdf24100e87ffd2cfa72b75edf3102926a89e6784e"
+    },
+    {
+      "path": "vendor/agent-core/src/files/encoding.ts",
+      "sha256": "b3205c859e214b825e16d5ed5aa45cf7f42f3c8b185d7cfc8e6579a140712f8d"
+    },
+    {
+      "path": "vendor/agent-core/src/files/eol.ts",
+      "sha256": "3f48578fa7e1641a80d392a3eefaadfd7a977e8ad9d711caffa946c4abaab7cf"
+    },
+    {
+      "path": "vendor/agent-core/src/files/index.ts",
+      "sha256": "b76beef2ae524a8e5946dcd5a4a54b048e02f39e299daf08a0f1e8006b722264"
+    },
+    {
+      "path": "vendor/agent-core/src/files/normalize.ts",
+      "sha256": "908621c01964b86bfea7e6b3e5fe0d2be19f7e8c54afc6a01ee350434c773570"
+    },
+    {
+      "path": "vendor/agent-core/src/files/patch-parser.ts",
+      "sha256": "3903f12e9e636adcfaa1a85d4ba68b2ed5df4d15cde9e9f39c88e7a65fe67999"
+    },
+    {
+      "path": "vendor/agent-core/src/files/read-file.ts",
+      "sha256": "4799d879c0fb6939234ebfdd70bb3b879c7c18685585e3f0165f454155ca2229"
+    },
+    {
+      "path": "vendor/agent-core/src/files/read-tracker.ts",
+      "sha256": "7ebe4098be7030e719538a3b61df45ab65e0b25b270bc10e61436bf04f3f1dd0"
+    },
+    {
+      "path": "vendor/agent-core/src/files/write-file.ts",
+      "sha256": "32177ca1d81542da3b7be667a47e6bfb6bb340ccc8b6724d7128fd759503a07a"
     },
     {
       "path": "vendor/agent-core/src/index.ts",
-      "sha256": "0939c7bab29035b182f2979464a449f3ab1dc1911353db2bca8121fab0cc3542"
+      "sha256": "87d8bd5daa5dc6f7345e814ba88503427844eede7664a0ed13be26c77287815a"
+    },
+    {
+      "path": "vendor/agent-core/src/llm/errors.ts",
+      "sha256": "382387ee97a2ef4653d3a4c14fa91bc01c7721753ccd71da20b21965c55f6867"
+    },
+    {
+      "path": "vendor/agent-core/src/llm/index.ts",
+      "sha256": "1577007a538e14df759b7e92c5965d65c00703015eae4edf787df8b8481672f8"
+    },
+    {
+      "path": "vendor/agent-core/src/llm/model.ts",
+      "sha256": "f9159fc2ce2b081eac9997ac13c7c9d98774ec6da33745a6d9b2540b6147f8d2"
+    },
+    {
+      "path": "vendor/agent-core/src/llm/probe.ts",
+      "sha256": "917451320a26a95d6fba45d329b7acd65909b9d00a4e8597f02fc83279c71cd5"
+    },
+    {
+      "path": "vendor/agent-core/src/llm/thinking.ts",
+      "sha256": "b66229eb024bb98323b702c42e17d1bd620fa7e4f1bd826a91c28f687a65c67e"
+    },
+    {
+      "path": "vendor/agent-core/src/llm/usage.ts",
+      "sha256": "053325a3bc0ae1a233747b43c5f37111d2faa2ae02d60e5aa0621bcad78e741a"
+    },
+    {
+      "path": "vendor/agent-core/src/permissions/engine.ts",
+      "sha256": "e84bbb6c8228728873089d5503cf5bca1166b9fc607d899705853bc8ae0a66b7"
+    },
+    {
+      "path": "vendor/agent-core/src/permissions/index.ts",
+      "sha256": "3e93b4bfd42b37a0c192998bb75757a64440dd2d5c147a8f4215ed5f621ed3d3"
+    },
+    {
+      "path": "vendor/agent-core/src/permissions/redact.ts",
+      "sha256": "2ab183087c6fbdac525efb4808c8f29a374d7c31d8d92631ab757eb434c727ed"
+    },
+    {
+      "path": "vendor/agent-core/src/permissions/risk.ts",
+      "sha256": "fdb21ae7c7d605d5540bf0c54fa206c475b9d816d6a21e84e0e6c188a54cfe76"
+    },
+    {
+      "path": "vendor/agent-core/src/permissions/rules.ts",
+      "sha256": "3bd8a0cd3c29b8071f0858c41df556a53d7d34602b0b12ae5735a127e35c5e80"
+    },
+    {
+      "path": "vendor/agent-core/src/search/glob.ts",
+      "sha256": "d410ae23858a1122a8f1edc198bad35aa79d26aacf56facbf3c1e7b250acd8bc"
+    },
+    {
+      "path": "vendor/agent-core/src/search/grep.ts",
+      "sha256": "84f650ced30caead565f2ef8f9eb59792c57f89005d675911ae4950b342d5aa2"
+    },
+    {
+      "path": "vendor/agent-core/src/search/index.ts",
+      "sha256": "c9656849814693980a1c0dfb354db6446834ff5ee18f5a58e4d6ec582d2142d3"
+    },
+    {
+      "path": "vendor/agent-core/src/search/list-dir.ts",
+      "sha256": "28c39846eef625c25fa10a91e41a658a7b443351db58b5e69fa5178d4b5d5dee"
+    },
+    {
+      "path": "vendor/agent-core/src/storage/approval-store.ts",
+      "sha256": "dc7c17f9e348b70e96e860810a6cb89b40e90f8c39cf7934541d5985f4e71f46"
+    },
+    {
+      "path": "vendor/agent-core/src/storage/database.ts",
+      "sha256": "4f6e99498317c5f0090aae61b69e44b2811ac4682d4ac018e76b472c5a733b32"
+    },
+    {
+      "path": "vendor/agent-core/src/storage/errors.ts",
+      "sha256": "84e787b07fd5e1f74131792fae0b885f55fcaa38897dc7943c530c338a4a5b2d"
+    },
+    {
+      "path": "vendor/agent-core/src/storage/index.ts",
+      "sha256": "202d0b41eb36646d6ee32e8f5dd6ee784f33fe68698ce4b0036bcf562690eea9"
+    },
+    {
+      "path": "vendor/agent-core/src/storage/migrations.ts",
+      "sha256": "247c178de0f0a34e2c365bf74cdf8002db363cda2a12757db465c702841b2a21"
+    },
+    {
+      "path": "vendor/agent-core/src/storage/patch-journal.ts",
+      "sha256": "68dbe9a5531883652849bde66fc71ddd10ff1871ab7ab7b604a769d50b2c3d97"
+    },
+    {
+      "path": "vendor/agent-core/src/storage/patch-recovery.ts",
+      "sha256": "83a3a3472f7303180c588758d6b453597797b344b1392ba491eb2c5186fcbb6b"
+    },
+    {
+      "path": "vendor/agent-core/src/storage/schema.ts",
+      "sha256": "22d55dff2c76381ecd8d6616831b3e36ed551dcb5e9222065049d765139de715"
+    },
+    {
+      "path": "vendor/agent-core/src/storage/snapshot-store.ts",
+      "sha256": "8374e4ee27e9eebc9308a4ba89a17099da6f854505894ed641c82cefc70877ea"
+    },
+    {
+      "path": "vendor/agent-core/src/storage/workspace-store.ts",
+      "sha256": "fcb94866bb9e9f4f98f3bebf72b4a84c292a16606c2147452bdc13e87c14b9a0"
+    },
+    {
+      "path": "vendor/agent-core/src/tools/artifacts.ts",
+      "sha256": "e0a3d4870d7282ca8db501528390bd8f9ee147b2783894c270f5040a271db093"
+    },
+    {
+      "path": "vendor/agent-core/src/tools/builtin.ts",
+      "sha256": "0bcdf5120e90699535737807327cb9f67c258371ca576f36fa80514b4a1379fa"
+    },
+    {
+      "path": "vendor/agent-core/src/tools/index.ts",
+      "sha256": "c0ddc1aa7c628bc0793be627dacc26fc0ccf09e655c9d5550c7e07b93740a5c6"
+    },
+    {
+      "path": "vendor/agent-core/src/tools/types.ts",
+      "sha256": "807da7fd528fff31152ea2a4ae2c81115a872e1c2a18219681339a4b51df5128"
+    },
+    {
+      "path": "vendor/agent-core/src/util/fs.ts",
+      "sha256": "b04adaec3af9f66b74af9cdc68de193dc7136c666f30a541978bdd9a7ee8103c"
+    },
+    {
+      "path": "vendor/agent-core/src/workspace/credentials.ts",
+      "sha256": "2d018f95e4c7d3c4ba82a10dd434ac6ca7d25bca49265bcc9387e72086874919"
+    },
+    {
+      "path": "vendor/agent-core/src/workspace/index.ts",
+      "sha256": "2e6b6f4ef8a516bf4b58489634ddde61260dbc53e4d3a787d9023d145dfa8fbc"
+    },
+    {
+      "path": "vendor/agent-core/src/workspace/path-utils.ts",
+      "sha256": "152e0f0013334543e2caa2a39df4308cc952113258e8960200f3913d2aaaaf65"
+    },
+    {
+      "path": "vendor/agent-core/src/workspace/workspace.ts",
+      "sha256": "8c418426c4001ffcc48a0e7c4ad82aec2ff460befef8028691fd8e67c54337ca"
     },
     {
       "path": "vendor/agent-core/tsconfig.build.json",
@@ -33,11 +281,11 @@
     },
     {
       "path": "vendor/agent-protocol/src/config.ts",
-      "sha256": "ac5e0e1f63b271e73c2c1b0afa81e4be47b185ef36d6c71770bedb6db465a85d"
+      "sha256": "acfca36b79bc4c1af27c5e49335535f08d3f5d0f080dc061c3a1cfe8ee5dab15"
     },
     {
       "path": "vendor/agent-protocol/src/events.ts",
-      "sha256": "3fa64890974cacb25a3edd9df14bde61bf208ea43e8921005e01a8448dab3cf3"
+      "sha256": "40cc01543193328549188910fad387af326e277c5b4b6bb7883669eaadacf441"
     },
     {
       "path": "vendor/agent-protocol/src/index.ts",
@@ -53,7 +301,7 @@
     },
     {
       "path": "vendor/agent-protocol/src/permissions.ts",
-      "sha256": "723779e329ad966f7d3118c691a45c9bfe7a1255fc5c5ba8271a70567f6c640c"
+      "sha256": "0b604f5df3bdfffab567f3207a0fe38bacb72773d3c053de7ab67a14a36cef2f"
     },
     {
       "path": "vendor/agent-protocol/src/review.ts",

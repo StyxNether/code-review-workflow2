@@ -63,10 +63,23 @@ export const PermissionRuleSchema = z
     tools: z.array(z.string().min(1)).min(1).optional(),
     commandPattern: z.string().min(1).optional(),
     pathGlob: z.string().min(1).optional(),
+    /** Matches requests whose target lies outside the workspace root. */
+    outsideWorkspace: z.boolean().optional(),
+    /** Matches requests touching credential-class paths (`.env`, `*.pem`, ...). */
+    credential: z.boolean().optional(),
     effect: PermissionEffectSchema,
     scope: PermissionRuleScopeSchema,
   })
-  .refine((rule) => rule.tools !== undefined || rule.commandPattern !== undefined || rule.pathGlob !== undefined, {
-    message: 'permission rule requires at least one of tools, commandPattern, pathGlob',
-  });
+  .refine(
+    (rule) =>
+      rule.tools !== undefined ||
+      rule.commandPattern !== undefined ||
+      rule.pathGlob !== undefined ||
+      rule.outsideWorkspace === true ||
+      rule.credential === true,
+    {
+      message:
+        'permission rule requires at least one of tools, commandPattern, pathGlob, outsideWorkspace, credential',
+    },
+  );
 export type PermissionRule = z.infer<typeof PermissionRuleSchema>;
