@@ -1,7 +1,7 @@
 {
-  "sourceRepo": "../code-review-agent2",
-  "sourceCommit": "f8e071408e5a6d5607c4fce5fac45bf81797322e",
-  "syncedAt": "2026-12-29T03:23:54.298Z",
+  "sourceRepo": "https://github.com/StyxNether/code-review-agent2.git",
+  "sourceCommit": "b1cf4135abc43365d260628bf3f114d1b7959eb2",
+  "syncedAt": "2026-12-29T03:38:56.690Z",
   "files": [
     {
       "path": "vendor/agent-core/package.json",
