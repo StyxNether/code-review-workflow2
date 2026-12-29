@@ -17,3 +17,5 @@ export interface WorkflowValidationIssueDto {
   path: string;
   message: string;
 }
+
+export * from './dto.js';

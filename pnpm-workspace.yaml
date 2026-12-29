@@ -2,6 +2,8 @@ packages:
   - 'packages/*'
   - 'vendor/agent-protocol'
   - 'vendor/agent-core'
+allowBuilds:
+  better-sqlite3: true
 minimumReleaseAgeExclude:
   - '@typescript-eslint/eslint-plugin@8.79.0'
   - '@typescript-eslint/parser@8.79.0'

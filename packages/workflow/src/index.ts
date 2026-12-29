@@ -4,7 +4,18 @@ import type { EventEnvelope } from '@cra2/protocol';
 export const WORKFLOW_PACKAGE_NAME = '@crw2/workflow' as const;
 
 export * from './spec.js';
-export type * from './protocol.js';
+export * from './template-meta.js';
+export * from './tools.js';
+export * from './conditions.js';
+export * from './state.js';
+export * from './templates.js';
+export * from './compiler.js';
+export * from './sqlite.js';
+export * from './checkpoint.js';
+export * from './records.js';
+export * from './reconciler.js';
+export * from './context.js';
+export * from './protocol.js';
 
 export type WorkflowEventEnvelope = EventEnvelope<unknown>;
 export type WorkflowCoreEventEnvelope = CoreEventEnvelope;
