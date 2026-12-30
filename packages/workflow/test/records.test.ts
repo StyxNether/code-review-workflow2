@@ -302,6 +302,11 @@ describe('WorkLogRecord envelope and projections', () => {
 
   it('redacts secrets, home paths, truncates argsSummary and sanitizes error text', () => {
     expect(redactSecrets('key=sk-secret123456 and sk-abc')).toBe('key=sk-*** and sk-***');
+    expect(redactSecrets('api_key=abc123 token: xyz password = "pw"')).toBe(
+      'api_key=*** token: *** password = "***"',
+    );
+    // Empty key/values must not consume content on the following line.
+    expect(redactSecrets('token=\nnext line secret=value')).toBe('token=\nnext line secret=***');
     const home = os.homedir();
     expect(sanitizeLogText(`path ${home}/file`)).toContain('<home>/file');
     const long = sanitizeArgsSummary({ token: 'sk-supersecret', blob: 'x'.repeat(600) });

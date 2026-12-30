@@ -838,14 +838,20 @@ export type WorkLogRecord = z.infer<typeof WorkLogRecordSchema>;
 // ---------------------------------------------------------------------------
 
 const SECRET_PATTERN = /sk-[A-Za-z0-9_-]{3,}/g;
+// Horizontal whitespace only so an empty value cannot let the match cross a
+// newline and consume the next line's text.
+const KEY_VALUE_SECRET_PATTERN =
+  /((?:api[_-]?key|token|secret|password)[ \t]*[:=][ \t]*["']?)([^\s"',;]+)/gi;
 
 function escapeRegExpPattern(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** Masks `sk-*` secrets in log/error text. */
+/** Masks `sk-*` and `key=value`-style secrets in log/error text. */
 export function redactSecrets(text: string): string {
-  return text.replace(SECRET_PATTERN, 'sk-***');
+  return text
+    .replace(SECRET_PATTERN, 'sk-***')
+    .replace(KEY_VALUE_SECRET_PATTERN, (_match, prefix: string) => `${prefix}***`);
 }
 
 /**
