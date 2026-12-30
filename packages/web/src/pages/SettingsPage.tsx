@@ -2,6 +2,14 @@ import { useCallback, useEffect, useState } from 'react';
 import type { SettingsSnapshotDto } from '@crw2/workflow/protocol';
 import { api, errorMessage } from '../api';
 import { JsonView } from '../components/JsonView';
+import { isSettingsDirty, type SettingsFormValues } from '../settings-form';
+import {
+  readStoredThemePreference,
+  setThemePreference,
+  subscribeTheme,
+  themeLabel,
+  type ThemePreference,
+} from '../theme';
 import { useApp } from '../App';
 
 /** Settings page: shared CLI/Web validation semantics, model probe, legacy import, workspaces. */
@@ -23,6 +31,12 @@ export function SettingsPage(): React.JSX.Element {
   const [importResult, setImportResult] = useState<unknown>(null);
   const [workspacePath, setWorkspacePath] = useState('');
   const [workspaceName, setWorkspaceName] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [theme, setTheme] = useState<ThemePreference>(() =>
+    readStoredThemePreference(typeof localStorage === 'undefined' ? null : localStorage),
+  );
+
+  useEffect(() => subscribeTheme(setTheme), []);
 
   const applySnapshot = useCallback((data: SettingsSnapshotDto): void => {
     setSnapshot(data);
@@ -72,6 +86,7 @@ export function SettingsPage(): React.JSX.Element {
       return;
     }
     const budget = contextTokenBudget.trim();
+    setSaving(true);
     try {
       const data = await api<SettingsSnapshotDto>('/api/config', {
         method: 'PUT',
@@ -91,6 +106,8 @@ export function SettingsPage(): React.JSX.Element {
       await refreshBootstrap();
     } catch (caught) {
       setError(errorMessage(caught));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -153,6 +170,18 @@ export function SettingsPage(): React.JSX.Element {
   };
 
   const levels = snapshot?.defaults.thinkingLevels ?? [];
+  const formValues: SettingsFormValues = {
+    modelRef,
+    thinking,
+    roundDefault,
+    roundLimit,
+    permissionMode,
+    disableExec,
+    parallelReview,
+    severeOnly,
+    contextTokenBudget,
+  };
+  const dirty = isSettingsDirty(formValues, snapshot);
 
   return (
     <div className="page" data-testid="settings-page">
@@ -172,7 +201,7 @@ export function SettingsPage(): React.JSX.Element {
         </div>
       )}
       {message !== null && (
-        <div className="notice notice-ok" data-testid="settings-message">
+        <div className="notice notice-ok" role="status" data-testid="settings-message">
           {message}
         </div>
       )}
@@ -191,6 +220,23 @@ export function SettingsPage(): React.JSX.Element {
       ) : (
       <form className="card form-grid" onSubmit={(event) => void save(event)} data-testid="settings-form">
         <h2>模型与运行</h2>
+        <label className="field">
+          <span>外观主题</span>
+          <select
+            data-testid="settings-theme"
+            value={theme}
+            onChange={(event) => {
+              const next = event.target.value as ThemePreference;
+              setThemePreference(next);
+              setTheme(next);
+            }}
+          >
+            <option value="system">跟随系统</option>
+            <option value="light">浅色</option>
+            <option value="dark">深色</option>
+          </select>
+          <span className="muted small">当前：{themeLabel(theme)}（保存在本地浏览器，仅影响界面显示）</span>
+        </label>
         <label className="field">
           <span>默认模型（modelRef）</span>
           <input
@@ -288,9 +334,14 @@ export function SettingsPage(): React.JSX.Element {
           <span>默认仅严重 findings 阻塞</span>
         </label>
         <div className="form-actions">
-          <button type="submit" className="btn btn-primary" data-testid="settings-save">
-            保存设置
+          <button type="submit" className="btn btn-primary" data-testid="settings-save" disabled={saving}>
+            {saving ? '保存中…' : '保存设置'}
           </button>
+          {dirty && (
+            <span className="badge badge-warn" data-testid="settings-dirty">
+              有未保存的更改
+            </span>
+          )}
           <button type="button" className="btn" data-testid="settings-test" onClick={() => void probe()}>
             测试模型连通性
           </button>

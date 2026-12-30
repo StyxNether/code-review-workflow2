@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { ApprovalDto } from '@crw2/workflow/protocol';
 import { errorMessage } from '../api';
+import { focusInsideDialog, isTopModal, pushModal, removeModal, trapTabKey } from '../dialog-focus';
 import { JsonView } from './JsonView';
 
 export interface ApprovalModalProps {
@@ -26,7 +27,11 @@ const DEFAULT_PROMPT: Record<string, string> = {
   spec_patch: '是否批准该 Spec 补丁提案？',
 };
 
-/** Global approval modal (Design §12): human, deletion, tool and plan approvals. */
+/**
+ * Global approval modal (Design §12): human, deletion, tool, plan and spec
+ * patch approvals with dialog semantics, Tab focus trap, Escape dismiss and
+ * focus restoration to the triggering control.
+ */
 export function ApprovalModal({
   approvals,
   visible,
@@ -37,6 +42,13 @@ export function ApprovalModal({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [index, setIndex] = useState(0);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const titleId = useId();
+  const onDismissRef = useRef(onDismiss);
+
+  useEffect(() => {
+    onDismissRef.current = onDismiss;
+  }, [onDismiss]);
 
   useEffect(() => {
     if (index >= approvals.length) setIndex(0);
@@ -45,6 +57,41 @@ export function ApprovalModal({
     setReason('');
     setError(null);
   }, [approvals[index]?.id]);
+
+  useEffect(() => {
+    if (!visible || approvals.length === 0) return;
+    const token = Symbol('approval-modal');
+    const previousFocus =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    pushModal(token);
+    const dialog = dialogRef.current;
+    if (dialog !== null) focusInsideDialog(dialog);
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (!isTopModal(token)) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onDismissRef.current();
+        return;
+      }
+      if (event.key === 'Tab' && dialogRef.current !== null) {
+        trapTabKey(event, dialogRef.current);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      removeModal(token);
+      if (previousFocus !== null && previousFocus.isConnected) {
+        try {
+          previousFocus.focus();
+        } catch {
+          // The trigger may have been removed after the state transition.
+        }
+      }
+    };
+  }, [visible, approvals.length]);
 
   if (!visible || approvals.length === 0) return null;
   const current = approvals[Math.min(index, approvals.length - 1)]!;
@@ -63,19 +110,34 @@ export function ApprovalModal({
 
   return (
     <div className="modal-overlay" data-testid="approval-modal">
-      <div className="modal-card" role="dialog" aria-modal="true" aria-label="审批请求">
+      <div
+        ref={dialogRef}
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+      >
         <div className="modal-head">
-          <h2>审批请求（{approvals.length}）</h2>
-          <button type="button" className="btn btn-small" onClick={onDismiss}>
+          <h2 id={titleId}>审批请求（{approvals.length}）</h2>
+          <button
+            type="button"
+            className="btn btn-small"
+            data-testid="approval-dismiss-btn"
+            data-autofocus
+            onClick={onDismiss}
+          >
             稍后处理
           </button>
         </div>
         {approvals.length > 1 && (
-          <div className="modal-tabs">
+          <div className="modal-tabs" role="tablist" aria-label="待审批列表">
             {approvals.map((item, itemIndex) => (
               <button
                 key={item.id}
                 type="button"
+                role="tab"
+                aria-selected={itemIndex === index}
                 className={`chip ${itemIndex === index ? 'chip-active' : ''}`}
                 onClick={() => setIndex(itemIndex)}
               >

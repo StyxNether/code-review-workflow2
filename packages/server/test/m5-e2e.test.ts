@@ -310,6 +310,15 @@ describe('M5 Web key path (Playwright, fake model injection)', () => {
   });
 
   it('runs a workflow, inspects graph/nodes/report/versions, restarts, approves deletion/human/plan and patches/memory', async () => {
+    // ---- 0. Theme toggle cycles system → light → dark → system.
+    const rootElement = page.locator('html');
+    await page.getByTestId('theme-toggle').click();
+    expect(await rootElement.getAttribute('data-theme')).toBe('light');
+    await page.getByTestId('theme-toggle').click();
+    expect(await rootElement.getAttribute('data-theme')).toBe('dark');
+    await page.getByTestId('theme-toggle').click();
+    expect(await rootElement.getAttribute('data-theme')).toBeNull();
+
     // ---- 1. Run review-fix-loop from the runs page and inspect the detail views.
     await page.getByTestId('nav-runs').click();
     await page.getByTestId('runs-page').waitFor();
@@ -322,6 +331,18 @@ describe('M5 Web key path (Playwright, fake model injection)', () => {
     expect(originalRunId).toMatch(/^r-\d{8}-[a-f0-9]{4}$/);
     await page.locator('[data-testid="graph-node-encode"][data-status="completed"]').waitFor();
     await page.locator('[data-testid="graph-node-review"][data-status="completed"]').waitFor();
+
+    // Clicking a graph node selects it and switches to its filtered work logs.
+    await page.locator('[data-testid="graph-node-encode"]').click();
+    expect(await page.getByTestId('tab-nodes').getAttribute('aria-selected')).toBe('true');
+    await page.getByTestId('worklog-card').first().waitFor();
+    expect(await page.getByTestId('node-filter-status').getAttribute('data-node-id')).toBe('encode');
+    await page.getByTestId('node-filter-all').click();
+    await page.waitForFunction(
+      () => document.querySelectorAll('[data-testid="worklog-card"]').length >= 3,
+      undefined,
+      { timeout: 10000 },
+    );
 
     await page.getByTestId('tab-timeline').click();
     await page.getByTestId('timeline-event').first().waitFor();
@@ -364,6 +385,9 @@ describe('M5 Web key path (Playwright, fake model injection)', () => {
     await page.getByTestId('start-run-btn').click();
     await waitForPath(page, /^\/runs\/r-/);
     await page.getByTestId('approval-modal').waitFor({ timeout: 20000 });
+    expect(
+      await page.getByTestId('approval-modal').getByRole('dialog').getAttribute('aria-modal'),
+    ).toBe('true');
     await page.getByTestId('deletion-approval-details').waitFor();
     expect(await page.getByTestId('approval-deletion-path').textContent()).toBe('old.txt');
     expect(await page.getByTestId('approval-deletion-sha').textContent()).toMatch(/^sha256:/);
@@ -378,6 +402,11 @@ describe('M5 Web key path (Playwright, fake model injection)', () => {
     await page.getByTestId('tab-findings').click();
     await page.getByTestId('fixes-table').waitFor();
     expect(await page.getByTestId('fixes-table').textContent()).toContain('fixed');
+    // Finding location jumps to the version containing the file and loads it.
+    await page.getByTestId('finding-locate-btn').first().click();
+    expect(await page.getByTestId('tab-versions').getAttribute('aria-selected')).toBe('true');
+    await page.getByTestId('file-content').waitFor();
+    expect(await page.getByTestId('file-content').textContent()).toContain('legacy file');
 
     // ---- 4. Human approval: interrupt → dismiss → continue → decide via header modal → complete.
     await page.getByTestId('nav-runs').click();
@@ -451,6 +480,7 @@ describe('M5 Web key path (Playwright, fake model injection)', () => {
     await page.getByTestId('settings-page').waitFor();
     await page.getByTestId('settings-form').waitFor();
     await page.getByTestId('settings-rounds-default').fill('6');
+    await page.getByTestId('settings-dirty').waitFor();
     await page.getByTestId('settings-rounds-limit').fill('5');
     await page.getByTestId('settings-save').click();
     await page.getByTestId('settings-error').waitFor({ timeout: 10000 });
@@ -474,6 +504,9 @@ describe('M5 Web key path (Playwright, fake model injection)', () => {
     await page.getByTestId('sessions-page').waitFor();
     await page.getByTestId('create-session-btn').click();
     await page.getByTestId('session-detail').waitFor();
+    await page.getByTestId('session-rounds-empty').waitFor();
+    await page.getByTestId('session-example').first().click();
+    expect(await page.getByTestId('session-message-input').inputValue()).not.toBe('');
     await page.getByTestId('session-message-input').fill('请帮我审查 add 实现');
     await page.getByTestId('session-send-btn').click();
     await page.getByTestId('approval-modal').waitFor({ timeout: 20000 });

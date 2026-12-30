@@ -1,13 +1,46 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createContext,
+  lazy,
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type { ApprovalDto, BootstrapDto } from '@crw2/workflow/protocol';
 import { api, errorMessage } from './api';
 import { ApprovalModal } from './components/ApprovalModal';
-import { MemoryPage } from './pages/MemoryPage';
-import { RunDetailPage } from './pages/RunDetailPage';
-import { RunsPage } from './pages/RunsPage';
-import { SessionsPage } from './pages/SessionsPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { WorkflowsPage } from './pages/WorkflowsPage';
+import {
+  initTheme,
+  nextThemePreference,
+  setThemePreference,
+  subscribeTheme,
+  themeLabel,
+  type ThemePreference,
+} from './theme';
+
+// Route-level code splitting keeps the initial bundle small; each page is
+// loaded on demand and wrapped in a Suspense fallback below.
+const SessionsPage = lazy(() =>
+  import('./pages/SessionsPage').then((module) => ({ default: module.SessionsPage })),
+);
+const RunsPage = lazy(() =>
+  import('./pages/RunsPage').then((module) => ({ default: module.RunsPage })),
+);
+const WorkflowsPage = lazy(() =>
+  import('./pages/WorkflowsPage').then((module) => ({ default: module.WorkflowsPage })),
+);
+const MemoryPage = lazy(() =>
+  import('./pages/MemoryPage').then((module) => ({ default: module.MemoryPage })),
+);
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage').then((module) => ({ default: module.SettingsPage })),
+);
+const RunDetailPage = lazy(() =>
+  import('./pages/run-detail/RunDetailPage').then((module) => ({ default: module.RunDetailPage })),
+);
 
 export interface AppContextValue {
   bootstrap: BootstrapDto;
@@ -32,6 +65,16 @@ const NAV_ITEMS: Array<{ to: string; label: string; match: (pathname: string) =>
   { to: '/memory', label: '角色记忆', match: (pathname) => pathname === '/memory' },
   { to: '/settings', label: '设置', match: (pathname) => pathname === '/settings' },
 ];
+
+function pageTitle(pathname: string): string {
+  if (pathname === '/' || pathname === '/sessions') return '会话';
+  if (pathname === '/runs') return '运行记录';
+  if (pathname.startsWith('/runs/')) return '运行详情';
+  if (pathname === '/workflows') return '工作流与补丁';
+  if (pathname === '/memory') return '角色记忆';
+  if (pathname === '/settings') return '设置';
+  return '页面不存在';
+}
 
 function safeDecode(segment: string): string | null {
   try {
@@ -76,7 +119,10 @@ export function App(): React.JSX.Element {
   const [pathname, setPathname] = useState(() => window.location.pathname);
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalDto[]>([]);
   const [dismissedSignature, setDismissedSignature] = useState<string | null>(null);
+  const [theme, setTheme] = useState<ThemePreference>(() => initTheme());
   const initialized = useRef(false);
+
+  useEffect(() => subscribeTheme(setTheme), []);
 
   const loadBootstrap = useCallback(async (): Promise<void> => {
     const data = await api<BootstrapDto>('/api/bootstrap');
@@ -130,6 +176,10 @@ export function App(): React.JSX.Element {
   }, []);
 
   useEffect(() => {
+    document.title = `${pageTitle(pathname)} · crw2`;
+  }, [pathname]);
+
+  useEffect(() => {
     if (status !== 'ready') return;
     void refreshApprovals();
     const timer = setInterval(() => {
@@ -177,6 +227,12 @@ export function App(): React.JSX.Element {
     });
     await refreshApprovals();
     await refreshBootstrap();
+  };
+
+  const cycleTheme = (): void => {
+    const next = nextThemePreference(theme);
+    setThemePreference(next);
+    setTheme(next);
   };
 
   if (status === 'loading') {
@@ -241,13 +297,14 @@ export function App(): React.JSX.Element {
             <strong>crw2</strong>
             <span className="muted">code-review-workflow2</span>
           </div>
-          <nav className="nav">
+          <nav className="nav" aria-label="主导航">
             {NAV_ITEMS.map((item) => (
               <a
                 key={item.to}
                 href={item.to}
                 data-testid={`nav-${item.to === '/' ? 'sessions' : item.to.slice(1)}`}
                 className={`nav-link ${item.match(pathname) ? 'nav-link-active' : ''}`}
+                aria-current={item.match(pathname) ? 'page' : undefined}
                 onClick={(event) => {
                   event.preventDefault();
                   navigate(item.to);
@@ -266,8 +323,18 @@ export function App(): React.JSX.Element {
         </aside>
         <div className="main-col">
           <header className="topbar">
-            <div className="topbar-title">{pathname === '/' ? '会话' : pathname.replace(/^\//, '')}</div>
+            <div className="topbar-title">{pageTitle(pathname)}</div>
             <div className="topbar-actions">
+              <button
+                type="button"
+                className="btn btn-small"
+                data-testid="theme-toggle"
+                aria-label={`切换主题（当前：${themeLabel(theme)}）`}
+                title="切换主题：跟随系统 → 浅色 → 深色"
+                onClick={cycleTheme}
+              >
+                主题：{themeLabel(theme)}
+              </button>
               <button
                 type="button"
                 className="btn btn-small"
@@ -288,7 +355,19 @@ export function App(): React.JSX.Element {
               </button>
             </div>
           </header>
-          <main className="content">{routeView(pathname)}</main>
+          <main className="content">
+            <Suspense
+              fallback={
+                <div className="page" data-testid="page-loading">
+                  <p className="muted" role="status">
+                    正在加载页面…
+                  </p>
+                </div>
+              }
+            >
+              {routeView(pathname)}
+            </Suspense>
+          </main>
         </div>
       </div>
       <ApprovalModal

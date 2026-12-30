@@ -1,3 +1,4 @@
+import { useId, useState } from 'react';
 import type { RunDetailDto } from '@crw2/workflow/protocol';
 
 type GraphDto = RunDetailDto['graph'];
@@ -14,7 +15,11 @@ const NODE_WIDTH = 176;
 const NODE_HEIGHT = 62;
 const COLUMN_GAP = 72;
 const ROW_GAP = 26;
+const MIN_ZOOM = 0.6;
+const MAX_ZOOM = 1.8;
+const ZOOM_STEP = 0.2;
 
+/** Layered left-to-right layout based on edge direction (ignores cycles safely). */
 function layoutGraph(nodes: GraphNode[], edges: GraphEdge[]): {
   positioned: PositionedNode[];
   width: number;
@@ -88,82 +93,162 @@ const STATUS_LABEL: Record<string, string> = {
 
 export interface GraphViewProps {
   graph: GraphDto;
+  selectedNodeId?: string | null;
+  onSelectNode?: (nodeId: string) => void;
 }
 
-/** Real-time workflow graph rendered as SVG from Spec nodes/edges + live status. */
-export function GraphView({ graph }: GraphViewProps): React.JSX.Element {
+/**
+ * Real-time workflow graph rendered as SVG from Spec nodes/edges + live status.
+ * Supports node selection (click/Enter/Space) and local zoom without external
+ * dependencies.
+ */
+export function GraphView({
+  graph,
+  selectedNodeId,
+  onSelectNode,
+}: GraphViewProps): React.JSX.Element {
+  const [zoom, setZoom] = useState(1);
+  const markerBase = useId().replace(/:/g, '');
   const { positioned, width, height, byId } = layoutGraph(graph.nodes, graph.edges);
+  const arrowId = `graph-arrow-${markerBase}`;
+  const clampZoom = (value: number): number =>
+    Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(value * 10) / 10));
+
   return (
-    <div className="graph-wrap" data-testid="run-graph">
-      <svg
-        className="graph-svg"
-        viewBox={`0 0 ${width} ${height}`}
-        width={width}
-        height={height}
-        role="img"
-        aria-label="工作流图"
-      >
-        <defs>
-          <marker
-            id="arrow"
-            viewBox="0 0 10 10"
-            refX="9"
-            refY="5"
-            markerWidth="7"
-            markerHeight="7"
-            orient="auto-start-reverse"
+    <div className="graph-shell" data-testid="run-graph">
+      <div className="graph-toolbar">
+        <button
+          type="button"
+          className="btn btn-small"
+          data-testid="graph-zoom-out"
+          aria-label="缩小工作流图"
+          disabled={zoom <= MIN_ZOOM}
+          onClick={() => setZoom((prev) => clampZoom(prev - ZOOM_STEP))}
+        >
+          −
+        </button>
+        <span className="muted small" data-testid="graph-zoom-label">
+          {Math.round(zoom * 100)}%
+        </span>
+        <button
+          type="button"
+          className="btn btn-small"
+          data-testid="graph-zoom-in"
+          aria-label="放大工作流图"
+          disabled={zoom >= MAX_ZOOM}
+          onClick={() => setZoom((prev) => clampZoom(prev + ZOOM_STEP))}
+        >
+          +
+        </button>
+        <button
+          type="button"
+          className="btn btn-small"
+          data-testid="graph-zoom-reset"
+          onClick={() => setZoom(1)}
+        >
+          重置
+        </button>
+        {onSelectNode !== undefined && <span className="muted small">点击节点查看其工作日志</span>}
+      </div>
+      <div className="graph-wrap">
+        <div
+          className="graph-zoom-inner"
+          style={{ width: Math.round(width * zoom), height: Math.round(height * zoom) }}
+        >
+          <svg
+            className="graph-svg"
+            viewBox={`0 0 ${width} ${height}`}
+            width={width}
+            height={height}
+            role="img"
+            aria-label="工作流图"
+            style={{ transform: `scale(${zoom})`, transformOrigin: 'top left' }}
           >
-            <path d="M 0 0 L 10 5 L 0 10 z" className="graph-arrow-head" />
-          </marker>
-        </defs>
-        {graph.edges.map((edge, index) => {
-          const from = byId.get(edge.from);
-          const to = byId.get(edge.to);
-          if (from === undefined || to === undefined) return null;
-          const x1 = from.x + NODE_WIDTH;
-          const y1 = from.y + NODE_HEIGHT / 2;
-          const x2 = to.x;
-          const y2 = to.y + NODE_HEIGHT / 2;
-          const backward = x2 <= x1;
-          const midX = (x1 + x2) / 2;
-          const path = backward
-            ? `M ${x1} ${y1} C ${x1 + 50} ${y1 + 60}, ${x2 - 50} ${y2 + 60}, ${x2} ${y2}`
-            : `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
-          const labelX = backward ? midX : (x1 + x2) / 2;
-          const labelY = backward ? Math.max(y1, y2) + 46 : (y1 + y2) / 2 - 6;
-          return (
-            <g key={`${edge.from}-${edge.to}-${String(index)}`} className="graph-edge">
-              <path d={path} className="graph-edge-line" markerEnd="url(#arrow)" />
-              {(edge.when !== undefined || edge.label !== undefined) && (
-                <text x={labelX} y={labelY} textAnchor="middle" className="graph-edge-label">
-                  {edge.label ?? edge.when}
-                </text>
-              )}
-            </g>
-          );
-        })}
-        {positioned.map(({ node, x, y }) => (
-          <g
-            key={node.id}
-            data-testid={`graph-node-${node.id}`}
-            data-status={node.status}
-            className={`graph-node graph-node-${node.status}${node.entry ? ' graph-node-entry' : ''}`}
-          >
-            <rect x={x} y={y} width={NODE_WIDTH} height={NODE_HEIGHT} rx={10} className="graph-node-box" />
-            <text x={x + 12} y={y + 22} className="graph-node-title">
-              {node.label}
-            </text>
-            <text x={x + 12} y={y + 40} className="graph-node-meta">
-              {node.type}
-              {node.role !== undefined ? ` · ${node.role}` : ''}
-            </text>
-            <text x={x + 12} y={y + 55} className="graph-node-status">
-              {STATUS_LABEL[node.status] ?? node.status}
-              {node.executions > 0 ? ` · ×${String(node.executions)}` : ''}
-            </text>
-          </g>
-        ))}
-      </svg>
+            <defs>
+              <marker
+                id={arrowId}
+                viewBox="0 0 10 10"
+                refX="9"
+                refY="5"
+                markerWidth="7"
+                markerHeight="7"
+                orient="auto-start-reverse"
+              >
+                <path d="M 0 0 L 10 5 L 0 10 z" className="graph-arrow-head" />
+              </marker>
+            </defs>
+            {graph.edges.map((edge, index) => {
+              const from = byId.get(edge.from);
+              const to = byId.get(edge.to);
+              if (from === undefined || to === undefined) return null;
+              const x1 = from.x + NODE_WIDTH;
+              const y1 = from.y + NODE_HEIGHT / 2;
+              const x2 = to.x;
+              const y2 = to.y + NODE_HEIGHT / 2;
+              const backward = x2 <= x1;
+              const midX = (x1 + x2) / 2;
+              const path = backward
+                ? `M ${x1} ${y1} C ${x1 + 50} ${y1 + 60}, ${x2 - 50} ${y2 + 60}, ${x2} ${y2}`
+                : `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
+              const labelX = backward ? midX : (x1 + x2) / 2;
+              const labelY = backward ? Math.max(y1, y2) + 46 : (y1 + y2) / 2 - 6;
+              return (
+                <g
+                  key={`${edge.from}-${edge.to}-${String(index)}`}
+                  className={`graph-edge${backward ? ' graph-edge-back' : ''}`}
+                >
+                  <path d={path} className="graph-edge-line" markerEnd={`url(#${arrowId})`} />
+                  {(edge.when !== undefined || edge.label !== undefined) && (
+                    <text x={labelX} y={labelY} textAnchor="middle" className="graph-edge-label">
+                      {edge.label ?? edge.when}
+                    </text>
+                  )}
+                </g>
+              );
+            })}
+            {positioned.map(({ node, x, y }) => {
+              const selected = selectedNodeId === node.id;
+              const interactive = onSelectNode !== undefined;
+              return (
+                <g
+                  key={node.id}
+                  data-testid={`graph-node-${node.id}`}
+                  data-status={node.status}
+                  data-selected={selected ? 'true' : 'false'}
+                  className={`graph-node graph-node-${node.status}${node.entry ? ' graph-node-entry' : ''}${selected ? ' graph-node-selected' : ''}`}
+                  role={interactive ? 'button' : undefined}
+                  tabIndex={interactive ? 0 : undefined}
+                  aria-label={`节点 ${node.label}（${node.type}）状态 ${STATUS_LABEL[node.status] ?? node.status}`}
+                  onClick={interactive ? () => onSelectNode(node.id) : undefined}
+                  onKeyDown={
+                    interactive
+                      ? (event) => {
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault();
+                            onSelectNode(node.id);
+                          }
+                        }
+                      : undefined
+                  }
+                >
+                  <rect x={x} y={y} width={NODE_WIDTH} height={NODE_HEIGHT} rx={10} className="graph-node-box" />
+                  <text x={x + 12} y={y + 22} className="graph-node-title">
+                    {node.label}
+                  </text>
+                  <text x={x + 12} y={y + 40} className="graph-node-meta">
+                    {node.type}
+                    {node.role !== undefined ? ` · ${node.role}` : ''}
+                  </text>
+                  <text x={x + 12} y={y + 55} className="graph-node-status">
+                    {STATUS_LABEL[node.status] ?? node.status}
+                    {node.executions > 0 ? ` · ×${String(node.executions)}` : ''}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+      </div>
     </div>
   );
 }

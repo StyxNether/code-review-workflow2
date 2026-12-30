@@ -105,7 +105,7 @@ flowchart LR
 - **上下文与缓存**：固定角色前缀、节点历史只追加、状态栏/记忆尾部注入、阈值压缩开启新纪元（不编辑旧行）、`rolePrefixFingerprint`/`requestPrefixFingerprint`、逐调用 cached tokens 与命中率。
 - **会话**：`orchestrator`（无工具）路由 `code / review / review_fix / ask`（非法输出重试一次后按 `ask` 回复），跨轮版本号连续；每轮完整运行记录；会话恢复；受限计划与 Spec 补丁。
 - **运行记录**：`run.json` / `log.jsonl` / `state.json` / `spec.json` / `worklogs/<executionKey>/<attemptKey>.jsonl` / `workspace/code_vN/`（含 `manifest.json`）；`.staging/` 仅在尝试期间存在、提交/失败后清理；`report.md` 不默认落盘，由 `--out` 或 Web/API `GET /api/runs/:id/report` 按需生成；reviews/fixes 保存在 `state.json`、工作日志与报告中，不单独落 JSON 文件。SQLite 为提交权威，JSONL 为幂等投影 + 启动对账；损坏记录读取时降级并标注。
-- **Web**：运行/会话列表、实时工作流图与时间线、节点详情（输入/输出/工具/日志/用量/缓存/纪元）、计划/决策/拒绝、findings/fixes、版本 diff、角色记忆（correct/整理/回滚）、设置、审批（含删除）、Spec/修订历史/补丁 diff 审批、`continue`/`restart`、mermaid 查看。
+- **Web**：运行/会话列表、实时工作流图（节点选中联动节点工作日志、缩放与状态图例）与时间线、节点详情（输入/输出/工具/日志/用量/缓存/纪元）、计划/决策/拒绝、findings/fixes（按严重度筛选、finding 一键定位到对应代码版本文件与 diff）、版本 diff、角色记忆（correct/整理/回滚）、设置（含主题选择与未保存提示）、审批（含删除；模态焦点陷阱/Esc/焦点回归/`aria-modal`）、Spec/修订历史/补丁 diff 审批与 mermaid 复制、`continue`/`restart`；设计 tokens 支持跟随系统/浅色/深色主题切换，路由级懒加载拆分构建 chunk，提供 1280/1024/900/720 响应式断点、`prefers-reduced-motion` 与 `aria-live`/`role=status` 状态反馈。
 - **CLI（`crw2`）**：`serve`、`run`、`chat`、`review`、`runs`、`sessions`、`show`、`continue`、`restart-from-version`（兼容别名 `resume`）、`graph`、`config`、`eval`、`uninstall`、`--version`。
 - **权限与执行**：复用 core 权限模式（`ask`/`auto`/`full`）与 `run_command` 风险审批；节点可按角色/规格裁剪工具集；`--no-exec` 等价于不注册命令工具（续跑不继承）；非交互审批 fail-closed 拒绝并记录原因（无 pending 悬挂、无全局 `--yes`）。
 - **真实 core**：服务端/CLI 默认通过 `createCoreRuntimePort` 接入 vendored 真实 core；适配器使用 H2 canonical 上下文/权限/审批语义桥接 H1 `TaskRuntime`，不打开 H1 SQLite schema；测试与 `eval` 注入 fake `CoreRuntimePort` + `ScriptedChatModel`（不联网）。
@@ -354,15 +354,15 @@ pnpm crw2 chat "你好" --spec ./my-review.yaml  # 自定义会话流程（须�
 
 2. **设置页**：确认默认模型（`modelRef`，留空使用环境变量/默认模型）、思考挡位、默认/上限轮次、权限模式、`--no-exec`/并行审查/仅严重等默认值；可点“测试模型连通性”和“导入旧 ~/.crw 配置”。API key 不在此页，按上一节方式配置。
 3. **运行记录页**：选择工作流（`review-fix-loop` / `parallel-review` / 自定义模板）与需求/文件启动运行；点进运行详情：
-   - **工作流图**：实时节点状态与当前执行节点；
-   - **时间线 / 节点**：输入/输出、工具调用、usage 与缓存命中、错误/重试、上下文纪元；
-   - **findings / fixes**：按严重级别筛选；
+   - **顶部**：运行标题（状态/可能已中断）、用量/缓存/预算摘要 chip、固定操作栏（`continue` 续跑中断运行、`restart` 从版本新建运行、取消、导出 Markdown/JSON 报告）；
+   - **概览与工作流图**：实时节点状态、图例与缩放，点击节点联动到节点面板并按节点过滤工作日志；Mermaid 源码可展开；
+   - **时间线 / 节点**：输入/输出、工具调用、usage 与缓存命中、错误/重试、上下文纪元（SSE 断线时显示自动重连提示）；
+   - **计划与决策 / 审批记录**：动态计划、拒绝原因、审批历史（含删除审批 path/hash/size/reason）；
+   - **findings / fixes**：按严重级别筛选，点击“查看版本”跳转到包含该文件的最新版本并加载文件内容与版本 diff；
    - **版本**：查看 `code_v1` → `code_v2` diff 与文件内容；
-   - **报告**：查看/下载 Markdown 或 JSON 报告；
-   - **操作**：`continue`（续跑中断运行）、`restart`（从版本新建运行）、取消；
-   - **审批**：人工确认、删除文件审批（path/hash/size/reason）与高风险命令审批弹窗。
-4. **会话页**：新建会话（可绑定工作区启用项目级角色记忆），输入消息由 `orchestrator` 路由到 `code` / `review` / `review_fix` / `ask`；每轮生成独立运行记录，跨轮版本连续；可恢复历史会话。
-5. **工作流与补丁页**：查看内置/自定义 Spec、mermaid、修订历史；提交 JSON Patch 提案并审批/拒绝；查看无效 `workflows/` 文件错误，并用“校验 Spec”表单粘贴 JSON/YAML 校验并返回 mermaid。
+   - **外观与可访问性**：顶栏/设置页可切换主题（跟随系统 / 浅色 / 深色，本地持久化）；审批弹窗支持 Tab 焦点陷阱、Esc 关闭（≤900px 侧栏转为顶部导航、表格横向滚动、弹窗自适应）。
+4. **会话页**：新建会话（可绑定工作区启用项目级角色记忆），空状态给出示例提示词；输入消息由 `orchestrator` 路由到 `code` / `review` / `review_fix` / `ask`；每轮生成独立运行记录，跨轮版本连续；运行中显示实时事件与 SSE 断线提示；可恢复历史会话。
+5. **工作流与补丁页**：查看内置/自定义 Spec、mermaid（支持一键复制）、修订历史；提交 JSON Patch 提案并审批/拒绝；查看无效 `workflows/` 文件错误，并用“校验 Spec”表单粘贴 JSON/YAML 校验并返回 mermaid。
 6. **角色记忆页**：按角色/作用域查看条目、搜索、追加 `correct` 编辑、触发整理、回滚整理批次。
 
 安全边界：服务只绑定 `127.0.0.1`；所有 `/api/*` 需要 cookie（或 `Authorization: Bearer <token>`）；静态资源带严格 CSP；默认非交互 CLI 的所有审批请求 fail-closed 拒绝并记录原因。

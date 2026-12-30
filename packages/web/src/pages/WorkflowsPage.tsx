@@ -9,7 +9,9 @@ import type {
 } from '@crw2/workflow/protocol';
 import { api, errorMessage } from '../api';
 import { JsonView } from '../components/JsonView';
+import { MermaidBlock } from '../components/MermaidBlock';
 import { StatusBadge } from '../components/StatusBadge';
+import { createLatestRequestGate } from '../latest-request';
 
 const SAMPLE_PATCH = JSON.stringify(
   [{ op: 'replace', path: '/description', value: '更新后的工作流描述' }],
@@ -49,32 +51,34 @@ export function WorkflowsPage(): React.JSX.Element {
   const [validateText, setValidateText] = useState('');
   const [validating, setValidating] = useState(false);
   const [validateResult, setValidateResult] = useState<WorkflowValidateResponseDto | null>(null);
-  const detailSeq = useRef(0);
+  const listGate = useRef(createLatestRequestGate());
+  const detailGate = useRef(createLatestRequestGate());
 
   const loadList = useCallback(async (): Promise<void> => {
+    const seq = listGate.current.next();
     try {
       const data = await api<{
         workflows: WorkflowCatalogSummaryDto[];
         errors?: WorkflowFileIssueDto[];
       }>('/api/workflows');
+      if (!listGate.current.isCurrent(seq)) return;
       setWorkflows(data.workflows);
       setFileErrors(data.errors ?? []);
     } catch (caught) {
-      setError(errorMessage(caught));
+      if (listGate.current.isCurrent(seq)) setError(errorMessage(caught));
     }
   }, []);
 
   const loadDetail = useCallback(async (workflowId: string): Promise<void> => {
-    const seq = detailSeq.current + 1;
-    detailSeq.current = seq;
+    const seq = detailGate.current.next();
     try {
       const data = await api<WorkflowDetailResponseDto>(
         `/api/workflows/${encodeURIComponent(workflowId)}`,
       );
-      if (detailSeq.current !== seq) return;
+      if (!detailGate.current.isCurrent(seq)) return;
       setDetail(data);
     } catch (caught) {
-      if (detailSeq.current === seq) setError(errorMessage(caught));
+      if (detailGate.current.isCurrent(seq)) setError(errorMessage(caught));
     }
   }, []);
 
@@ -195,7 +199,7 @@ export function WorkflowsPage(): React.JSX.Element {
         </div>
       )}
       {notice !== null && (
-        <div className="notice notice-ok" data-testid="workflows-notice">
+        <div className="notice notice-ok" role="status" data-testid="workflows-notice">
           {notice}
         </div>
       )}
@@ -289,7 +293,7 @@ export function WorkflowsPage(): React.JSX.Element {
                       <code>{validateResult.specHash}</code>
                     </div>
                     {validateResult.mermaid !== undefined && (
-                      <pre className="code-block">{validateResult.mermaid}</pre>
+                      <MermaidBlock mermaid={validateResult.mermaid} />
                     )}
                   </>
                 ) : (
@@ -332,9 +336,7 @@ export function WorkflowsPage(): React.JSX.Element {
                 )}
                 <details open>
                   <summary>Mermaid 图</summary>
-                  <pre className="code-block" data-testid="workflow-mermaid">
-                    {detail.mermaid}
-                  </pre>
+                  <MermaidBlock mermaid={detail.mermaid} testId="workflow-mermaid" />
                 </details>
                 <JsonView value={detail.spec} label="Spec JSON" testId="workflow-spec" />
               </div>

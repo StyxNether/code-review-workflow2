@@ -14,5 +14,6 @@ export default {
   },
   test: {
     include: ['test/**/*.test.ts'],
+    setupFiles: [path.join(repoRoot, 'scripts/vitest-setup-no-network.ts')],
   },
 };

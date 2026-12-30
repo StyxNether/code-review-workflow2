@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RunSummaryDto, WorkflowCatalogSummaryDto } from '@crw2/workflow/protocol';
 import { api, errorMessage } from '../api';
 import { StatusBadge } from '../components/StatusBadge';
+import { createLatestRequestGate } from '../latest-request';
+import { parseOptionalMaxIterations } from '../settings-form';
 import { useApp } from '../App';
 
 /** Run record list/search + direct workflow launch form. */
@@ -21,17 +23,20 @@ export function RunsPage(): React.JSX.Element {
   const [disableExec, setDisableExec] = useState(false);
   const [modelRef, setModelRef] = useState('');
   const [starting, setStarting] = useState(false);
+  const requestGate = useRef(createLatestRequestGate());
 
   const loadRuns = useCallback(async (): Promise<void> => {
+    const seq = requestGate.current.next();
     const params = new URLSearchParams();
     if (appliedSearch.trim().length > 0) params.set('search', appliedSearch.trim());
     if (statusFilter !== '') params.set('status', statusFilter);
     const query = params.toString();
     try {
       const data = await api<{ runs: RunSummaryDto[] }>(`/api/runs${query.length > 0 ? `?${query}` : ''}`);
+      if (!requestGate.current.isCurrent(seq)) return;
       setRuns(data.runs);
     } catch (caught) {
-      setError(errorMessage(caught));
+      if (requestGate.current.isCurrent(seq)) setError(errorMessage(caught));
     }
   }, [appliedSearch, statusFilter]);
 
@@ -45,7 +50,10 @@ export function RunsPage(): React.JSX.Element {
     const timer = setInterval(() => {
       void loadRuns();
     }, 4000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      requestGate.current.invalidate();
+    };
   }, [loadRuns]);
 
   const workflows: WorkflowCatalogSummaryDto[] = bootstrap.workflows;
@@ -53,6 +61,11 @@ export function RunsPage(): React.JSX.Element {
   const startRun = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
     setError(null);
+    const parsedIterations = parseOptionalMaxIterations(maxIterations);
+    if (!parsedIterations.ok) {
+      setError(parsedIterations.message);
+      return;
+    }
     setStarting(true);
     try {
       const body: Record<string, unknown> = {
@@ -62,7 +75,7 @@ export function RunsPage(): React.JSX.Element {
         roundsMode,
       };
       if (requirement.trim().length > 0) body.requirement = requirement.trim();
-      if (maxIterations.trim().length > 0) body.maxIterations = Number(maxIterations);
+      if (parsedIterations.value !== undefined) body.maxIterations = parsedIterations.value;
       if (modelRef.trim().length > 0) body.modelRef = modelRef.trim();
       const result = await api<{ runId: string }>('/api/runs', { method: 'POST', body });
       await refreshBootstrap();

@@ -819,13 +819,14 @@ type EventType =
 
 - SSE 格式：`id: <seq>\nevent: <type>\ndata: <JSON>\n\n`；每 15s 心跳注释；客户端断线重连带 `Last-Event-ID`（或 `?after=<seq>`）从持久事件表重放缺失事件（`Last-Event-ID` 优先）；慢消费者断开重连不丢持久事件；未知 `version` 拒绝。
 - 关键不变式：每个 run 的事件按 `seq` 严格有序；`tool.completed` 的 `toolCallId` 匹配 `tool.started`；`approval.resolved` 决定工具继续/拒绝；`run.completed` 前所有 usage 事件已落库。
-- Web 页面：
-  - 首页/会话：会话列表、新建会话（选工作区/模式/模型/轮次）、对话式编排输出、每轮工作流进度卡片；
-  - 运行详情：实时工作流图（节点状态/边/当前节点/循环计数/预算）、计划/决策/拒绝记录、时间线（含工作日志摘要）、节点面板（输入/输出/工具调用/usage & 缓存/错误/重试/上下文纪元）、findings/fixes 筛选、版本目录与 diff 查看、报告导出、`continue`/`restart`/取消；
-  - 运行/会话历史与搜索；工作流模板/规格查看与校验（mermaid + JSON）、Spec 修订历史、补丁 diff 与批准/拒绝；展示 `workflows/` 无效文件错误并提供“校验 Spec”表单（JSON/YAML → valid/errors/mermaid）；
+- Web 页面（路由级 `React.lazy` 懒加载拆包；设计 tokens + `data-theme` 跟随系统/浅色/深色主题；1280/1024/900/720 响应式断点与 `prefers-reduced-motion`/`focus-visible`/`aria-live` 状态反馈）：
+  - 首页/会话：会话列表、新建会话（选工作区/模式/模型/轮次）、空状态示例提示词、对话式编排输出、每轮工作流进度卡片、实时事件与 SSE 断线提示；
+  - 运行详情（`pages/run-detail/` 按 tab 拆分）：固定状态/操作栏（状态摘要、usage/缓存/预算 chip、`continue`/`restart`/取消/报告导出）、概览与实时工作流图（节点状态/边/循环计数/缩放/点击节点联动节点日志）、时间线（含工作日志摘要、SSE 断线提示）、节点工作日志（输入/输出/工具调用/usage & 缓存/错误/重试/上下文纪元；按选中节点过滤）、计划/决策/拒绝记录、findings/fixes 筛选（finding 定位到版本文件与 diff）、版本目录与 diff 查看、审批记录；
+  - 运行/会话历史与搜索；工作流模板/规格查看与校验（mermaid + JSON，mermaid 一键复制）、Spec 修订历史、补丁 diff 与批准/拒绝；展示 `workflows/` 无效文件错误并提供“校验 Spec”表单（JSON/YAML → valid/errors/mermaid）；
   - 角色记忆页（按角色/作用域分组、搜索、来源、有效期、编辑追加 `correct` 事件、触发整理、回滚整理批次；不提供物理删除条目）；
-  - 设置（默认模型 `modelRef`/思考挡位/默认轮次/权限模式/禁用执行等价选项/并行审查/仅严重模式/上下文预算、模型连通性测试、工作区管理、导入旧 `~/.crw` 配置；供应商与 API key 只经环境变量或 `~/.crw2/models.json` 配置，设置页不提供 key 输入）；
-  - 审批弹窗（删除/人工确认/高风险命令）：目的、预览、允许/拒绝/理由/续跑。
+  - 设置（默认模型 `modelRef`/思考挡位/默认轮次/权限模式/禁用执行等价选项/并行审查/仅严重模式/上下文预算/外观主题、模型连通性测试、工作区管理、导入旧 `~/.crw` 配置；未保存修改提示与保存状态反馈；供应商与 API key 只经环境变量或 `~/.crw2/models.json` 配置，设置页不提供 key 输入）；
+  - 审批弹窗（删除/人工确认/高风险命令/计划/补丁）：目的、预览、允许/拒绝/理由/续跑；`role=dialog`/`aria-modal`/`aria-labelledby`、Tab 焦点陷阱、Esc 稍后处理、关闭后焦点返回触发控件；
+  - 异步竞态护栏：搜索/筛选/详情加载使用 latest-request gate 丢弃过期响应。
 - 流式渲染：节点输出可按节点隔离流式展示；代码/JSON 默认折叠为形状摘要，点击展开。
 
 ## 13. CLI
@@ -876,10 +877,11 @@ type EventType =
   - 编排：orchestrator 无工具、计划 schema/白名单/预算/有界子 run/不可变计划子 Spec、拒绝记录、非法输出一次调用/重试一次后 ask、`propose_spec_patch` 校验/diff/审批/新修订/编译；
   - core：fake `CoreRuntimePort` + 跨仓库契约测试（fake 与真实 core）、core 入口/适配器测试、vendor 源文件/适配文件哈希、`patches` 规则、同步脚本测试；
   - 契约/引擎：ReviewResult/FixResult/CodeResult、空 findings 证据门禁、删除审批恰好一次/拒绝语义、契约重试/abandoned、干净判定/轮次语义/退出码、陈旧运行；
-  - CLI parity：`--out` 成对编号/失败不改退出码、`--no-stream`、`continue`/`restart`/`resume` 继承、`show` 降级退出 2、review 形态与退出 1 条件、config rounds 校验、chat `-f`/`--resume`、uninstall 分层与目录护栏。
-- **假模型/假节点**：`ScriptedChatModel`（vendored core 测试工具或 H2 测试夹具）+ 确定性假节点 + fake `CoreRuntimePort`；脚本化多轮工具调用与 usage；测试禁止真实网络。
+  - CLI parity：`--out` 成对编号/失败不改退出码、`--no-stream`、`continue`/`restart`/`resume` 继承、`show` 降级退出 2、review 形态与退出 1 条件、config rounds 校验、chat `-f`/`--resume`、uninstall 分层与目录护栏；
+  - Web 单测（SSR/纯函数）：主题偏好规范化/循环/应用与持久化降级、latest-request gate、模态栈与 Tab 焦点陷阱、设置表单 dirty 判定与轮次输入校验、GraphView/FindingsTab/VersionsTab/ApprovalModal/MermaidBlock 渲染与可访问属性。
+- **假模型/假节点**：`ScriptedChatModel`（vendored core 测试工具或 H2 测试夹具）+ 确定性假节点 + fake `CoreRuntimePort`；脚本化多轮工具调用与 usage；测试禁止真实网络（所有包 Vitest worker 通过 `scripts/vitest-setup-no-network.ts` 拦截非 loopback 的全局 `fetch`，仅放行 `127.0.0.1/localhost/::1` 本地夹具）。
 - **黄金 fixture**：沿用并扩充 buggy_samples；端到端跑 `review-fix-loop` 断言产物/版本/报告/退出码；并行审查合并；删除确认；中断/恢复/崩溃重启。
-- **Playwright**：Web 跑一次工作流、查看图/节点详情/计划/记忆、审批（含删除）、补丁审批、`continue`/`restart`；假模型模式可注入。
+- **Playwright**：Web 跑一次工作流、查看图/节点详情/计划/记忆、审批（含删除）、补丁审批、`continue`/`restart`；假模型模式可注入；并覆盖主题循环、图节点点击联动节点日志过滤、审批弹窗 `role=dialog`/`aria-modal`、finding 定位到版本文件、设置未保存提示与会话空状态示例。
 - **eval**：`crw2 eval` 断言工作流端到端（产物的确定性检查 + 契约 + 轨迹约束 + token/cache 指标）；内置 7 个用例（含 parallel-review、human_approval 批准/拒绝、chat-session 路由；`spec` 可指向自定义 JSON/YAML Spec 文件，`approvalDecisions` 驱动交互审批批准/拒绝序列）；LLM Rubric 可选不进 CI。
 - 质量门禁：`pnpm -r typecheck/lint/test` 全绿；`verify-vendor` 通过；文档与实现一致。
 

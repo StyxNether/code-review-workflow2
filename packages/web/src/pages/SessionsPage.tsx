@@ -10,6 +10,12 @@ import { useApp } from '../App';
 type SessionRecord = SessionDetailResponseDto['session'];
 type SessionRound = SessionRecord['rounds'][number];
 
+const EXAMPLE_PROMPTS = [
+  '实现一个 add 函数并补充测试',
+  '审查当前工作区的代码',
+  '修复审查发现的问题',
+] as const;
+
 /** Chat sessions: create/select, orchestrator rounds, live run progress, resume. */
 export function SessionsPage(): React.JSX.Element {
   const { bootstrap, navigate, refreshBootstrap, refreshApprovals } = useApp();
@@ -36,6 +42,7 @@ export function SessionsPage(): React.JSX.Element {
   const [sending, setSending] = useState(false);
   const [tracked, setTracked] = useState<{ sessionId: string; runId: string } | null>(null);
   const [liveEvent, setLiveEvent] = useState<string | null>(null);
+  const [liveConnectionLost, setLiveConnectionLost] = useState(false);
   const selectedIdRef = useRef<string | null>(selectedId);
 
   const loadSessions = useCallback(async (): Promise<void> => {
@@ -83,18 +90,22 @@ export function SessionsPage(): React.JSX.Element {
   useEffect(() => {
     if (selectedId === null || activeRunId === null) {
       setLiveEvent(null);
+      setLiveConnectionLost(false);
       return;
     }
     const sessionId = selectedId;
     const runId = activeRunId;
     setLiveEvent((prev) => prev ?? 'run.started');
+    setLiveConnectionLost(false);
     const unsubscribe = subscribeRunEvents(runId, {
       onEvent: (event) => {
         setLiveEvent(event.type);
+        setLiveConnectionLost(false);
         if (event.type === 'approval.requested' || event.type === 'approval.resolved') {
           void refreshApprovals();
         }
       },
+      onConnectionError: () => setLiveConnectionLost(true),
     });
     let stopped = false;
     let timer: ReturnType<typeof setInterval> | null = null;
@@ -105,6 +116,7 @@ export function SessionsPage(): React.JSX.Element {
         timer = null;
       }
       unsubscribe();
+      setLiveConnectionLost(false);
     };
     const poll = async (): Promise<void> => {
       try {
@@ -273,7 +285,7 @@ export function SessionsPage(): React.JSX.Element {
         </div>
       )}
       {notice !== null && (
-        <div className="notice notice-ok" data-testid="sessions-notice">
+        <div className="notice notice-ok" role="status" data-testid="sessions-notice">
           {notice}
         </div>
       )}
@@ -334,7 +346,12 @@ export function SessionsPage(): React.JSX.Element {
           <div className="card">
             <h2>会话列表</h2>
             {sessions.length === 0 ? (
-              <p className="muted">暂无会话</p>
+              <div data-testid="sessions-empty-state">
+                <p className="muted">暂无会话。填写左侧参数后点击“新建会话”，即可开始编排对话。</p>
+                <p className="muted small">
+                  示例需求：{EXAMPLE_PROMPTS.join('；')}
+                </p>
+              </div>
             ) : (
               <ul className="plain-list" data-testid="session-list">
                 {sessions.map((session) => (
@@ -360,8 +377,14 @@ export function SessionsPage(): React.JSX.Element {
 
         <div className="col col-grow">
           {detail === null ? (
-            <div className="card">
-              <p className="muted">选择或新建一个会话开始编排对话。</p>
+            <div className="card" data-testid="session-empty-state">
+              <h2>开始编排对话</h2>
+              <p className="muted">选择左侧已有会话，或先新建一个会话（可绑定工作区启用项目级角色记忆）。</p>
+              <ul className="compact-list muted small">
+                {EXAMPLE_PROMPTS.map((example) => (
+                  <li key={example}>{example}</li>
+                ))}
+              </ul>
             </div>
           ) : (
             <div className="card" data-testid="session-detail">
@@ -396,14 +419,30 @@ export function SessionsPage(): React.JSX.Element {
               </div>
 
               {activeRunId !== null && (
-                <div className="notice" data-testid="session-live-status">
+                <div className="notice" role="status" aria-live="polite" data-testid="session-live-status">
                   运行中：{activeRunId} · 最新事件 {liveEvent ?? '—'}
+                  {liveConnectionLost ? ' · SSE 连接中断，轮询继续' : ''}
                 </div>
               )}
 
               <div className="rounds" data-testid="session-rounds">
                 {detail.session.rounds.length === 0 ? (
-                  <p className="muted">还没有轮次，发送消息开始编排。</p>
+                  <div data-testid="session-rounds-empty">
+                    <p className="muted">还没有轮次，发送消息开始编排。可以从下面的示例开始：</p>
+                    <div className="inline-form">
+                      {EXAMPLE_PROMPTS.map((example) => (
+                        <button
+                          key={example}
+                          type="button"
+                          className="btn btn-small"
+                          data-testid="session-example"
+                          onClick={() => setMessage(example)}
+                        >
+                          {example}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 ) : (
                   detail.session.rounds.map(renderRound)
                 )}
