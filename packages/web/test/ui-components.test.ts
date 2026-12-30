@@ -70,6 +70,7 @@ describe('run-detail helpers and tabs (SSR)', () => {
     expect(html).toContain('data-testid="graph-node-review"');
     expect(html).toContain('data-status="failed"');
     expect(html).toContain('graph-node-selected');
+    expect(html).toContain('role="group"');
     expect(html).toContain('role="button"');
     expect(html).toContain('tabindex="0"');
     expect(html).toContain('data-testid="graph-zoom-in"');
@@ -173,7 +174,7 @@ describe('approval modal and mermaid block (SSR)', () => {
     const html = renderToStaticMarkup(
       createElement(MermaidBlock, { mermaid: 'flowchart TD\n  A --> B', testId: 'workflow-mermaid' }),
     );
-    expect(html).toContain('data-testid="copy-mermaid-btn"');
+    expect(html).toContain('data-testid="copy-mermaid-btn-workflow-mermaid"');
     expect(html).toContain('data-testid="workflow-mermaid"');
     expect(html).toContain('flowchart TD');
   });

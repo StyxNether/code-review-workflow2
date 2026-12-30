@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 export interface MermaidBlockProps {
   mermaid: string;
@@ -8,6 +8,11 @@ export interface MermaidBlockProps {
 /** Mermaid source viewer with copy-to-clipboard feedback (no external renderer). */
 export function MermaidBlock({ mermaid, testId }: MermaidBlockProps): React.JSX.Element {
   const [status, setStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const suffix = testId !== undefined ? `-${testId}` : '';
+
+  useEffect(() => {
+    setStatus('idle');
+  }, [mermaid]);
 
   const copy = async (): Promise<void> => {
     try {
@@ -27,18 +32,18 @@ export function MermaidBlock({ mermaid, testId }: MermaidBlockProps): React.JSX.
         <button
           type="button"
           className="btn btn-small"
-          data-testid="copy-mermaid-btn"
+          data-testid={`copy-mermaid-btn${suffix}`}
           onClick={() => void copy()}
         >
           复制 Mermaid
         </button>
         {status === 'copied' && (
-          <span className="muted small" role="status" data-testid="copy-mermaid-status">
+          <span className="muted small" role="status" data-testid={`copy-mermaid-status${suffix}`}>
             已复制到剪贴板
           </span>
         )}
         {status === 'failed' && (
-          <span className="muted small" role="status" data-testid="copy-mermaid-status">
+          <span className="muted small" role="status" data-testid={`copy-mermaid-status${suffix}`}>
             复制失败，请手动选择文本
           </span>
         )}

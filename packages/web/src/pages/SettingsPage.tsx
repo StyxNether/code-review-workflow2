@@ -32,9 +32,13 @@ export function SettingsPage(): React.JSX.Element {
   const [workspacePath, setWorkspacePath] = useState('');
   const [workspaceName, setWorkspaceName] = useState('');
   const [saving, setSaving] = useState(false);
-  const [theme, setTheme] = useState<ThemePreference>(() =>
-    readStoredThemePreference(typeof localStorage === 'undefined' ? null : localStorage),
-  );
+  const [theme, setTheme] = useState<ThemePreference>(() => {
+    try {
+      return readStoredThemePreference(typeof localStorage === 'undefined' ? null : localStorage);
+    } catch {
+      return 'system';
+    }
+  });
 
   useEffect(() => subscribeTheme(setTheme), []);
 

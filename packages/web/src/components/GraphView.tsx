@@ -160,7 +160,7 @@ export function GraphView({
             viewBox={`0 0 ${width} ${height}`}
             width={width}
             height={height}
-            role="img"
+            role={onSelectNode !== undefined ? 'group' : 'img'}
             aria-label="工作流图"
             style={{ transform: `scale(${zoom})`, transformOrigin: 'top left' }}
           >

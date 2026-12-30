@@ -819,7 +819,7 @@ type EventType =
 
 - SSE 格式：`id: <seq>\nevent: <type>\ndata: <JSON>\n\n`；每 15s 心跳注释；客户端断线重连带 `Last-Event-ID`（或 `?after=<seq>`）从持久事件表重放缺失事件（`Last-Event-ID` 优先）；慢消费者断开重连不丢持久事件；未知 `version` 拒绝。
 - 关键不变式：每个 run 的事件按 `seq` 严格有序；`tool.completed` 的 `toolCallId` 匹配 `tool.started`；`approval.resolved` 决定工具继续/拒绝；`run.completed` 前所有 usage 事件已落库。
-- Web 页面（路由级 `React.lazy` 懒加载拆包；设计 tokens + `data-theme` 跟随系统/浅色/深色主题；1280/1024/900/720 响应式断点与 `prefers-reduced-motion`/`focus-visible`/`aria-live` 状态反馈）：
+- Web 页面（路由级 `React.lazy` 懒加载拆包；设计 tokens + `data-theme` 跟随系统/浅色/深色主题；1100/900/720 响应式断点与 `prefers-reduced-motion`/`focus-visible`/`aria-live` 状态反馈）：
   - 首页/会话：会话列表、新建会话（选工作区/模式/模型/轮次）、空状态示例提示词、对话式编排输出、每轮工作流进度卡片、实时事件与 SSE 断线提示；
   - 运行详情（`pages/run-detail/` 按 tab 拆分）：固定状态/操作栏（状态摘要、usage/缓存/预算 chip、`continue`/`restart`/取消/报告导出）、概览与实时工作流图（节点状态/边/循环计数/缩放/点击节点联动节点日志）、时间线（含工作日志摘要、SSE 断线提示）、节点工作日志（输入/输出/工具调用/usage & 缓存/错误/重试/上下文纪元；按选中节点过滤）、计划/决策/拒绝记录、findings/fixes 筛选（finding 定位到版本文件与 diff）、版本目录与 diff 查看、审批记录；
   - 运行/会话历史与搜索；工作流模板/规格查看与校验（mermaid + JSON，mermaid 一键复制）、Spec 修订历史、补丁 diff 与批准/拒绝；展示 `workflows/` 无效文件错误并提供“校验 Spec”表单（JSON/YAML → valid/errors/mermaid）；

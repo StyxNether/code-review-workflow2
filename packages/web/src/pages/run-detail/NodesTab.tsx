@@ -19,7 +19,7 @@ export function NodesTab({
   onSelectNode,
 }: NodesTabProps): React.JSX.Element {
   const matching = selectedNodeId === null ? logs : logs.filter((log) => log.nodeId === selectedNodeId);
-  const filtered = selectedNodeId !== null && onlySelected && matching.length > 0;
+  const filtered = selectedNodeId !== null && onlySelected;
   const visible = filtered ? matching : logs;
 
   return (
@@ -58,6 +58,18 @@ export function NodesTab({
       </div>
       {logs.length === 0 ? (
         <p className="muted">暂无节点日志</p>
+      ) : visible.length === 0 ? (
+        <div className="notice" role="status" data-testid="node-filter-empty">
+          节点 {selectedNodeId} 暂无工作日志（可能尚未执行）。
+          <button
+            type="button"
+            className="btn btn-small"
+            data-testid="node-filter-empty-show-all"
+            onClick={() => onOnlySelectedChange(false)}
+          >
+            显示全部节点
+          </button>
+        </div>
       ) : (
         visible.map((log) => (
           <div

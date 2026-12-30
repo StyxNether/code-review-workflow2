@@ -11,7 +11,9 @@ let installed = false;
 function isLoopback(target: string): boolean {
   try {
     const url = new URL(target, 'http://127.0.0.1');
-    return url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '::1';
+    // Node's URL keeps IPv6 brackets in `hostname` (`[::1]`).
+    const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
   } catch {
     return false;
   }

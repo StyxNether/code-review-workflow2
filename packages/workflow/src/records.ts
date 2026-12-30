@@ -839,9 +839,11 @@ export type WorkLogRecord = z.infer<typeof WorkLogRecordSchema>;
 
 const SECRET_PATTERN = /sk-[A-Za-z0-9_-]{3,}/g;
 // Horizontal whitespace only so an empty value cannot let the match cross a
-// newline and consume the next line's text.
+// newline and consume the next line's text. Keys may be JSON-quoted and values
+// may be double/single-quoted (quotes are preserved; quoted values are masked
+// as one unit even when they contain spaces).
 const KEY_VALUE_SECRET_PATTERN =
-  /((?:api[_-]?key|token|secret|password)[ \t]*[:=][ \t]*["']?)([^\s"',;]+)/gi;
+  /(["']?)(api[_-]?key|token|secret|password)(["']?)([ \t]*[:=][ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"',;]+))/gi;
 
 function escapeRegExpPattern(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -849,9 +851,26 @@ function escapeRegExpPattern(text: string): string {
 
 /** Masks `sk-*` and `key=value`-style secrets in log/error text. */
 export function redactSecrets(text: string): string {
-  return text
-    .replace(SECRET_PATTERN, 'sk-***')
-    .replace(KEY_VALUE_SECRET_PATTERN, (_match, prefix: string) => `${prefix}***`);
+  return text.replace(SECRET_PATTERN, 'sk-***').replace(
+    KEY_VALUE_SECRET_PATTERN,
+    (
+      _match,
+      openQuote: string,
+      key: string,
+      closeQuote: string,
+      separator: string,
+      doubleQuoted: string | undefined,
+      singleQuoted: string | undefined,
+      bare: string | undefined,
+    ) => {
+      const original = doubleQuoted ?? singleQuoted ?? bare ?? '';
+      // Keep the already-masked `sk-***` token shape used in existing logs.
+      const masked = original.startsWith('sk-') ? 'sk-***' : '***';
+      const wrapped =
+        doubleQuoted !== undefined ? `"${masked}"` : singleQuoted !== undefined ? `'${masked}'` : masked;
+      return `${openQuote}${key}${closeQuote}${separator}${wrapped}`;
+    },
+  );
 }
 
 /**

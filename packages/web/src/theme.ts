@@ -62,11 +62,18 @@ export function applyThemeToRoot(root: ThemeRoot, preference: ThemePreference): 
   root.style.colorScheme = preference === 'system' ? 'light dark' : preference;
 }
 
+/** Returns localStorage when accessible; property access itself may throw. */
+function safeLocalStorage(): ThemeStorage | null {
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage;
+  } catch {
+    return null;
+  }
+}
+
 /** Reads, applies and returns the current browser theme preference. */
 export function initTheme(): ThemePreference {
-  const preference = readStoredThemePreference(
-    typeof localStorage === 'undefined' ? null : localStorage,
-  );
+  const preference = readStoredThemePreference(safeLocalStorage());
   if (typeof document !== 'undefined') {
     applyThemeToRoot(document.documentElement, preference);
   }
@@ -76,9 +83,7 @@ export function initTheme(): ThemePreference {
 /** Persists, applies and notifies listeners about a new theme preference. */
 export function setThemePreference(preference: ThemePreference): void {
   try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(THEME_STORAGE_KEY, preference);
-    }
+    safeLocalStorage()?.setItem(THEME_STORAGE_KEY, preference);
   } catch {
     // Storage may be unavailable (private mode); still apply for this page view.
   }

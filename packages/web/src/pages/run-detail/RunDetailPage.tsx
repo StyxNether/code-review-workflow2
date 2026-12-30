@@ -47,6 +47,8 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
   const [locateHint, setLocateHint] = useState<string | null>(null);
   const reloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const detailGate = useRef(createLatestRequestGate());
+  const fileGate = useRef(createLatestRequestGate());
+  const diffGate = useRef(createLatestRequestGate());
 
   const loadDetail = useCallback(async (): Promise<void> => {
     const seq = detailGate.current.next();
@@ -135,6 +137,8 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
     });
     return () => {
       detailGate.current.invalidate();
+      fileGate.current.invalidate();
+      diffGate.current.invalidate();
       subscription.unsubscribe?.();
       if (reloadTimer.current !== null) clearTimeout(reloadTimer.current);
     };
@@ -228,18 +232,21 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
   };
 
   const loadFile = async (versionName: string, path: string): Promise<void> => {
+    const seq = fileGate.current.next();
     setError(null);
     try {
       const data = await api<{ versionName: string; path: string; content: string }>(
         `/api/runs/${encodeURIComponent(runId)}/versions/${encodeURIComponent(versionName)}/file?path=${encodeURIComponent(path)}`,
       );
+      if (!fileGate.current.isCurrent(seq)) return;
       setFileViewer(data);
     } catch (caught) {
-      setError(errorMessage(caught));
+      if (fileGate.current.isCurrent(seq)) setError(errorMessage(caught));
     }
   };
 
   const loadDiffWith = async (from: string, to: string): Promise<void> => {
+    const seq = diffGate.current.next();
     setError(null);
     if (from === '' || to === '') {
       setError('请选择要比较的两个版本');
@@ -249,9 +256,10 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
       const data = await api<RunDiffResponseDto>(
         `/api/runs/${encodeURIComponent(runId)}/diff?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
       );
+      if (!diffGate.current.isCurrent(seq)) return;
       setDiff(data);
     } catch (caught) {
-      setError(errorMessage(caught));
+      if (diffGate.current.isCurrent(seq)) setError(errorMessage(caught));
     }
   };
 
@@ -271,8 +279,10 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
     if (path === null) return;
     setTab('versions');
     setSelectedNodeId(null);
+    setLocateHint(null);
+    setFileViewer(null);
+    setDiff(null);
     if (detail.versions.length === 0) {
-      setLocateHint(null);
       setNotice('该运行尚无代码版本，无法跳转到文件');
       return;
     }
