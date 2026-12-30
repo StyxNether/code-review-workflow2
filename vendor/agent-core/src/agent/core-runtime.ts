@@ -7,9 +7,12 @@ import {
   type EnvVarWriterPort,
   type ResolvedModel,
 } from '../config/service.js';
-import type { EnvInput } from '../command/env.js';
 import { createModel as createLlmModel, type ChatModelPort } from '../llm/model.js';
 import { probe, type ProbeResult } from '../llm/probe.js';
+import {
+  listProviderModels as fetchProviderModels,
+  type ListProviderModelsOptions,
+} from '../llm/provider-models.js';
 import { createMemoryService, type MemoryService, type MemoryServiceOptions } from '../memory/service.js';
 import { createMemoryStore } from '../memory/store.js';
 import type { MemoryStore } from '../memory/types.js';
@@ -47,6 +50,8 @@ export interface CoreOptions {
   recoverOnOpen?: boolean;
   /** Optional storage factory override (H2 may inject its own SQLite adapter). */
   storage?: SqliteStorageFactory;
+  /** Observability sink for best-effort session artifact cleanup failures. */
+  onArtifactCleanupError?: StorageOptions['onArtifactCleanupError'];
 }
 
 export type PermissionEngineFactory = (
@@ -78,6 +83,10 @@ export interface CoreRuntime {
   llm: {
     createModel(resolved: ResolvedModel): ChatModelPort;
     probe(resolved: ResolvedModel): Promise<ProbeResult>;
+    listProviderModels(
+      resolved: ResolvedModel,
+      options?: Omit<ListProviderModelsOptions, 'fetch'>,
+    ): Promise<string[]>;
   };
   tools: {
     registry: ToolRegistry;
@@ -122,6 +131,9 @@ export async function createCore(options: CoreOptions): Promise<CoreRuntime> {
           dataDir: configuredDataDir,
           clock,
           ...(options.recoverOnOpen !== undefined ? { recoverOnOpen: options.recoverOnOpen } : {}),
+          ...(options.onArtifactCleanupError !== undefined
+            ? { onArtifactCleanupError: options.onArtifactCleanupError }
+            : {}),
           ...overrides,
         });
       return {
@@ -175,6 +187,12 @@ export async function createCore(options: CoreOptions): Promise<CoreRuntime> {
           ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
         });
       },
+      listProviderModels(resolved, listOptions = {}) {
+        return fetchProviderModels(resolved, {
+          ...listOptions,
+          ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+        });
+      },
     },
     tools: {
       registry,
@@ -194,10 +212,11 @@ export async function createCore(options: CoreOptions): Promise<CoreRuntime> {
         storage: taskOptions.storage ?? storageFactory,
         context: taskOptions.context ?? context,
         dataDir: taskOptions.dataDir ?? dataDir,
+        executor: taskOptions.executor ?? executor,
         ...(taskOptions.env !== undefined
           ? { env: taskOptions.env }
           : options.env !== undefined
-            ? { env: options.env as EnvInput }
+            ? { env: options.env }
             : {}),
       });
     },

@@ -67,6 +67,8 @@ export async function withAbortTimeout<T>(
     options.signal?.addEventListener('abort', onAbort, { once: true });
     operation(controller.signal).then(
       (value) => finish(() => resolve(value)),
+      // Forward the operation's rejection reason unchanged.
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
       (error: unknown) => finish(() => reject(error)),
     );
   });

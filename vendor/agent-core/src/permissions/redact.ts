@@ -1,6 +1,8 @@
 const SECRET_PATTERNS: readonly RegExp[] = [
   /sk-[A-Za-z0-9_-]{4,}/g,
-  /(?:api[_-]?key|token|secret|password)\s*[:=]\s*["']?[^\s"',;]+/gi,
+  // Keep separator whitespace horizontal so an empty value cannot let the
+  // pattern cross a newline and consume the next line's key.
+  /(?:api[_-]?key|token|secret|password)[ \t]*[:=][ \t]*["']?[^\s"',;]+/gi,
 ];
 
 /** Masks `sk-*` tokens and obvious key/value secrets in free text. */

@@ -3,7 +3,7 @@ import path from 'node:path';
 export type PlatformName = NodeJS.Platform;
 
 /** Returns the platform-specific path implementation used for pure checks. */
-export function pathModule(platform: PlatformName = process.platform): typeof path.posix | typeof path.win32 {
+export function pathModule(platform: PlatformName = process.platform): typeof path.posix {
   return platform === 'win32' ? path.win32 : path.posix;
 }
 

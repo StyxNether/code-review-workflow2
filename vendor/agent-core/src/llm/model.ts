@@ -2,6 +2,8 @@ import { AIMessage, HumanMessage, SystemMessage, ToolMessage, type BaseMessage }
 import { ChatOpenAI } from '@langchain/openai';
 import type { CallUsage } from '@cra2/protocol';
 import type { ResolvedModel } from '../config/service.js';
+import { messageText, parseToolArgs } from '../util/message-content.js';
+import { validateBaseUrl } from './base-url.js';
 import { LLMError, translateLLMError } from './errors.js';
 import { resolveThinkingParams, ThinkingLevelError } from './thinking.js';
 import { parseMessageUsage } from './usage.js';
@@ -89,17 +91,6 @@ export function resolveTemperature(
   return resolved.reasoning ? undefined : DEFAULT_TEMPERATURE;
 }
 
-function parseToolArguments(raw: string): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
 function toLangChainMessages(messages: readonly ChatMessage[]): BaseMessage[] {
   return messages.map((message) => {
     switch (message.role) {
@@ -113,7 +104,7 @@ function toLangChainMessages(messages: readonly ChatMessage[]): BaseMessage[] {
                 tool_calls: message.toolCalls.map((call) => ({
                   id: call.id ?? '',
                   name: call.name,
-                  args: parseToolArguments(call.arguments),
+                  args: parseToolArgs(call.arguments),
                   type: 'tool_call' as const,
                 })),
               }
@@ -160,29 +151,6 @@ function bindClientTools(
     invoke: (input: BaseMessage[], config?: unknown) => Promise<unknown>;
     stream: (input: BaseMessage[], config?: unknown) => Promise<AsyncIterable<unknown>>;
   };
-}
-
-function textFromContent(content: unknown): string {
-  if (typeof content === 'string') {
-    return content;
-  }
-  if (!Array.isArray(content)) {
-    return '';
-  }
-  const parts: string[] = [];
-  for (const block of content) {
-    if (typeof block === 'string') {
-      parts.push(block);
-    } else if (
-      typeof block === 'object' &&
-      block !== null &&
-      'text' in block &&
-      typeof (block as { text?: unknown }).text === 'string'
-    ) {
-      parts.push((block as { text: string }).text);
-    }
-  }
-  return parts.join('');
 }
 
 interface LangChainMessageLike {
@@ -244,7 +212,7 @@ function toolCallsFromMessage(message: LangChainMessageLike): ChatToolCall[] {
 
 function toModelResponse(message: unknown): ChatModelResponse {
   const like = (typeof message === 'object' && message !== null ? message : {}) as LangChainMessageLike;
-  const content = textFromContent(like.content);
+  const content = messageText(like.content);
   const reasoning = reasoningFromMessage(like);
   const finishReason = finishReasonFromMessage(like);
   const toolCalls = toolCallsFromMessage(like);
@@ -256,31 +224,6 @@ function toModelResponse(message: unknown): ChatModelResponse {
     ...(toolCalls.length > 0 ? { toolCalls } : {}),
     ...(usage !== undefined ? { usage } : {}),
   };
-}
-
-function validateBaseUrl(baseUrl: string): string {
-  const trimmed = baseUrl.trim();
-  if (trimmed === '') {
-    throw new LLMError({
-      code: 'config',
-      retryable: false,
-      message: '未配置 base_url：请在供应商配置中补充有效的 http(s) 接入点。',
-    });
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error('unsupported protocol');
-    }
-  } catch (error) {
-    throw new LLMError({
-      code: 'config',
-      retryable: false,
-      message: `base_url 不是有效的 http(s) 地址：${trimmed}`,
-      cause: error,
-    });
-  }
-  return trimmed;
 }
 
 function buildChatClient(resolved: ResolvedModel, options: LlmClientOptions): ChatOpenAI {
@@ -318,16 +261,12 @@ function buildChatClient(resolved: ResolvedModel, options: LlmClientOptions): Ch
   return new ChatOpenAI({
     model: resolved.model,
     apiKey,
-    configuration: configuration as ConstructorParameters<typeof ChatOpenAI>[0] extends
-      | { configuration?: infer C }
-      | undefined
-      ? C
-      : never,
+    configuration: configuration,
     ...(temperature !== undefined ? { temperature } : {}),
     timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     // Locked @langchain/openai 1.9.1 routes maxRetries through LangChain's
-    // AsyncCaller (OpenAI SDK client itself uses maxRetries=0); see PROGRESS
-    // for the observed framework retry policy (it also retries some 4xx).
+    // AsyncCaller (OpenAI SDK client itself uses maxRetries=0); that policy
+    // retries 429/5xx/network errors and can also retry some 4xx responses.
     maxRetries: options.maxRetries ?? DEFAULT_MAX_RETRIES,
     streamUsage: true,
     ...(modelKwargs !== undefined ? { modelKwargs } : {}),
@@ -385,7 +324,7 @@ class ChatOpenAIModel implements ChatModelPort {
       });
       for await (const chunk of stream) {
         const like = (typeof chunk === 'object' && chunk !== null ? chunk : {}) as LangChainMessageLike;
-        const text = textFromContent(like.content);
+        const text = messageText(like.content);
         if (text !== '') {
           content += text;
           yield { type: 'text', delta: text };

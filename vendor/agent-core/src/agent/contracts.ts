@@ -26,6 +26,7 @@ import type { Storage } from '../storage/index.js';
 import type { PatchJournalStore } from '../storage/patch-journal.js';
 import type { SnapshotStore } from '../storage/snapshot-store.js';
 import type { ToolDef } from '../tools/types.js';
+import type { ToolExecutor } from '../tools/executor.js';
 import type { Workspace } from '../workspace/workspace.js';
 
 /** Core-owned message DTO used by the runtime; never leaks LangChain types. */
@@ -202,6 +203,8 @@ export interface TaskError {
   code: string;
   message: string;
   retryable?: boolean;
+  /** Set when the failure originated from the storage layer (e.g. StorageError). */
+  source?: 'storage';
 }
 
 export interface TaskResult {
@@ -222,6 +225,8 @@ export interface TaskRuntimeOptions {
   memory?: MemoryPort;
   eventSink?: (event: CoreEvent) => void;
   context?: ContextBuilder;
+  /** Shared tool executor; defaults to a fresh instance created per runtime. */
+  executor?: ToolExecutor;
   /** H1/runtime extras (optional for H2). */
   workspace?: Workspace;
   dataDir?: string;

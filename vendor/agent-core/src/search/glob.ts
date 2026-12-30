@@ -38,6 +38,9 @@ export function globFiles(workspace: Workspace, args: GlobArgs): ToolResult {
   if (!resolved.insideWorkspace) {
     return errorResult(`路径超出工作区范围：${rawPath}`);
   }
+  if (resolved.credential) {
+    return errorResult(`凭证类路径需要审批，glob 默认不搜索凭证目录：${rawPath}`);
+  }
   if (!resolved.exists) {
     return errorResult(`路径不存在：${rawPath}`);
   }
@@ -64,6 +67,9 @@ export function globFiles(workspace: Workspace, args: GlobArgs): ToolResult {
   for (const match of matches) {
     const absolute = path.resolve(resolved.absolutePath, match);
     if (!workspace.isInside(absolute)) {
+      continue;
+    }
+    if (workspace.isDenied(absolute) || workspace.isCredential(absolute)) {
       continue;
     }
     if (gitignored(absolute, false)) {

@@ -1,10 +1,4 @@
-import { CallUsageSchema, type CallUsage } from '@cra2/protocol';
-
-type RecordLike = Record<string, unknown>;
-
-function isRecord(value: unknown): value is RecordLike {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+import { CallUsageSchema, isRecord, type CallUsage } from '@cra2/protocol';
 
 function nonNegativeInt(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {

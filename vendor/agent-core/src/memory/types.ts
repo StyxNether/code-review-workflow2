@@ -74,6 +74,12 @@ export interface RememberResult {
   mirrorStale: boolean;
 }
 
+/** Result of a memory mutation that also reports Markdown mirror regeneration status. */
+export interface MemoryMutationResult {
+  entry: MemoryEntry;
+  mirrorStale: boolean;
+}
+
 export interface UpdateMemoryPatch {
   content?: string;
   importance?: number;
@@ -123,7 +129,7 @@ export interface MemoryEventSink {
   appendEvent(
     sessionId: string,
     input: { type: 'memory.updated'; data: unknown; runId?: string },
-  ): Promise<unknown> | unknown;
+  ): unknown;
 }
 
 /** Minimal memory port exposed to tools (memory_search / remember). */

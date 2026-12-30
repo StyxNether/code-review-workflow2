@@ -11,6 +11,7 @@ export type LLMErrorCode =
   | 'invalid_request'
   | 'not_found'
   | 'config'
+  | 'invalid_response'
   | 'stream_interrupted'
   | 'unknown';
 
@@ -74,7 +75,7 @@ const NETWORK_CODES = new Set([
 ]);
 
 function asErrorLike(error: unknown): ErrorLike {
-  return typeof error === 'object' && error !== null ? (error as ErrorLike) : {};
+  return typeof error === 'object' && error !== null ? (error) : {};
 }
 
 function errorMessage(error: unknown): string {

@@ -19,6 +19,7 @@ import { createMemoryStore } from './store.js';
 import type {
   MemoryEventSink,
   MemoryFilter,
+  MemoryMutationResult,
   MemoryPort,
   MemorySearchCandidate,
   MemorySearchOptions,
@@ -64,10 +65,19 @@ export interface MemoryService extends MemoryPort {
     id: string,
     patch: UpdateMemoryPatch,
     options?: { actor?: string; sessionId?: string },
-  ): Promise<MemoryEntry>;
-  confirmMemory(id: string, options?: { actor?: string; sessionId?: string }): Promise<MemoryEntry>;
-  archiveMemory(id: string, options?: { actor?: string; sessionId?: string }): Promise<MemoryEntry>;
-  softDeleteMemory(id: string, options?: { actor?: string; sessionId?: string }): Promise<MemoryEntry>;
+  ): Promise<MemoryMutationResult>;
+  confirmMemory(
+    id: string,
+    options?: { actor?: string; sessionId?: string },
+  ): Promise<MemoryMutationResult>;
+  archiveMemory(
+    id: string,
+    options?: { actor?: string; sessionId?: string },
+  ): Promise<MemoryMutationResult>;
+  softDeleteMemory(
+    id: string,
+    options?: { actor?: string; sessionId?: string },
+  ): Promise<MemoryMutationResult>;
   getMemory(id: string): MemoryEntry | undefined;
   listMemories(filter?: {
     scope?: MemoryScope | 'all';
@@ -444,8 +454,7 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
       });
       const mirrorStale = regenerateMirrorSafe(result.entry.scope, result.entry.projectId);
       await publishEvent(result.action, result.entry, updateOptions.sessionId);
-      void mirrorStale;
-      return result.entry;
+      return { entry: result.entry, mirrorStale };
     },
 
     async confirmMemory(id, confirmOptions = {}) {
@@ -484,9 +493,9 @@ export function createMemoryService(options: MemoryServiceOptions): MemoryServic
         });
         return next;
       });
-      regenerateMirrorSafe(deleted.scope, deleted.projectId);
+      const mirrorStale = regenerateMirrorSafe(deleted.scope, deleted.projectId);
       await publishEvent('deleted', deleted, deleteOptions.sessionId);
-      return deleted;
+      return { entry: deleted, mirrorStale };
     },
 
     getMemory(id) {

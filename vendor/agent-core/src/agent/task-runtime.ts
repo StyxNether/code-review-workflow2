@@ -1,7 +1,7 @@
 import { AIMessage, HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages';
 import { DynamicStructuredTool } from '@langchain/core/tools';
 import { createAgent, createMiddleware } from 'langchain';
-import { canonicalJson, type CallUsage, type ToolResult, type UsageSummary } from '@cra2/protocol';
+import { canonicalJson, isRecord, type CallUsage, type ToolResult, type UsageSummary } from '@cra2/protocol';
 import {
   buildRequest,
   canonicalizeTools,
@@ -14,12 +14,16 @@ import {
 import { isContextOverflowError } from '../context/manager.js';
 import { maskSecrets, redactValue } from '../permissions/redact.js';
 import type { ChatModelResponse } from '../llm/model.js';
+import { StorageError } from '../storage/errors.js';
 import type { Storage } from '../storage/index.js';
 import { createToolExecutor, type ToolExecutor } from '../tools/executor.js';
 import { errorResult, type ToolDef } from '../tools/types.js';
 import { isAbortError } from '../util/abort.js';
 import { makeId } from '../util/id.js';
+import { messageText, parseToolArgs } from '../util/message-content.js';
+import { summarizeUsageEntries } from '../util/usage-summary.js';
 import { CoreChatModel, type CoreChatCallState } from './chat-model.js';
+import { danglingToolErrorContent, findDanglingToolCalls } from './tool-backfill.js';
 import type {
   CoreDurableEvent,
   CoreEphemeralEvent,
@@ -42,42 +46,9 @@ const LOOP_REPEAT_REMINDER = 3;
 const LOOP_REPEAT_ABORT = 4;
 const MAX_CONSECUTIVE_TOOL_FAILURES = 5;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function messageText(rawContent: unknown): string {
-  if (typeof rawContent === 'string') {
-    return rawContent;
-  }
-  if (!Array.isArray(rawContent)) {
-    return '';
-  }
-  const parts: string[] = [];
-  for (const block of rawContent) {
-    if (typeof block === 'string') {
-      parts.push(block);
-    } else if (
-      typeof block === 'object' &&
-      block !== null &&
-      'text' in block &&
-      typeof (block as { text?: unknown }).text === 'string'
-    ) {
-      parts.push((block as { text: string }).text);
-    }
-  }
-  return parts.join('');
-}
-
-function parseArgsObject(raw: string): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
+/** Stringifies an arbitrary value without narrowing it to an object type. */
+function stringifyUnknown(value: unknown): string {
+  return String(value);
 }
 
 function runtimeMessageToLangChain(message: RuntimeMessage): BaseMessage {
@@ -88,10 +59,7 @@ function runtimeMessageToLangChain(message: RuntimeMessage): BaseMessage {
       const toolCalls = (message.toolCalls ?? []).map((call) => ({
         id: call.id,
         name: call.name,
-        args:
-          typeof call.args === 'object' && call.args !== null && !Array.isArray(call.args)
-            ? (call.args as Record<string, unknown>)
-            : {},
+        args: isRecord(call.args) ? call.args : {},
         type: 'tool_call' as const,
       }));
       return new AIMessage({
@@ -182,7 +150,7 @@ function buildDefaultPrepared(input: {
       toolsJson: bundle.toolsJson,
       prepared: {
         systemPrompt: bundle.systemPrompt,
-        messages: bundle.messages.filter((message) => message.role !== 'system') as RuntimeMessage[],
+        messages: bundle.messages.filter((message) => message.role !== 'system'),
         tools: effectiveTools,
         staticPrefixFingerprint: bundle.staticPrefixFingerprint,
         requestPrefixFingerprint: bundle.requestPrefixFingerprint,
@@ -218,75 +186,17 @@ function buildDefaultPrepared(input: {
 }
 
 function summarizeUsage(calls: Array<{ usage: CallUsage; model: string }>): UsageSummary {
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cachedTokens = 0;
-  let hasCached = false;
-  let cachedInput = 0;
-  let reasoningTokens = 0;
-  let hasReasoning = false;
-  const byModel = new Map<
-    string,
-    { calls: number; inputTokens: number; outputTokens: number; cachedTokens: number; cachedInput: number; hasCached: boolean }
-  >();
-  for (const call of calls) {
-    inputTokens += call.usage.inputTokens;
-    outputTokens += call.usage.outputTokens;
-    const entry = byModel.get(call.model) ?? {
-      calls: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      cachedTokens: 0,
-      cachedInput: 0,
-      hasCached: false,
-    };
-    entry.calls += 1;
-    entry.inputTokens += call.usage.inputTokens;
-    entry.outputTokens += call.usage.outputTokens;
-    if (call.usage.cachedTokens !== undefined) {
-      cachedTokens += call.usage.cachedTokens;
-      cachedInput += call.usage.inputTokens;
-      hasCached = true;
-      entry.cachedTokens += call.usage.cachedTokens;
-      entry.cachedInput += call.usage.inputTokens;
-      entry.hasCached = true;
-    }
-    if (call.usage.reasoningTokens !== undefined) {
-      reasoningTokens += call.usage.reasoningTokens;
-      hasReasoning = true;
-    }
-    byModel.set(call.model, entry);
-  }
-  const byModelSummary: Record<
-    string,
-    {
-      calls: number;
-      inputTokens: number;
-      outputTokens: number;
-      cachedTokens?: number;
-      cacheHitRate?: number;
-    }
-  > = {};
-  for (const [model, entry] of byModel) {
-    byModelSummary[model] = {
-      calls: entry.calls,
-      inputTokens: entry.inputTokens,
-      outputTokens: entry.outputTokens,
-      ...(entry.hasCached ? { cachedTokens: entry.cachedTokens } : {}),
-      ...(entry.hasCached && entry.cachedInput > 0
-        ? { cacheHitRate: Math.min(1, entry.cachedTokens / entry.cachedInput) }
+  return summarizeUsageEntries(
+    calls.map((call) => ({
+      model: call.model,
+      inputTokens: call.usage.inputTokens,
+      outputTokens: call.usage.outputTokens,
+      ...(call.usage.cachedTokens !== undefined ? { cachedTokens: call.usage.cachedTokens } : {}),
+      ...(call.usage.reasoningTokens !== undefined
+        ? { reasoningTokens: call.usage.reasoningTokens }
         : {}),
-    };
-  }
-  return {
-    calls: calls.length,
-    inputTokens,
-    outputTokens,
-    ...(hasCached ? { cachedTokens } : {}),
-    ...(hasCached && cachedInput > 0 ? { cacheHitRate: Math.min(1, cachedTokens / cachedInput) } : {}),
-    ...(hasReasoning ? { reasoningTokens } : {}),
-    ...(calls.length > 0 ? { byModel: byModelSummary } : {}),
-  };
+    })),
+  );
 }
 
 /**
@@ -296,7 +206,7 @@ function summarizeUsage(calls: Array<{ usage: CallUsage; model: string }>): Usag
  * context hooks, usage collection and cancellation.
  */
 export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
-  const executor: ToolExecutor = createToolExecutor();
+  const executor: ToolExecutor = options.executor ?? createToolExecutor();
   const context: ContextBuilder = options.context ?? {
     buildRequest,
     compact: compactHistory,
@@ -314,7 +224,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
 
   function resolveRuntimeTools(inputTools: readonly ToolDef[] | undefined): ToolDef<unknown>[] {
     const chosen = inputTools ?? options.tools ?? [];
-    return [...chosen].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) as ToolDef<unknown>[];
+    return [...chosen].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   }
 
   async function runTaskInternal(input: TaskRunInput): Promise<TaskResult> {
@@ -700,7 +610,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
         const protocolToolCalls = (isFinalize ? [] : responseToolCalls).map((call, index) => ({
           id: call.id ?? `call_${messageId}_${String(index)}`,
           name: call.name,
-          args: parseArgsObject(call.arguments),
+          args: parseToolArgs(call.arguments),
         }));
         if (!isFinalize && protocolToolCalls.length > 0) {
           let roundFingerprint: string;
@@ -894,7 +804,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
             return handler(context);
           },
           emitDurable,
-          ...(emitEphemeral !== undefined ? { emitEphemeral } : {}),
+          emitEphemeral,
           onPlanUpdate: async (items) => {
             await emitDurable({
               type: 'plan.updated',
@@ -1068,28 +978,14 @@ function createAbortError(): Error {
 
 function backfillDanglingToolMessages(messages: RuntimeMessage[], reason: string): RuntimeMessage[] {
   const result = messages.map((message) => ({ ...message }));
-  const toolIds = new Set(
-    result
-      .filter((message) => message.role === 'tool' && message.toolCallId !== undefined)
-      .map((message) => message.toolCallId as string),
-  );
-  for (const message of [...result]) {
-    if (message.role !== 'assistant' || message.toolCalls === undefined) {
-      continue;
-    }
-    for (const call of message.toolCalls) {
-      if (toolIds.has(call.id)) {
-        continue;
-      }
-      result.push({
-        role: 'tool',
-        kind: 'tool',
-        content: `错误：${reason}（工具 ${call.name} 未完成）`,
-        toolCallId: call.id,
-        ...(message.turnId !== undefined ? { turnId: message.turnId } : {}),
-      });
-      toolIds.add(call.id);
-    }
+  for (const call of findDanglingToolCalls(result)) {
+    result.push({
+      role: 'tool',
+      kind: 'tool',
+      content: danglingToolErrorContent(reason, call.toolName),
+      toolCallId: call.toolCallId,
+      ...(call.turnId !== undefined ? { turnId: call.turnId } : {}),
+    });
   }
   return result;
 }
@@ -1107,13 +1003,22 @@ function lastAssistantText(messages: readonly RuntimeMessage[]): string {
 function classifyRuntimeError(error: unknown): TaskError {
   let cursor: unknown = error;
   const seen = new Set<unknown>();
+  let storageSource = false;
   for (let depth = 0; depth < 8 && typeof cursor === 'object' && cursor !== null; depth += 1) {
     if (seen.has(cursor)) {
       break;
     }
     seen.add(cursor);
+    if (cursor instanceof StorageError) {
+      storageSource = true;
+    }
     if (cursor instanceof AgentError) {
-      return { code: cursor.code, message: cursor.message, retryable: cursor.retryable };
+      return {
+        code: cursor.code,
+        message: cursor.message,
+        retryable: cursor.retryable,
+        ...(storageSource ? { source: 'storage' as const } : {}),
+      };
     }
     const candidate = cursor as {
       code?: unknown;
@@ -1126,11 +1031,12 @@ function classifyRuntimeError(error: unknown): TaskError {
       const message =
         typeof candidate.message === 'string' && candidate.message !== ''
           ? maskSecrets(candidate.message)
-          : maskSecrets(String(cursor));
+          : maskSecrets(stringifyUnknown(cursor));
       return {
         code: candidate.code,
         message,
         ...(typeof candidate.retryable === 'boolean' ? { retryable: candidate.retryable } : {}),
+        ...(storageSource ? { source: 'storage' as const } : {}),
       };
     }
     cursor = candidate.cause;
@@ -1152,6 +1058,7 @@ function classifyRuntimeError(error: unknown): TaskError {
     code,
     message: message !== '' ? message : '运行时错误',
     ...(typeof candidate.retryable === 'boolean' ? { retryable: candidate.retryable } : {}),
+    ...(storageSource ? { source: 'storage' as const } : {}),
   };
 }
 

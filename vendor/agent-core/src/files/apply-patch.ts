@@ -276,7 +276,29 @@ export function applyPatch(workspace: Workspace, args: ApplyPatchArgs, deps: App
       if (resolved.isDirectory) {
         return errorResult(`Delete File 目标是目录：${op.path}`);
       }
+      const stat = statSync(resolved.absolutePath);
+      if (stat.size > MAX_FILE_BYTES) {
+        return errorResult(`Delete File 目标过大（${stat.size} 字节，上限 10 MiB）：${op.path}`);
+      }
       const beforeBytes = readFileSync(resolved.absolutePath);
+      if (beforeBytes.length > MAX_FILE_BYTES) {
+        return errorResult(
+          `Delete File 目标过大（${beforeBytes.length} 字节，上限 10 MiB）：${op.path}`,
+        );
+      }
+      // Delete performs no text decoding, so binary/PDF/image files may be
+      // deleted, but stale detection and the same size gate as Update apply.
+      const stale = checkStale(
+        deps.tracker,
+        sessionId,
+        resolved.absolutePath,
+        beforeBytes,
+        stat.mtimeMs,
+        stat.size,
+      );
+      if (stale !== undefined) {
+        return errorResult(`${stale}：${op.path}`);
+      }
       planned.push({
         op,
         targetAbs: resolved.absolutePath,

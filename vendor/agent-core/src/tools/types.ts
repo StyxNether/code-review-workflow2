@@ -80,7 +80,7 @@ export function createToolRegistry(initial: readonly ToolDef<never>[] = []): Too
       if (tools.has(tool.name)) {
         throw new Error(`工具已注册：${tool.name}`);
       }
-      tools.set(tool.name, tool as unknown as ToolDef<unknown>);
+      tools.set(tool.name, tool);
     },
     get(name) {
       return tools.get(name);

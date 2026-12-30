@@ -45,6 +45,8 @@ import { formatZodIssues } from './validation.js';
 export const DEFAULT_MODEL_NAME = 'deepseek-flash';
 export const DEFAULT_BASE_URL = 'https://api.deepseek.com';
 export const DEFAULT_MAX_CONTEXT_TOKENS = 100_000;
+/** Provider namespace used by `modelRef` values resolved from env fallback. */
+export const ENV_FALLBACK_PROVIDER_NAME = 'Environment';
 export const LEGACY_KEY_ENV = 'SE_CodeAgent';
 export const LEGACY_DISABLE_IMPORT_ENV_SUFFIX = 'DISABLE_LEGACY_IMPORT';
 
@@ -167,8 +169,26 @@ export interface ConfigService {
    * file (schema defaults must not mask `CRA2_EXEC_TIMEOUT`).
    */
   getExplicitCommandTimeoutMs(): number | undefined;
-  /** `CRA2_MAX_CONTEXT_TOKENS` (default 100000). */
+  /** `CRA2_MAX_CONTEXT_TOKENS` (default 100000) — legacy global fallback budget. */
   getMaxContextTokens(): number;
+  /**
+   * Explicit `CRA2_MAX_CONTEXT_TOKENS` (legacy fallback chain included), or
+   * undefined when unset (lets model `context_window` metadata supply the default).
+   */
+  getExplicitMaxContextTokens(): number | undefined;
+  /**
+   * Context-window metadata for a `Provider/model` reference (object entry
+   * field, or preset hint for legacy shorthand entries / env fallback);
+   * undefined when unknown or invalid — never throws for budget resolution.
+   */
+  getModelContextWindow(modelRef: string): number | undefined;
+  /**
+   * Default session budget for a model: its `context_window`, capped by an
+   * explicitly configured `CRA2_MAX_CONTEXT_TOKENS`; without model metadata it
+   * falls back to the explicit env value or 100000. Explicit per-session
+   * overrides (`sessions.max_context_tokens`) still take precedence upstream.
+   */
+  getModelBudget(modelRef: string): number;
   /** `CRA2_PORT` when set (1-65535), otherwise undefined for a random port. */
   getPort(): number | undefined;
 }
@@ -202,6 +222,32 @@ function modelEntryName(entry: string | { name: string }): string {
 
 function modelEntryObject(entry: ModelEntry): Exclude<ModelEntry, string> | undefined {
   return typeof entry === 'string' ? undefined : entry;
+}
+
+/**
+ * Preset context window for a bare model name (env-fallback refs lose the
+ * provider). Unique preset matches win; when several presets share a model
+ * name (e.g. glm-5.3 across Z.ai/BigModel presets), accept it only when every
+ * match agrees on the window.
+ */
+function presetContextWindowByName(modelName: string): number | undefined {
+  const unique = findUniquePresetModel(modelName);
+  if (unique !== undefined) {
+    return unique.model.context_window;
+  }
+  const windows: Array<number | undefined> = [];
+  for (const preset of PROVIDER_PRESETS) {
+    for (const model of preset.models) {
+      if (model.name === modelName) {
+        windows.push(model.context_window);
+      }
+    }
+  }
+  const first = windows[0];
+  if (first === undefined) {
+    return undefined;
+  }
+  return windows.every((window) => window === first) ? first : undefined;
 }
 
 class ConfigServiceImpl implements ConfigService {
@@ -399,19 +445,24 @@ class ConfigServiceImpl implements ConfigService {
     }
     const entryObject = modelEntryObject(entry);
     const presetModel = findPresetModel(providerName, modelName);
+    // Preset hints only fill fields for legacy shorthand string entries; an
+    // object entry is explicit, so clearing thinking/max_output_tokens in the
+    // UI is not silently overridden by the preset.
+    const presetDefaults = typeof entry === 'string' ? presetModel : undefined;
     const thinking =
       overrides.thinking?.trim() ||
       entryObject?.thinking?.selected ||
-      presetModel?.thinking?.selected;
+      presetDefaults?.thinking?.selected;
     const reasoning =
       entryObject?.thinking !== undefined ||
-      presetModel?.thinking !== undefined ||
+      presetDefaults?.thinking !== undefined ||
       isReasoningModelName(modelName) ||
       isExplicitThinkingEnabled(overrides.thinking);
-    const contextWindow = entryObject?.context_window ?? presetModel?.context_window;
-    const maxOutputTokens = entryObject?.max_output_tokens ?? presetModel?.max_output_tokens;
-    const supportsTools = entryObject?.supports_tools ?? presetModel?.supports_tools;
-    const supportsVision = entryObject?.supports_vision ?? presetModel?.supports_vision;
+    const temperature = entryObject?.temperature ?? presetDefaults?.temperature;
+    const contextWindow = entryObject?.context_window ?? presetDefaults?.context_window;
+    const maxOutputTokens = entryObject?.max_output_tokens ?? presetDefaults?.max_output_tokens;
+    const supportsTools = entryObject?.supports_tools ?? presetDefaults?.supports_tools;
+    const supportsVision = entryObject?.supports_vision ?? presetDefaults?.supports_vision;
     return {
       provider: provider.name,
       model: modelName,
@@ -419,7 +470,7 @@ class ConfigServiceImpl implements ConfigService {
       baseUrl: provider.base_url,
       apiKey: key.apiKey,
       ...(thinking !== undefined && thinking !== '' ? { thinking } : {}),
-      ...(entryObject?.temperature !== undefined ? { temperature: entryObject.temperature } : {}),
+      ...(temperature !== undefined ? { temperature } : {}),
       ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
       ...(supportsTools !== undefined ? { supportsTools } : {}),
@@ -564,10 +615,11 @@ class ConfigServiceImpl implements ConfigService {
     return {
       provider: null,
       model: modelName,
-      modelRef: `Environment/${modelName}`,
+      modelRef: `${ENV_FALLBACK_PROVIDER_NAME}/${modelName}`,
       baseUrl,
       apiKey: key.apiKey,
       ...(thinking !== undefined && thinking !== '' ? { thinking } : {}),
+      ...(presetModel?.temperature !== undefined ? { temperature: presetModel.temperature } : {}),
       ...(presetModel?.context_window !== undefined
         ? { contextWindow: presetModel.context_window }
         : {}),
@@ -834,7 +886,61 @@ class ConfigServiceImpl implements ConfigService {
   }
 
   getMaxContextTokens(): number {
-    return this.envInt('MAX_CONTEXT_TOKENS', 1) ?? DEFAULT_MAX_CONTEXT_TOKENS;
+    return this.getExplicitMaxContextTokens() ?? DEFAULT_MAX_CONTEXT_TOKENS;
+  }
+
+  getExplicitMaxContextTokens(): number | undefined {
+    return this.envInt('MAX_CONTEXT_TOKENS', 1);
+  }
+
+  getModelContextWindow(modelRef: string): number | undefined {
+    const slash = modelRef.indexOf('/');
+    if (slash <= 0 || slash === modelRef.length - 1) {
+      return undefined;
+    }
+    const providerName = modelRef.slice(0, slash);
+    const modelName = modelRef.slice(slash + 1);
+    const loaded = loadModels(this.paths);
+    // Corrupt models.json cannot back a budget: mirror resolveModel's rejection
+    // by treating it as unknown instead of silently falling back to presets.
+    if (loaded.exists && !loaded.valid) {
+      return undefined;
+    }
+    if (loaded.models !== null) {
+      const provider = loaded.models.providers.find((candidate) => candidate.name === providerName);
+      if (provider !== undefined) {
+        const entry = provider.models.find((model) => modelEntryName(model) === modelName);
+        if (entry === undefined) {
+          return undefined;
+        }
+        const entryObject = modelEntryObject(entry);
+        // Mirror resolveModel: only legacy shorthand string entries inherit
+        // preset metadata; an object entry is explicit (missing means none).
+        const presetModel =
+          typeof entry === 'string' ? findPresetModel(providerName, modelName) : undefined;
+        return entryObject?.context_window ?? presetModel?.context_window;
+      }
+    } else {
+      const preset = findPreset(providerName);
+      if (preset !== undefined) {
+        return preset.models.find((model) => model.name === modelName)?.context_window;
+      }
+    }
+    // Env-fallback sessions use the `Environment/<model>` namespace; derive
+    // preset hints from the model name so their budget honors metadata too.
+    if (providerName === ENV_FALLBACK_PROVIDER_NAME) {
+      return presetContextWindowByName(modelName);
+    }
+    return undefined;
+  }
+
+  getModelBudget(modelRef: string): number {
+    const explicit = this.getExplicitMaxContextTokens();
+    const contextWindow = this.getModelContextWindow(modelRef);
+    if (contextWindow !== undefined) {
+      return explicit !== undefined ? Math.min(contextWindow, explicit) : contextWindow;
+    }
+    return explicit ?? DEFAULT_MAX_CONTEXT_TOKENS;
   }
 
   getPort(): number | undefined {

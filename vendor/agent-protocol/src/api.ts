@@ -117,6 +117,41 @@ export const ConfigTestRequestSchema = z.strictObject({
 });
 export type ConfigTestRequest = z.infer<typeof ConfigTestRequestSchema>;
 
+/** Query a saved provider's OpenAI-compatible `/models` directory. */
+export const ProviderModelsRequestSchema = z
+  .strictObject({
+    provider: z
+      .string()
+      .trim()
+      .min(1)
+      .refine((name) => !name.includes('/'), { message: 'provider name must not contain "/"' })
+      .optional(),
+    modelRef: z
+      .string()
+      .trim()
+      .min(1)
+      .refine(
+        (value) => {
+          const slash = value.indexOf('/');
+          return slash > 0 && slash < value.length - 1;
+        },
+        { message: 'modelRef must use the "Provider/model" format' },
+      )
+      .optional(),
+  })
+  .refine(
+    (request) =>
+      (request.provider !== undefined) !== (request.modelRef !== undefined),
+    { message: 'provider 与 modelRef 必须且只能提供其中一个' },
+  );
+export type ProviderModelsRequest = z.infer<typeof ProviderModelsRequestSchema>;
+
+export const ProviderModelsResponseSchema = z.strictObject({
+  provider: z.string().min(1),
+  models: z.array(z.string().min(1)),
+});
+export type ProviderModelsResponse = z.infer<typeof ProviderModelsResponseSchema>;
+
 /** Store a provider API key in an environment variable (registered in env-vars.json). */
 export const EnvKeyWriteRequestSchema = z.strictObject({
   provider: z
@@ -295,6 +330,43 @@ export const FileContentResponseSchema = z.strictObject({
 });
 export type FileContentResponse = z.infer<typeof FileContentResponseSchema>;
 
+/** Upper bound for tool-output artifacts served by the session artifact endpoint. */
+export const TOOL_ARTIFACT_MAX_BYTES = 2 * 1024 * 1024;
+/** Matches the 120-character segment cap in core's `safeFileSegment` (`core/src/util/fs.ts`). */
+export const TOOL_ARTIFACT_ID_MAX_LENGTH = 120;
+const TOOL_ARTIFACT_ID_PATTERN = /^[A-Za-z0-9-](?:[A-Za-z0-9_-]*[A-Za-z0-9-])?$/;
+
+/**
+ * Safe artifact path segment: no separators, whitespace, dots, dot segments
+ * or leading/trailing underscores. Only ids that land on disk under the exact
+ * same name (letters/digits/`_`/`-`, no leading/trailing `_`, ≤ 120 chars) can
+ * be read back; the writer stores invalid ids under a non-addressable
+ * `_`-prefixed segment so they can never collide with a valid id.
+ */
+export const ToolArtifactIdSchema = z
+  .string()
+  .min(1)
+  .max(TOOL_ARTIFACT_ID_MAX_LENGTH)
+  .refine((value) => TOOL_ARTIFACT_ID_PATTERN.test(value), {
+    message: '仅允许字母、数字、下划线与连字符（1–120 字符，且不含首尾下划线）',
+  });
+export type ToolArtifactId = z.infer<typeof ToolArtifactIdSchema>;
+
+export const ToolArtifactParamsSchema = z.strictObject({
+  sessionId: ToolArtifactIdSchema,
+  toolCallId: ToolArtifactIdSchema,
+});
+export type ToolArtifactParams = z.infer<typeof ToolArtifactParamsSchema>;
+
+/** Full tool-output artifact text (never carries a server filesystem path). */
+export const ToolArtifactResponseSchema = z.strictObject({
+  sessionId: ToolArtifactIdSchema,
+  toolCallId: ToolArtifactIdSchema,
+  content: z.string(),
+  byteLength: z.number().int().nonnegative().max(TOOL_ARTIFACT_MAX_BYTES),
+});
+export type ToolArtifactResponse = z.infer<typeof ToolArtifactResponseSchema>;
+
 export const ReviewCreateRequestSchema = z
   .strictObject({
     workspaceId: z.string().min(1).optional(),
@@ -369,9 +441,11 @@ export type MemoryPatchRequest = z.infer<typeof MemoryPatchRequestSchema>;
 
 export const MemoryUpdateResponseSchema = z.strictObject({
   memory: MemoryEntrySchema,
+  mirrorStale: z.boolean(),
 });
 export const MemoryDeleteResponseSchema = z.strictObject({
   memory: MemoryEntrySchema,
+  mirrorStale: z.boolean(),
 });
 export const MemorySearchResponseSchema = z.strictObject({
   entries: z.array(MemoryEntrySchema),

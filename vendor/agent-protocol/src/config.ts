@@ -331,6 +331,8 @@ export const ProviderPresetModelSchema = z.strictObject({
   name: z.string().min(1),
   thinking: ThinkingConfigSchema.optional(),
   thinking_note: z.string().min(1).optional(),
+  /** Optional per-model temperature hint (0–2). */
+  temperature: z.number().min(0).max(2).optional(),
   ...ModelMetadataFields,
 });
 export type ProviderPresetModel = z.infer<typeof ProviderPresetModelSchema>;
@@ -344,10 +346,18 @@ export const ProviderPresetSchema = z.strictObject({
   thinking_note: z.string().min(1).optional(),
   /** Short provider description shown in the onboarding/settings preset library. */
   description: z.string().min(1).optional(),
-  /** Official API-key management page for this provider. */
-  api_key_url: z.string().min(1).optional(),
-  /** Optional documentation link for provider-specific parameters. */
-  docs_url: z.string().min(1).optional(),
+  /** Official API-key management page for this provider (http/https only). */
+  api_key_url: z
+    .string()
+    .min(1)
+    .refine((value) => /^https?:\/\//i.test(value), { message: 'api_key_url must be an http(s) URL' })
+    .optional(),
+  /** Optional documentation link for provider-specific parameters (http/https only). */
+  docs_url: z
+    .string()
+    .min(1)
+    .refine((value) => /^https?:\/\//i.test(value), { message: 'docs_url must be an http(s) URL' })
+    .optional(),
 });
 export type ProviderPreset = z.infer<typeof ProviderPresetSchema>;
 

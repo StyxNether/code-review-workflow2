@@ -2,7 +2,7 @@ import { createMemoryStore } from '../memory/store.js';
 import { createReviewStore, type ReviewStore } from '../review/store.js';
 import type { MemoryStore } from '../memory/types.js';
 import { recoverSessionState } from '../session/recovery.js';
-import { createSessionStore, type SessionStore } from '../session/store.js';
+import { createSessionStore, type SessionStore, type SessionStoreOptions } from '../session/store.js';
 import type { SessionRecoveryReport } from '../session/types.js';
 import { createApprovalStore, type ApprovalStore } from './approval-store.js';
 import { openStorageDatabase, type StorageDatabase, type StorageDatabaseOptions } from './database.js';
@@ -18,12 +18,15 @@ export * from './migrations.js';
 export * from './patch-journal.js';
 export * from './patch-recovery.js';
 export * from './schema.js';
+export * from './session-artifacts.js';
 export * from './snapshot-store.js';
 export * from './workspace-store.js';
 
 export interface StorageOptions extends StorageDatabaseOptions {
   /** Run startup recovery of incomplete patch journals/sessions (default true). */
   recoverOnOpen?: boolean;
+  /** Observability sink for best-effort session artifact cleanup failures. */
+  onArtifactCleanupError?: SessionStoreOptions['onArtifactCleanupError'];
 }
 
 export interface Storage {
@@ -51,7 +54,11 @@ export function createStorage(options: StorageOptions): Storage {
   const approvals = createApprovalStore(database);
   const snapshots = createSnapshotStore(database);
   const patchJournals = createPatchJournalStore(database);
-  const sessions = createSessionStore(database);
+  const sessions = createSessionStore(database, {
+    ...(options.onArtifactCleanupError !== undefined
+      ? { onArtifactCleanupError: options.onArtifactCleanupError }
+      : {}),
+  });
   const memories = createMemoryStore(database);
   const reviews = createReviewStore(database);
   const recovery =

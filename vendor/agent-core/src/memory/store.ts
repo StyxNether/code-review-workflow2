@@ -230,7 +230,7 @@ export function createMemoryStore(database: StorageDatabase): MemoryStore {
         .all(ftsQuery, ...params, limit) as (MemoryRow & { rank: number })[];
       return rows.map((row) => {
         const { rank, ...memoryRow } = row;
-        return { entry: rowToEntry(memoryRow as MemoryRow), bm25: rank } satisfies MemorySearchCandidate;
+        return { entry: rowToEntry(memoryRow), bm25: rank } satisfies MemorySearchCandidate;
       });
     },
 

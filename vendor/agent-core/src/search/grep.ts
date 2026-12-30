@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process';
+import path from 'node:path';
 import { rgPath } from '@vscode/ripgrep';
 import type { ToolResult } from '@cra2/protocol';
-import { isCredentialPath } from '../workspace/credentials.js';
+import { decodeUtf8Head } from '../util/utf8.js';
 import type { Workspace } from '../workspace/workspace.js';
 import { DEFAULT_IGNORED_DIRS } from './list-dir.js';
 
@@ -87,6 +88,11 @@ export function grepFiles(workspace: Workspace, args: GrepArgs): ToolResult {
     'never',
     '--with-filename',
     '--hidden',
+    // Apply workspace/nested .gitignore even when the workspace has no `.git`,
+    // while ignoring .gitignore files above the workspace root (matching
+    // list_dir/glob's workspace-bounded semantics).
+    '--no-require-git',
+    '--no-ignore-parent',
   ];
   for (const dir of DEFAULT_IGNORED_DIRS) {
     rgArgs.push('--glob', `!${dir}/**`, '--glob', `!**/${dir}/**`);
@@ -129,9 +135,20 @@ export function grepFiles(workspace: Workspace, args: GrepArgs): ToolResult {
   if (result.status === 1) {
     return { ok: true, content: `未找到匹配：${pattern}` };
   }
-  // Credential-class files are never searched implicitly (Design §6.2);
-  // explicit credential paths are rejected above.
-  const parsed = parseRgOutput(result.stdout ?? '').filter((item) => !isCredentialPath(item.path));
+  // Data-directory and credential-class files are never returned implicitly
+  // (Design §6.2); explicit credential paths are rejected above. Resolve each
+  // reported path through the workspace boundary so nested data dirs, symlink
+  // targets and configured credential patterns are all filtered consistently.
+  const parsed = parseRgOutput(result.stdout ?? '').filter((item) => {
+    const absolute = path.resolve(workspace.rootReal, item.path);
+    if (!workspace.isInside(absolute)) {
+      return false;
+    }
+    if (workspace.isDenied(absolute) || workspace.isCredential(absolute)) {
+      return false;
+    }
+    return true;
+  });
   if (parsed.length === 0) {
     return { ok: true, content: `未找到匹配：${pattern}` };
   }
@@ -163,9 +180,10 @@ export function grepFiles(workspace: Workspace, args: GrepArgs): ToolResult {
     const blockBytes = Buffer.byteLength(block, 'utf8') + 1;
     if (totalBytes + blockBytes > GREP_MAX_OUTPUT_BYTES) {
       if (blocks.length === 0) {
-        const clipped = Buffer.from(block, 'utf8')
-          .subarray(0, Math.max(0, GREP_MAX_OUTPUT_BYTES - 64))
-          .toString('utf8');
+        const clipped = decodeUtf8Head(
+          Buffer.from(block, 'utf8'),
+          Math.max(0, GREP_MAX_OUTPUT_BYTES - 64),
+        );
         blocks.push(`${clipped}\n… [输出超过 ${GREP_MAX_OUTPUT_BYTES} 字节上限，已截断]`);
         truncated = true;
         break;

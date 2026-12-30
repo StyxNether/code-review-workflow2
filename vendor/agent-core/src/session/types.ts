@@ -32,7 +32,10 @@ export interface SessionRecord {
   /** Canonical static prefix fingerprint (system prompt + canonical tool definitions). */
   staticPrefixFingerprint?: string;
   contextEpoch: number;
-  /** Per-session context budget re-evaluated on model switches (falls back to manager default). */
+  /**
+   * Explicit per-session context budget override (wins over the model's
+   * `context_window` metadata; normally unset — budgets resolve dynamically).
+   */
   maxContextTokens?: number;
   /** Fixed system prompt stored so context can be rebuilt from stored bytes only. */
   systemPrompt?: string;
@@ -214,6 +217,12 @@ export interface ModelSwitchResult {
   reEvaluatedBudget: boolean;
   needsCompaction: boolean;
   event?: EventRecord;
+}
+
+export interface PermissionModeSwitchResult {
+  session: SessionRecord;
+  from: PermissionMode;
+  to: PermissionMode;
 }
 
 export interface SessionExportFinding {

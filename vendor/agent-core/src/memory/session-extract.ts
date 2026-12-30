@@ -1,4 +1,3 @@
-import type { MemoryCandidate } from '@cra2/protocol';
 import type { ChatMessage, ChatModelPort } from '../llm/model.js';
 import { maskSecrets } from '../permissions/redact.js';
 import type { SessionRecord, MessageRecord } from '../session/types.js';
@@ -277,7 +276,7 @@ export function createSessionMemoryExtractor(
         for (const candidate of rawCandidates) {
           try {
             const results = await options.memory.commitSessionSummary(
-              [candidate as MemoryCandidate],
+              [candidate],
               {
                 ...(fresh.workspaceId !== undefined ? { projectId: fresh.workspaceId } : {}),
                 sessionId,

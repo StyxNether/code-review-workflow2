@@ -1,6 +1,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import type { ToolResult } from '@cra2/protocol';
 import { sha256Hex } from '../util/fs.js';
+import { decodeUtf8Head } from '../util/utf8.js';
 import type { Workspace } from '../workspace/workspace.js';
 import { detectUnsupported, MAX_FILE_BYTES } from './binary.js';
 import { decodeBuffer, displayEncoding } from './encoding.js';
@@ -143,7 +144,7 @@ export function readFile(workspace: Workspace, args: ReadFileArgs, options: Read
     if (outputLines.length === 0 && formattedBytes > maxBytes) {
       // First line alone exceeds the byte cap: truncate it to fit.
       const budget = Math.max(0, maxBytes - 64);
-      const clipped = Buffer.from(formatted, 'utf8').subarray(0, budget).toString('utf8');
+      const clipped = decodeUtf8Head(Buffer.from(formatted, 'utf8'), budget);
       outputLines.push(`${clipped}… [输出超过 ${maxBytes} 字节上限，已截断]`);
       usedBytes = maxBytes;
       endLine = index + 1;

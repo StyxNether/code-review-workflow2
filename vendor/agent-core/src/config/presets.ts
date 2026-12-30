@@ -5,8 +5,6 @@ import { DEFAULT_ENV_PREFIX, legacyEnvPrefix } from './paths.js';
 const ALWAYS_ON_THINKING_NOTE = '思考不可关闭（always-on）：该模型不提供关闭思考的参数';
 const OPENAI_NONE_NOTE = '支持 reasoning_effort=none 的模型可按需关闭思考';
 const OPENAI_O_SERIES_NOTE = 'o 系列不支持 reasoning_effort=none，未预填 none';
-const REFERENCE_NOTE =
-  '模型参数（context_window / max_output_tokens / 能力标记）为可编辑参考值，取自供应商 /models 或 ZCode 内置目录快照；以供应商实际能力为准。';
 
 /**
  * Built-in provider presets (Design §5.4). Provider URLs, model lists and
@@ -357,9 +355,6 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = ProviderPresetSchema.
     ],
   },
 ]);
-
-/** Shared reference note for preset metadata (exported for docs/UI hints). */
-export { REFERENCE_NOTE as PRESET_METADATA_NOTE };
 
 export function findPreset(idOrName: string): ProviderPreset | undefined {
   return PROVIDER_PRESETS.find((preset) => preset.id === idOrName || preset.name === idOrName);

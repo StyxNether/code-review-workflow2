@@ -52,7 +52,7 @@ export interface WorkspaceOptions {
   appHome?: string;
   /** Additional hard-denied directories (e.g. legacy `~/.cra`). */
   deniedDirs?: readonly string[];
-  /** Extra credential glob patterns from settings. */
+  /** Extra credential glob patterns (optional core API; not exposed in Settings v1). */
   credentialPatterns?: readonly string[];
   /** Platform override for tests (default `process.platform`). */
   platform?: PlatformName;

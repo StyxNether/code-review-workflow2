@@ -1,3 +1,4 @@
+import type { PermissionMode } from '@cra2/protocol';
 import type { ContextManager } from '../context/manager.js';
 import type { SessionMemoryExtractorPort } from '../memory/session-extract.js';
 import { createReviewStore, type ReviewStore } from '../review/store.js';
@@ -10,6 +11,7 @@ import type {
   CreateSessionInput,
   EventRecord,
   ModelSwitchResult,
+  PermissionModeSwitchResult,
   SessionExportData,
   SessionRecord,
   UndoResult,
@@ -23,8 +25,6 @@ export interface SessionServiceOptions {
   /** Optional review store used to include findings in exports. */
   reviews?: ReviewStore;
   clock?: () => Date;
-  /** Current max context token budget used for compaction checks after model switches. */
-  maxContextTokens?: number;
   /** Optional archive-time memory extractor (Design §9.3); failures never fail archive. */
   memoryExtractor?: SessionMemoryExtractorPort;
   /** Observable sink when a custom extractor throws unexpectedly. */
@@ -42,6 +42,15 @@ export interface SessionService {
     sessionId: string,
     options: { modelRef: string; maxContextTokens?: number },
   ): Promise<ModelSwitchResult>;
+  /**
+   * Persists a permission mode change and its durable `permission.mode_changed`
+   * audit event in one write transaction (Design §7.1).
+   */
+  switchPermissionMode(
+    sessionId: string,
+    permissionMode: PermissionMode,
+    options?: { changedBy?: string },
+  ): Promise<PermissionModeSwitchResult | undefined>;
   undoLastTurn(
     sessionId: string,
     options?: { restoreFiles?: boolean },
@@ -129,8 +138,14 @@ export function createSessionService(options: SessionServiceOptions): SessionSer
       }
       const result = await database.writeTransaction(async () => {
         const session = requireSession(sessionId);
-        const currentBudget = session.maxContextTokens ?? options.maxContextTokens;
-        const reEvaluatedBudget = newBudget !== undefined && newBudget !== currentBudget;
+        // Budgets are resolved dynamically (explicit per-session override,
+        // else the model's context_window / env fallback), so compare the
+        // effective budget before and after the switch for truthful events.
+        const currentEffective =
+          session.maxContextTokens ?? context.budgetForModelRef(session.modelRef);
+        const nextEffective =
+          newBudget ?? session.maxContextTokens ?? context.budgetForModelRef(modelRef);
+        const reEvaluatedBudget = nextEffective !== currentEffective;
         const modelChanged = session.modelRef !== modelRef;
         let updated = session;
         if (modelChanged || newBudget !== undefined) {
@@ -149,7 +164,8 @@ export function createSessionService(options: SessionServiceOptions): SessionSer
         }
         return { session: updated, from: session.modelRef, reEvaluatedBudget, event };
       });
-      // The persisted per-session budget is now honored by ContextManager.
+      // ContextManager resolves the budget dynamically; re-check compaction
+      // against the post-switch budget with the latest recorded usage.
       const needsCompaction = context.needsCompaction(sessionId);
       return {
         session: result.session,
@@ -159,6 +175,26 @@ export function createSessionService(options: SessionServiceOptions): SessionSer
         needsCompaction,
         ...(result.event !== undefined ? { event: result.event } : {}),
       };
+    },
+
+    async switchPermissionMode(sessionId, permissionMode, switchOptions = {}) {
+      const changedBy = switchOptions.changedBy ?? 'user';
+      return database.writeTransaction(async () => {
+        const session = sessions.getSession(sessionId);
+        if (session === undefined) {
+          return undefined;
+        }
+        const from = session.permissionMode;
+        if (from === permissionMode) {
+          return { session, from, to: permissionMode };
+        }
+        const updated = (await sessions.updateSession(sessionId, { permissionMode })) ?? session;
+        await sessions.appendEvent(sessionId, {
+          type: 'permission.mode_changed',
+          data: { from, to: permissionMode, changedBy },
+        });
+        return { session: updated, from, to: permissionMode };
+      });
     },
 
     async undoLastTurn(sessionId, undoOptions = {}) {

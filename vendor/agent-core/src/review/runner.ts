@@ -9,18 +9,34 @@ import {
 import type { ChatModelPort } from '../llm/model.js';
 import type { ContextManager } from '../context/manager.js';
 import type { EnvInput } from '../command/env.js';
-import { MAX_FILE_BYTES } from '../files/binary.js';
-import { readFile } from '../files/read-file.js';
+import {
+  READ_MAX_BYTES,
+  READ_MAX_LINES,
+  READ_MAX_LINE_CHARS,
+  readFile,
+} from '../files/read-file.js';
 import type { ReadTracker } from '../files/read-tracker.js';
 import type { MemoryService } from '../memory/service.js';
-import { createPermissionEngine, type PermissionEngine } from '../permissions/engine.js';
+import {
+  createPermissionEngine,
+  type PermissionAuditEvent,
+  type PermissionEngine,
+} from '../permissions/engine.js';
 import { maskSecrets } from '../permissions/redact.js';
 import type { SessionRecord } from '../session/types.js';
 import type { Storage } from '../storage/index.js';
 import type { ToolDef } from '../tools/types.js';
+import { mergeUsageSummaries } from '../util/usage-summary.js';
+import { decodeUtf8Head } from '../util/utf8.js';
 import { createBuiltinTools } from '../tools/builtin.js';
 import type { Workspace } from '../workspace/workspace.js';
-import { ReviewError } from './errors.js';
+import {
+  classifyReviewFailure,
+  classifyReviewFailureCode,
+  classifyReviewReadFailure,
+  REVIEW_FAILURE_PREFIX,
+  ReviewError,
+} from './errors.js';
 import {
   buildInlineReviewPrompt,
   buildPerFileFailureSummary,
@@ -44,10 +60,16 @@ export interface ReviewRunnerOptions {
   context: ContextManager;
   llm: ChatModelPort | ((session: SessionRecord) => ChatModelPort);
   memory?: MemoryService;
-  /** Default model ref recorded on review sessions when llm is a factory. */
-  modelRef?: string;
+  /**
+   * Default model ref recorded on review sessions. Accepts a lazy resolver so
+   * callers can follow the current configured default (e.g. onboarding or a
+   * runtime default switch) instead of freezing the startup value.
+   */
+  modelRef?: string | (() => string);
   createPermission?: (workspace: Workspace) => PermissionEngine;
   rules?: readonly PermissionRule[];
+  /** Optional sink for engine-level permission audit events. */
+  onPermissionAudit?: (event: PermissionAuditEvent) => void;
   projectId?: string;
   appHome?: string;
   dataDir?: string;
@@ -103,8 +125,16 @@ export interface ReviewRunner {
 }
 
 const REVIEW_TOOL_BASE = ['list_dir', 'glob', 'grep', 'read_file', 'memory_search'] as const;
-const STDIN_MAX_LINES = 2000;
-const STDIN_MAX_LINE_CHARS = 2000;
+
+/**
+ * Inline review prompt content budget: same dual caps as `read_file`
+ * (2000 lines / 64 KiB, 2000 chars per line). Bigger inputs are safely
+ * truncated with an explicit note instead of embedding multiple MB into the
+ * first model call.
+ */
+export const INLINE_REVIEW_MAX_LINES = READ_MAX_LINES;
+export const INLINE_REVIEW_MAX_LINE_CHARS = READ_MAX_LINE_CHARS;
+export const INLINE_REVIEW_MAX_CONTENT_BYTES = READ_MAX_BYTES;
 
 /** Formats stdin text with 1-based line numbers, matching read_file's caps. */
 function formatStdinContent(stdin: string): { content: string; truncated: boolean } {
@@ -116,82 +146,61 @@ function formatStdinContent(stdin: string): { content: string; truncated: boolea
     allLines.pop();
   }
   const total = allLines.length;
-  const shown = allLines.slice(0, STDIN_MAX_LINES);
+  const formattedLines: string[] = [];
+  let usedBytes = 0;
   let lineTruncated = false;
-  const formatted = shown.map((raw, index) => {
+  let cappedByLines = false;
+  let cappedByBytes = false;
+  for (let index = 0; index < total; index += 1) {
+    if (index >= INLINE_REVIEW_MAX_LINES) {
+      cappedByLines = true;
+      break;
+    }
+    const raw = allLines[index] ?? '';
     let line = raw;
-    if (line.length > STDIN_MAX_LINE_CHARS) {
-      line = `${line.slice(0, STDIN_MAX_LINE_CHARS)}… [该行过长，已截断，原长度 ${String(raw.length)} 字符]`;
+    if (line.length > INLINE_REVIEW_MAX_LINE_CHARS) {
+      line = `${line.slice(0, INLINE_REVIEW_MAX_LINE_CHARS)}… [该行过长，已截断，原长度 ${String(raw.length)} 字符]`;
       lineTruncated = true;
     }
-    return `${String(index + 1).padStart(4, ' ')} | ${line}`;
-  });
-  const cappedByLines = total > STDIN_MAX_LINES;
-  const footer = cappedByLines
-    ? `\n（已截断：仅显示前 ${String(STDIN_MAX_LINES)} 行，共 ${String(total)} 行）`
-    : '';
+    const formatted = `${String(index + 1).padStart(4, ' ')} | ${line}`;
+    const formattedBytes = Buffer.byteLength(formatted, 'utf8') + (formattedLines.length > 0 ? 1 : 0);
+    if (formattedLines.length === 0 && formattedBytes > INLINE_REVIEW_MAX_CONTENT_BYTES) {
+      // Defensive guard if the line/byte caps ever change: clip the first line
+      // so the prompt always stays within the byte budget.
+      const budget = Math.max(0, INLINE_REVIEW_MAX_CONTENT_BYTES - 80);
+      const clipped = decodeUtf8Head(Buffer.from(formatted, 'utf8'), budget);
+      formattedLines.push(`${clipped}… [输出超过 ${String(INLINE_REVIEW_MAX_CONTENT_BYTES)} 字节上限，已截断]`);
+      usedBytes = INLINE_REVIEW_MAX_CONTENT_BYTES;
+      lineTruncated = true;
+      cappedByBytes = index + 1 < total;
+      break;
+    }
+    if (usedBytes + formattedBytes > INLINE_REVIEW_MAX_CONTENT_BYTES) {
+      cappedByBytes = true;
+      break;
+    }
+    formattedLines.push(formatted);
+    usedBytes += formattedBytes;
+  }
+  const footerParts: string[] = [];
+  if (total > formattedLines.length) {
+    footerParts.push(`仅显示前 ${String(formattedLines.length)} 行，共 ${String(total)} 行`);
+    if (cappedByBytes) {
+      footerParts.push(`受 ${String(INLINE_REVIEW_MAX_CONTENT_BYTES)} 字节上限约束`);
+    } else if (cappedByLines) {
+      footerParts.push(`受 ${String(INLINE_REVIEW_MAX_LINES)} 行上限约束`);
+    }
+  }
+  const footer = footerParts.length > 0 ? `\n（已截断：${footerParts.join('；')}）` : '';
   return {
-    content: `${formatted.join('\n')}${footer}`,
-    truncated: cappedByLines || lineTruncated,
+    content: `${formattedLines.join('\n')}${footer}`,
+    truncated: cappedByLines || cappedByBytes || lineTruncated,
   };
 }
 
 function reviewTools(allowExec: boolean): ToolDef<unknown>[] {
   const allowed = new Set<string>([...REVIEW_TOOL_BASE, ...(allowExec ? ['run_command'] : [])]);
   return (createBuiltinTools() as unknown as ToolDef<unknown>[]).filter((tool) => allowed.has(tool.name));
-}
-
-function mergeUsage(summaries: readonly UsageSummary[]): UsageSummary {
-  let calls = 0;
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cachedTokens = 0;
-  let hasCached = false;
-  let cachedInput = 0;
-  let reasoningTokens = 0;
-  let hasReasoning = false;
-  const byModel: Record<
-    string,
-    { calls: number; inputTokens: number; outputTokens: number; cachedTokens?: number; cacheHitRate?: number }
-  > = {};
-  for (const summary of summaries) {
-    calls += summary.calls;
-    inputTokens += summary.inputTokens;
-    outputTokens += summary.outputTokens;
-    if (summary.cachedTokens !== undefined) {
-      hasCached = true;
-      cachedTokens += summary.cachedTokens;
-      cachedInput += summary.inputTokens;
-    }
-    if (summary.reasoningTokens !== undefined) {
-      hasReasoning = true;
-      reasoningTokens += summary.reasoningTokens;
-    }
-    for (const [model, item] of Object.entries(summary.byModel ?? {})) {
-      const existing = byModel[model] ?? { calls: 0, inputTokens: 0, outputTokens: 0 };
-      existing.calls += item.calls;
-      existing.inputTokens += item.inputTokens;
-      existing.outputTokens += item.outputTokens;
-      if (item.cachedTokens !== undefined) {
-        existing.cachedTokens = (existing.cachedTokens ?? 0) + item.cachedTokens;
-      }
-      byModel[model] = existing;
-    }
-  }
-  for (const item of Object.values(byModel)) {
-    if (item.cachedTokens !== undefined && item.inputTokens > 0) {
-      item.cacheHitRate = Math.min(1, item.cachedTokens / item.inputTokens);
-    }
-  }
-  return {
-    calls,
-    inputTokens,
-    outputTokens,
-    ...(hasCached ? { cachedTokens } : {}),
-    ...(hasCached && cachedInput > 0 ? { cacheHitRate: Math.min(1, cachedTokens / cachedInput) } : {}),
-    ...(hasReasoning ? { reasoningTokens } : {}),
-    ...(Object.keys(byModel).length > 0 ? { byModel } : {}),
-  };
 }
 
 function readReviewFileContent(input: {
@@ -240,15 +249,9 @@ function readReviewFileContent(input: {
       'permission_denied',
     );
   }
-  const result = readFile(input.workspace, { path: input.file }, { maxBytes: MAX_FILE_BYTES });
+  const result = readFile(input.workspace, { path: input.file }, { maxBytes: INLINE_REVIEW_MAX_CONTENT_BYTES });
   if (!result.ok) {
-    if (/不支持|二进制|PDF|图片|编码/.test(result.content)) {
-      throw new ReviewError(result.content, 'unsupported_file');
-    }
-    if (/不存在/.test(result.content)) {
-      throw new ReviewError(result.content, 'not_found');
-    }
-    throw new ReviewError(result.content, 'io_error');
+    throw new ReviewError(result.content, classifyReviewReadFailure(result.content));
   }
   return { content: result.content, truncated: result.truncated === true };
 }
@@ -277,6 +280,7 @@ export function createReviewRunner(options: ReviewRunnerOptions): ReviewRunner {
       store: storage.approvals,
       workspace,
       ...(options.rules !== undefined ? { rules: options.rules } : {}),
+      ...(options.onPermissionAudit !== undefined ? { audit: options.onPermissionAudit } : {}),
       ...(options.clock !== undefined ? { clock: options.clock } : {}),
     });
   }
@@ -285,8 +289,12 @@ export function createReviewRunner(options: ReviewRunnerOptions): ReviewRunner {
     if (request.modelRef !== undefined && request.modelRef.trim() !== '') {
       return request.modelRef;
     }
-    if (options.modelRef !== undefined && options.modelRef.trim() !== '') {
-      return options.modelRef;
+    // Evaluate a lazy resolver on every run so onboarding and runtime default
+    // model changes apply without restarting the service.
+    const configured =
+      typeof options.modelRef === 'function' ? options.modelRef() : options.modelRef;
+    if (configured !== undefined && configured.trim() !== '') {
+      return configured;
     }
     if (typeof options.llm !== 'function') {
       return options.llm.modelRef || options.llm.model || 'review/default';
@@ -310,6 +318,9 @@ export function createReviewRunner(options: ReviewRunnerOptions): ReviewRunner {
       throw new ReviewError(`审查会话不存在：${input.sessionId}`, 'not_found');
     }
     const tools = input.tools;
+    // Scope memory tools/recall to the reviewed workspace's project unless a
+    // static runner-level override was explicitly configured.
+    const projectId = options.projectId ?? session.workspaceId;
     const agent = createSessionAgent({
       sessionId: input.sessionId,
       storage,
@@ -319,7 +330,7 @@ export function createReviewRunner(options: ReviewRunnerOptions): ReviewRunner {
       dataDir,
       llm: options.llm,
       ...(options.memory !== undefined ? { memory: options.memory } : {}),
-      ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),
+      ...(projectId !== undefined ? { projectId } : {}),
       ...(options.env !== undefined ? { env: options.env } : {}),
       ...(options.timeoutSources !== undefined ? { timeoutSources: options.timeoutSources } : {}),
       ...(options.tracker !== undefined ? { tracker: options.tracker } : {}),
@@ -347,11 +358,14 @@ export function createReviewRunner(options: ReviewRunnerOptions): ReviewRunner {
         if (error instanceof ReviewError) {
           throw error;
         }
-        throw new ReviewError(
-          `审查模型运行失败：${error instanceof Error ? error.message : String(error)}`,
-          'model_error',
-          { cause: error },
-        );
+        const message = error instanceof Error ? error.message : String(error);
+        const failure = classifyReviewFailure(error);
+        if (failure !== undefined) {
+          throw new ReviewError(`${REVIEW_FAILURE_PREFIX[failure]}：${message}`, failure, {
+            cause: error,
+          });
+        }
+        throw new ReviewError(`审查模型运行失败：${message}`, 'model_error', { cause: error });
       }
     };
     const assertOk = (result: Awaited<ReturnType<typeof send>>): void => {
@@ -359,6 +373,16 @@ export function createReviewRunner(options: ReviewRunnerOptions): ReviewRunner {
         throw new ReviewError('审查已取消', 'cancelled');
       }
       if (result.finishReason === 'error') {
+        const failure =
+          result.error?.source === 'storage'
+            ? 'storage_error'
+            : classifyReviewFailureCode(result.error?.code);
+        if (failure !== undefined) {
+          throw new ReviewError(
+            `${REVIEW_FAILURE_PREFIX[failure]}：${result.error?.message ?? '未知错误'}`,
+            failure,
+          );
+        }
         throw new ReviewError(
           `审查模型运行失败：${result.error?.message ?? '未知错误'}`,
           'model_error',
@@ -385,7 +409,7 @@ export function createReviewRunner(options: ReviewRunnerOptions): ReviewRunner {
         result: secondParsed.result,
         runId: second.runId,
         sessionId: second.run.sessionId,
-        usage: mergeUsage([first.usage, second.usage]),
+        usage: mergeUsageSummaries([first.usage, second.usage]),
       };
     }
     throw new ReviewError(
@@ -752,7 +776,7 @@ export function createReviewRunner(options: ReviewRunnerOptions): ReviewRunner {
       sessionId: primarySessionId,
       workspaceId,
       format,
-      usage: mergeUsage(usageParts),
+      usage: mergeUsageSummaries(usageParts),
     });
   }
 
@@ -798,9 +822,10 @@ export function createReviewRunner(options: ReviewRunnerOptions): ReviewRunner {
         if (request.signal?.aborted) {
           throw new ReviewError('审查已取消', 'cancelled', { cause: error });
         }
+        const failure = classifyReviewFailure(error) ?? 'internal_error';
         throw new ReviewError(
-          `审查执行失败：${error instanceof Error ? error.message : String(error)}`,
-          'io_error',
+          `${REVIEW_FAILURE_PREFIX[failure]}：${error instanceof Error ? error.message : String(error)}`,
+          failure,
           { cause: error },
         );
       }

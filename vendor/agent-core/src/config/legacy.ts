@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { ModelsConfigSchema, type ModelsConfig } from '@cra2/protocol';
+import { isRecord, ModelsConfigSchema, type ModelsConfig } from '@cra2/protocol';
 import type { ConfigPaths } from './paths.js';
 import { readJsonFile } from './file-io.js';
 import { writeModels } from './models.js';
@@ -17,14 +17,13 @@ export interface LegacyImportResult extends LegacyReadResult {
 }
 
 function sanitizeLegacyModelEntry(entry: unknown): unknown {
-  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+  if (!isRecord(entry)) {
     return entry;
   }
-  const record = entry as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const key of ['name', 'thinking', 'temperature']) {
-    if (key in record) {
-      out[key] = record[key];
+    if (key in entry) {
+      out[key] = entry[key];
     }
   }
   return out;
@@ -32,35 +31,33 @@ function sanitizeLegacyModelEntry(entry: unknown): unknown {
 
 /** Keeps only fields understood by the current schema; unknown legacy fields are dropped. */
 function sanitizeLegacyRaw(raw: unknown): unknown {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+  if (!isRecord(raw)) {
     return raw;
   }
-  const record = raw as Record<string, unknown>;
   const out: Record<string, unknown> = {};
-  if ('default' in record) {
-    out.default = record.default;
+  if ('default' in raw) {
+    out.default = raw.default;
   }
-  if (record.providers !== undefined) {
-    out.providers = Array.isArray(record.providers)
-      ? record.providers.map((provider) => {
-          if (typeof provider !== 'object' || provider === null || Array.isArray(provider)) {
+  if (raw.providers !== undefined) {
+    out.providers = Array.isArray(raw.providers)
+      ? (raw.providers as unknown[]).map((provider: unknown) => {
+          if (!isRecord(provider)) {
             return provider;
           }
-          const providerRecord = provider as Record<string, unknown>;
           const providerOut: Record<string, unknown> = {};
           for (const key of ['name', 'base_url', 'api_key']) {
-            if (key in providerRecord) {
-              providerOut[key] = providerRecord[key];
+            if (key in provider) {
+              providerOut[key] = provider[key];
             }
           }
-          if (Array.isArray(providerRecord.models)) {
-            providerOut.models = providerRecord.models.map(sanitizeLegacyModelEntry);
-          } else if (providerRecord.models !== undefined) {
-            providerOut.models = providerRecord.models;
+          if (Array.isArray(provider.models)) {
+            providerOut.models = (provider.models as unknown[]).map(sanitizeLegacyModelEntry);
+          } else if (provider.models !== undefined) {
+            providerOut.models = provider.models;
           }
           return providerOut;
         })
-      : record.providers;
+      : raw.providers;
   }
   return out;
 }
@@ -83,26 +80,23 @@ export function readLegacyModels(legacyHome: string | undefined): LegacyReadResu
     return { sourcePath, exists: true, error: read.error };
   }
   let raw = read.data;
-  if (
-    typeof raw === 'object' &&
-    raw !== null &&
-    !Array.isArray(raw) &&
-    typeof (raw as Record<string, unknown>).default !== 'string'
-  ) {
-    const providers = (raw as Record<string, unknown>).providers;
+  if (isRecord(raw) && typeof raw.default !== 'string') {
+    const providers = raw.providers;
     if (Array.isArray(providers) && providers.length > 0) {
-      const firstProvider = providers[0] as Record<string, unknown> | undefined;
-      const firstModels = firstProvider?.models;
-      if (typeof firstProvider?.name === 'string' && Array.isArray(firstModels) && firstModels.length > 0) {
-        const firstModel = firstModels[0];
-        const modelName =
-          typeof firstModel === 'string'
-            ? firstModel
-            : typeof firstModel === 'object' && firstModel !== null
-              ? (firstModel as Record<string, unknown>).name
-              : undefined;
-        if (typeof modelName === 'string' && modelName !== '') {
-          raw = { ...(raw as Record<string, unknown>), default: `${firstProvider.name}/${modelName}` };
+      const firstProvider: unknown = (providers as unknown[])[0];
+      if (isRecord(firstProvider)) {
+        const firstModels = firstProvider.models;
+        if (typeof firstProvider.name === 'string' && Array.isArray(firstModels) && firstModels.length > 0) {
+          const firstModel: unknown = (firstModels as unknown[])[0];
+          const modelName =
+            typeof firstModel === 'string'
+              ? firstModel
+              : isRecord(firstModel)
+                ? firstModel.name
+                : undefined;
+          if (typeof modelName === 'string' && modelName !== '') {
+            raw = { ...raw, default: `${firstProvider.name}/${modelName}` };
+          }
         }
       }
     }

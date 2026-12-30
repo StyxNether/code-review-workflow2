@@ -1,10 +1,88 @@
 import type Database from 'better-sqlite3';
+import {
+  ReviewFileSchema,
+  ReviewResultSchema,
+  ReviewTargetSchema,
+  type ReviewFile,
+} from '@cra2/protocol';
 import { StorageError } from './errors.js';
 
 export interface Migration {
   version: number;
   name: string;
   statements: readonly string[];
+  /**
+   * Optional data transform for migrations that need row-by-row inspection
+   * (runs inside the migration transaction after `statements`).
+   */
+  run?: (sqlite: Database.Database) => void;
+}
+
+function parseJsonForMigration(raw: string): unknown {
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+function legacyTargetFiles(targetJson: string): string[] {
+  const parsed = ReviewTargetSchema.safeParse(parseJsonForMigration(targetJson));
+  return parsed.success ? parsed.data.files : [];
+}
+
+/**
+ * Normalizes legacy `reviews.result_json` rows written before ReviewResult
+ * required non-empty `files`/`summary` (v1 allowed `{files:[],summary:''}`).
+ * Rows invalid for any other reason stay untouched so reads keep surfacing
+ * `invalid_data` instead of silently rewriting arbitrary data.
+ */
+function normalizeLegacyReviewResultJson(
+  resultJson: string,
+  targetJson: string,
+): string | undefined {
+  const raw = parseJsonForMigration(resultJson);
+  if (raw === undefined || ReviewResultSchema.safeParse(raw).success) {
+    return undefined;
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const candidate = raw as { files?: unknown; summary?: unknown };
+  const keys = Object.keys(raw);
+  if (
+    keys.length !== 2 ||
+    !keys.includes('files') ||
+    !keys.includes('summary') ||
+    !Array.isArray(candidate.files) ||
+    typeof candidate.summary !== 'string'
+  ) {
+    return undefined;
+  }
+  const files: ReviewFile[] = [];
+  for (const entry of candidate.files) {
+    const parsedFile = ReviewFileSchema.safeParse(entry);
+    if (!parsedFile.success) {
+      return undefined;
+    }
+    files.push(parsedFile.data);
+  }
+  const summary =
+    candidate.summary.trim() !== ''
+      ? candidate.summary
+      : '历史审查记录（旧版摘要为空，已迁移为占位摘要）';
+  const targetFiles = legacyTargetFiles(targetJson);
+  const fallbackNames = targetFiles.length > 0 ? targetFiles : ['<unknown>'];
+  const normalizedFiles =
+    files.length > 0
+      ? files
+      : fallbackNames.map((file): ReviewFile => ({
+          file,
+          findings: [],
+          summary: '历史审查记录（旧版空结果迁移）',
+        }));
+  const validated = ReviewResultSchema.safeParse({ files: normalizedFiles, summary });
+  return validated.success ? JSON.stringify(validated.data) : undefined;
 }
 
 /**
@@ -255,6 +333,33 @@ export const MIGRATIONS: readonly Migration[] = [
     name: 'm7_snapshot_redaction',
     statements: [`ALTER TABLE file_snapshots ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0`],
   },
+  {
+    version: 6,
+    name: 'm8_clear_legacy_context_budget',
+    // Earlier versions materialized the global CRA2_MAX_CONTEXT_TOKENS value
+    // into sessions.max_context_tokens on model switches; budgets are now
+    // resolved dynamically per model, so clear those stale snapshots.
+    statements: [`UPDATE sessions SET max_context_tokens = NULL`],
+  },
+  {
+    version: 7,
+    name: 'm9_normalize_legacy_review_results',
+    // v1 ReviewResult allowed empty files/summary; normalize such persisted
+    // rows so reading them stays compatible with the stricter schema.
+    statements: [],
+    run(sqlite) {
+      const rows = sqlite
+        .prepare('SELECT id, target_json, result_json FROM reviews')
+        .all() as Array<{ id: string; target_json: string; result_json: string }>;
+      const update = sqlite.prepare('UPDATE reviews SET result_json = ? WHERE id = ?');
+      for (const row of rows) {
+        const normalized = normalizeLegacyReviewResultJson(row.result_json, row.target_json);
+        if (normalized !== undefined) {
+          update.run(normalized, row.id);
+        }
+      }
+    },
+  },
 ];
 
 export interface MigrationResult {
@@ -311,6 +416,7 @@ export function runMigrations(
       for (const statement of migration.statements) {
         sqlite.exec(statement);
       }
+      migration.run?.(sqlite);
       sqlite
         .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
         .run(migration.version, clock().toISOString());

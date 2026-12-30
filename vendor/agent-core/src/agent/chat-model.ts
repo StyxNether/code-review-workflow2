@@ -10,6 +10,7 @@ import type {
   ChatToolCall,
   ChatToolDefinition,
 } from '../llm/model.js';
+import { messageText, parseToolArgs } from '../util/message-content.js';
 
 /** Mutable per-call state shared between the runtime and the adapter. */
 export interface CoreChatCallState {
@@ -24,40 +25,6 @@ export interface CoreChatModelOptions {
   callState: CoreChatCallState;
   boundTools?: ChatToolDefinition[];
   boundToolChoice?: 'auto' | 'none' | 'required';
-}
-
-function messageText(content: unknown): string {
-  if (typeof content === 'string') {
-    return content;
-  }
-  if (!Array.isArray(content)) {
-    return '';
-  }
-  const parts: string[] = [];
-  for (const block of content) {
-    if (typeof block === 'string') {
-      parts.push(block);
-    } else if (
-      typeof block === 'object' &&
-      block !== null &&
-      'text' in block &&
-      typeof (block as { text?: unknown }).text === 'string'
-    ) {
-      parts.push((block as { text: string }).text);
-    }
-  }
-  return parts.join('');
-}
-
-function parseToolArgs(raw: string): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
 }
 
 function toChatMessage(message: BaseMessage): ChatMessage {
@@ -105,7 +72,7 @@ function toolDefinitionFromLangChainTool(tool: unknown): ChatToolDefinition {
   let parameters: Record<string, unknown> = { type: 'object', properties: {} };
   if (candidate.schema !== undefined) {
     try {
-      parameters = z.toJSONSchema(candidate.schema as z.ZodType) as Record<string, unknown>;
+      parameters = z.toJSONSchema(candidate.schema as z.ZodType);
     } catch {
       parameters = { type: 'object', properties: {} };
     }

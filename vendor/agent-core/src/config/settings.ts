@@ -1,4 +1,4 @@
-import { SettingsSchema, type Settings } from '@cra2/protocol';
+import { isRecord, SettingsSchema, type Settings } from '@cra2/protocol';
 import { ConfigError } from './errors.js';
 import { readJsonFile, writeJsonFileAtomic } from './file-io.js';
 import type { ConfigPaths } from './paths.js';
@@ -55,15 +55,11 @@ function parseSettingsOrThrow(input: unknown): Settings {
  */
 export function writeSettings(paths: ConfigPaths, input: unknown): Settings {
   const settings = parseSettingsOrThrow(input);
-  if (!isPlainObject(input)) {
+  if (!isRecord(input)) {
     throw new ConfigError('settings 写入必须是对象', 'invalid_settings');
   }
   writeJsonFileAtomic(paths.settingsPath, input);
   return settings;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -71,7 +67,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * empty object when missing), then validates and writes.
  */
 export function updateSettings(paths: ConfigPaths, patch: unknown): Settings {
-  if (!isPlainObject(patch)) {
+  if (!isRecord(patch)) {
     throw new ConfigError('settings 更新必须是对象', 'invalid_settings');
   }
   const loaded = loadSettings(paths);
@@ -83,11 +79,11 @@ export function updateSettings(paths: ConfigPaths, patch: unknown): Settings {
   }
   const raw = readJsonFile(paths.settingsPath);
   const current: Record<string, unknown> =
-    raw.exists && raw.error === undefined && isPlainObject(raw.data) ? { ...raw.data } : {};
+    raw.exists && raw.error === undefined && isRecord(raw.data) ? { ...raw.data } : {};
   const candidate: Record<string, unknown> = { ...current };
   for (const [key, value] of Object.entries(patch)) {
     const existing = candidate[key];
-    candidate[key] = isPlainObject(existing) && isPlainObject(value) ? { ...existing, ...value } : value;
+    candidate[key] = isRecord(existing) && isRecord(value) ? { ...existing, ...value } : value;
   }
   return writeSettings(paths, candidate);
 }

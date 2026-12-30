@@ -20,6 +20,11 @@ export const ModelUsageSummarySchema = z.strictObject({
   inputTokens: z.number().int().nonnegative(),
   outputTokens: z.number().int().nonnegative(),
   cachedTokens: z.number().int().nonnegative().optional(),
+  /**
+   * Sum of inputTokens over calls that reported cachedTokens: the denominator
+   * for cacheHitRate (unknown-cache calls never dilute the hit rate).
+   */
+  cachedInputTokens: z.number().int().nonnegative().optional(),
   cacheHitRate: z.number().min(0).max(1).optional(),
 });
 export type ModelUsageSummary = z.infer<typeof ModelUsageSummarySchema>;
@@ -29,6 +34,8 @@ export const UsageSummarySchema = z.strictObject({
   inputTokens: z.number().int().nonnegative(),
   outputTokens: z.number().int().nonnegative(),
   cachedTokens: z.number().int().nonnegative().optional(),
+  /** Sum of inputTokens over calls that reported cachedTokens (rate denominator). */
+  cachedInputTokens: z.number().int().nonnegative().optional(),
   cacheHitRate: z.number().min(0).max(1).optional(),
   reasoningTokens: z.number().int().nonnegative().optional(),
   byModel: z.record(z.string(), ModelUsageSummarySchema).optional(),

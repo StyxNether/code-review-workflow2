@@ -1,9 +1,9 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import type { ToolResult } from '@cra2/protocol';
 import { maskSecrets } from '../permissions/redact.js';
-import { safeFileSegment } from '../util/fs.js';
+import { ARTIFACT_WRITE_FAILED_NOTICE, writeToolArtifact } from '../tools/artifacts.js';
+import { truncateUtf8HeadTail, utf8AlignStart, utf8CompleteEnd } from '../util/utf8.js';
 import type { Workspace } from '../workspace/workspace.js';
 import { sanitizeEnv, type EnvInput } from './env.js';
 import { detectShell, type ShellInfo } from './shell.js';
@@ -215,26 +215,29 @@ class OutputCollector {
   }
 
   tail(): Buffer {
-    return Buffer.concat(this.chunks);
+    const joined = Buffer.concat(this.chunks);
+    // Chunk boundaries or ring-buffer drops may split a UTF-8 sequence; start
+    // decoding at the next character boundary instead of emitting U+FFFD.
+    const start = utf8AlignStart(joined, 0);
+    return start === 0 ? joined : joined.subarray(start);
   }
 
   full(): Buffer {
-    return Buffer.concat(this.fullChunks);
+    const joined = Buffer.concat(this.fullChunks);
+    // The 10 MiB cap can cut a multibyte sequence at the tail; trim it.
+    const end = utf8CompleteEnd(joined, joined.length);
+    return end === joined.length ? joined : joined.subarray(0, end);
   }
 }
 
 function truncateHeadTail(text: string, maxBytes: number): { text: string; truncated: boolean } {
   const buffer = Buffer.from(text, 'utf8');
-  if (buffer.length <= maxBytes) {
+  const parts = truncateUtf8HeadTail(buffer, maxBytes);
+  if (!parts.truncated) {
     return { text, truncated: false };
   }
-  const headBytes = Math.floor(maxBytes / 2);
-  const tailBytes = maxBytes - headBytes;
-  const head = buffer.subarray(0, headBytes).toString('utf8');
-  const tail = buffer.subarray(buffer.length - tailBytes).toString('utf8');
-  const omitted = buffer.length - headBytes - tailBytes;
   return {
-    text: `${head}\n… [中间省略 ${omitted} 字节] …\n${tail}`,
+    text: `${parts.head}\n… [中间省略 ${parts.omittedBytes} 字节] …\n${parts.tail}`,
     truncated: true,
   };
 }
@@ -269,6 +272,8 @@ export interface CommandRunnerOptions {
   settingsTimeoutMs?: number;
   execTimeoutSeconds?: number;
   killTree?: (pid: number, platform: NodeJS.Platform) => void;
+  /** Observability sink for non-fatal artifact spill failures. */
+  onDiagnostic?: (message: string, error: unknown) => void;
 }
 
 export interface RunCommandArgs {
@@ -360,6 +365,8 @@ export function createCommandRunner(options: CommandRunnerOptions): CommandRunne
         const startedAt = Date.now();
         const stdout = new OutputCollector();
         const stderr = new OutputCollector();
+        const stdoutDecoder = new StringDecoder('utf8');
+        const stderrDecoder = new StringDecoder('utf8');
         let child: ChildProcess;
         try {
           child = spawn(shell.path, shell.args(command), {
@@ -367,6 +374,9 @@ export function createCommandRunner(options: CommandRunnerOptions): CommandRunne
             env,
             stdio: ['ignore', 'pipe', 'pipe'],
             windowsHide: true,
+            // cmd.exe needs the raw `/c <command>` string; Node's default
+            // argument quoting corrupts embedded quotes (e.g. `node -e "..."`).
+            ...(shell.kind === 'cmd' ? { windowsVerbatimArguments: true } : {}),
             detached: platform !== 'win32',
           });
         } catch (error) {
@@ -395,6 +405,16 @@ export function createCommandRunner(options: CommandRunnerOptions): CommandRunne
           }
           settled = true;
           cleanup();
+          if (context.onOutput !== undefined) {
+            const stdoutRest = stdoutDecoder.end();
+            const stderrRest = stderrDecoder.end();
+            if (stdoutRest !== '') {
+              context.onOutput('stdout', maskSecrets(stdoutRest));
+            }
+            if (stderrRest !== '') {
+              context.onOutput('stderr', maskSecrets(stderrRest));
+            }
+          }
           const durationMs = Date.now() - startedAt;
           const displayCwd = resolvedCwd.relativePath || '.';
           const stdoutText = stdout.tail().toString('utf8');
@@ -407,26 +427,29 @@ export function createCommandRunner(options: CommandRunnerOptions): CommandRunne
             stdoutClipped.truncated ||
             stderrClipped.truncated;
           let fullOutputPath: string | undefined;
+          let artifactWriteFailed = false;
           if (needsArtifact) {
+            const fullContent = [
+              `命令：${command}`,
+              `Shell：${shell.label} (${shell.kind})`,
+              `cwd：${displayCwd}`,
+              `退出码：${exitCode ?? 'null'}；信号：${signal ?? 'none'}；耗时：${durationMs}ms`,
+              '--- stdout ---',
+              stdout.full().toString('utf8'),
+              '--- stderr ---',
+              stderr.full().toString('utf8'),
+            ].join('\n');
             try {
-              const sessionSegment = safeFileSegment(context.sessionId ?? 'default', 'default');
-              const callSegment = safeFileSegment(context.callId ?? `cmd-${startedAt}`, 'cmd');
-              const artifactDir = path.join(options.dataDir, 'artifacts', sessionSegment);
-              mkdirSync(artifactDir, { recursive: true, mode: 0o700 });
-              fullOutputPath = path.join(artifactDir, `${callSegment}.txt`);
-              const fullContent = [
-                `命令：${command}`,
-                `Shell：${shell.label} (${shell.kind})`,
-                `cwd：${displayCwd}`,
-                `退出码：${exitCode ?? 'null'}；信号：${signal ?? 'none'}；耗时：${durationMs}ms`,
-                '--- stdout ---',
-                stdout.full().toString('utf8'),
-                '--- stderr ---',
-                stderr.full().toString('utf8'),
-              ].join('\n');
-              writeFileSync(fullOutputPath, maskSecrets(fullContent), 'utf8');
-            } catch {
+              fullOutputPath = writeToolArtifact(
+                options.dataDir,
+                context.sessionId ?? 'default',
+                context.callId ?? `cmd-${startedAt}`,
+                maskSecrets(fullContent),
+              );
+            } catch (error) {
+              options.onDiagnostic?.(ARTIFACT_WRITE_FAILED_NOTICE, error);
               fullOutputPath = undefined;
+              artifactWriteFailed = true;
             }
           }
           const sections: string[] = [];
@@ -440,6 +463,9 @@ export function createCommandRunner(options: CommandRunnerOptions): CommandRunne
           sections.push(stderrClipped.text === '' ? '（无输出）' : stderrClipped.text);
           if (fullOutputPath !== undefined) {
             sections.push(`完整输出已落盘：${fullOutputPath}`);
+          }
+          if (artifactWriteFailed) {
+            sections.push(`（提示：${ARTIFACT_WRITE_FAILED_NOTICE}）`);
           }
           const body = sections.join('\n');
           const truncated = needsArtifact;
@@ -501,13 +527,19 @@ export function createCommandRunner(options: CommandRunnerOptions): CommandRunne
         child.stdout?.on('data', (chunk: Buffer) => {
           stdout.push(chunk);
           if (context.onOutput !== undefined) {
-            context.onOutput('stdout', maskSecrets(chunk.toString('utf8')));
+            const text = stdoutDecoder.write(chunk);
+            if (text !== '') {
+              context.onOutput('stdout', maskSecrets(text));
+            }
           }
         });
         child.stderr?.on('data', (chunk: Buffer) => {
           stderr.push(chunk);
           if (context.onOutput !== undefined) {
-            context.onOutput('stderr', maskSecrets(chunk.toString('utf8')));
+            const text = stderrDecoder.write(chunk);
+            if (text !== '') {
+              context.onOutput('stderr', maskSecrets(text));
+            }
           }
         });
         child.on('error', (error) => finish(null, null, error));

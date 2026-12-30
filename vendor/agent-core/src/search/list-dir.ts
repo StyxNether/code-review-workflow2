@@ -111,6 +111,9 @@ export function listDir(workspace: Workspace, args: ListDirArgs = {}): ToolResul
   if (!resolved.insideWorkspace) {
     return errorResult(`路径超出工作区范围：${rawPath}`);
   }
+  if (resolved.credential) {
+    return errorResult(`凭证类路径需要审批，list_dir 默认不列出：${rawPath}`);
+  }
   if (!resolved.exists) {
     return errorResult(`目录不存在：${rawPath}`);
   }
@@ -160,6 +163,12 @@ export function listDir(workspace: Workspace, args: ListDirArgs = {}): ToolResul
         }
       }
       if (isDirectory && ignoredDirs.has(entry.name)) {
+        continue;
+      }
+      // Never expose data-directory or credential-class entries (or recurse
+      // into them) during implicit traversal; ordinary hidden dirs like
+      // `.github` remain visible.
+      if (workspace.isDenied(fullPath) || workspace.isCredential(fullPath)) {
         continue;
       }
       if (isIgnored(fullPath, isDirectory)) {

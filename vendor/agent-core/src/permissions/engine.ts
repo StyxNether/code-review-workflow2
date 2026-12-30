@@ -18,6 +18,8 @@ import { classifyCommand, deriveCommandPattern, type CommandRisk } from './risk.
 import { ruleMatches, type RuleMatchContext } from './rules.js';
 
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 600_000;
+/** Maximum in-memory audit events retained per engine (oldest dropped first). */
+export const DEFAULT_AUDIT_LOG_LIMIT = 500;
 
 export type PermissionAuditType =
   | 'approval.requested'
@@ -76,6 +78,8 @@ export interface PermissionEngineOptions {
   /** Project/global rules (workspace/global/once scopes). */
   rules?: readonly PermissionRule[];
   audit?: (event: PermissionAuditEvent) => void;
+  /** Bound for the in-memory audit ring (default DEFAULT_AUDIT_LOG_LIMIT). */
+  auditLogLimit?: number;
   clock?: () => Date;
   approvalTimeoutMs?: number;
   workspace?: Workspace;
@@ -137,6 +141,10 @@ export function createPermissionEngine(options: PermissionEngineOptions = {}): P
   const clock = options.clock ?? (() => new Date());
   const sessionRules = new Map<string, PermissionRule[]>();
   const auditLog: PermissionAuditEvent[] = [];
+  const auditLogLimit = Math.max(
+    1,
+    Math.floor(options.auditLogLimit ?? DEFAULT_AUDIT_LOG_LIMIT),
+  );
   const projectRules = sortRules(options.rules ?? []);
 
   function emit(
@@ -153,6 +161,9 @@ export function createPermissionEngine(options: PermissionEngineOptions = {}): P
       data,
     };
     auditLog.push(event);
+    if (auditLog.length > auditLogLimit) {
+      auditLog.splice(0, auditLog.length - auditLogLimit);
+    }
     options.audit?.(event);
   }
 
@@ -172,7 +183,12 @@ export function createPermissionEngine(options: PermissionEngineOptions = {}): P
         risk: { level: 'forbidden', reasons: [deniedPath.denyReason ?? '数据目录禁止访问'] },
         reason: deniedPath.denyReason ?? '数据目录禁止访问',
       };
-      emit('permission.denied', request.sessionId, { tool: request.tool, reason: decision.reason }, request.runId);
+      emit(
+        'permission.denied',
+        request.sessionId,
+        { tool: request.tool, reason: decision.reason, risk: decision.risk },
+        request.runId,
+      );
       return decision;
     }
     const outsideFromPaths = paths.some((item) => !item.insideWorkspace);
@@ -190,7 +206,12 @@ export function createPermissionEngine(options: PermissionEngineOptions = {}): P
           risk: { level: commandRisk.level, reasons: commandRisk.reasons },
           reason: commandRisk.reasons.join('；'),
         };
-        emit('permission.denied', request.sessionId, { tool: request.tool, reason: decision.reason }, request.runId);
+        emit(
+          'permission.denied',
+          request.sessionId,
+          { tool: request.tool, reason: decision.reason, risk: decision.risk },
+          request.runId,
+        );
         return decision;
       }
     }
@@ -208,13 +229,19 @@ export function createPermissionEngine(options: PermissionEngineOptions = {}): P
           }
         : defaultRiskFor(request.kind, credential, outsideWorkspace);
 
+    // Keep empty relative paths for outside-workspace targets: a pathGlob
+    // allow rule must not match a multi-file request where another target
+    // lacks a workspace-relative path (Design §7.2).
+    const relativePaths = paths.map((item) => item.relativePath);
     const context: RuleMatchContext = {
       tool: request.tool,
       kind: request.kind,
       ...(request.command !== undefined ? { command: request.command } : {}),
+      ...(commandRisk?.unparseable === true ? { commandUnparseable: true } : {}),
       ...(paths[0]?.relativePath !== undefined && paths[0].relativePath !== ''
         ? { relativePath: paths[0].relativePath }
         : {}),
+      ...(relativePaths.length > 0 ? { relativePaths } : {}),
       outsideWorkspace,
       credential,
     };
@@ -309,6 +336,13 @@ export function createPermissionEngine(options: PermissionEngineOptions = {}): P
           return finish({ effect: 'ask', risk, reason: 'ask 模式需要确认命令执行' });
         }
         if (request.mode === 'full') {
+          if (commandRisk?.unparseable === true) {
+            return finish({
+              effect: 'ask',
+              risk,
+              reason: '无法可靠解析的复合命令需要显式审批',
+            });
+          }
           return finish({ effect: 'allow', risk, reason: 'full 模式允许普通命令' });
         }
         if (risk.level === 'low') {

@@ -21,8 +21,15 @@ export const ReviewFileSchema = z.strictObject({
 export type ReviewFile = z.infer<typeof ReviewFileSchema>;
 
 export const ReviewResultSchema = z.strictObject({
-  files: z.array(ReviewFileSchema),
-  summary: z.string(),
+  /** At least one reviewed file so an empty object never passes as a valid review. */
+  files: z.array(ReviewFileSchema).min(1, 'ReviewResult.files 至少需要 1 项'),
+  /** Non-empty overall summary (whitespace-only is rejected like an empty string). */
+  summary: z
+    .string()
+    .min(1, 'ReviewResult.summary 不能为空')
+    .refine((value) => value.trim().length > 0, {
+      message: 'ReviewResult.summary 不能仅包含空白字符',
+    }),
 });
 export type ReviewResult = z.infer<typeof ReviewResultSchema>;
 

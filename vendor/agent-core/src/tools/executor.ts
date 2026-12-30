@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
+import { createTwoFilesPatch, FILE_HEADERS_ONLY } from 'diff';
 import type { ZodError } from 'zod';
-import type { ApprovalPreview, PlanItem, ToolResult } from '@cra2/protocol';
+import { isRecord, type ApprovalPreview, type PlanItem, type ToolResult } from '@cra2/protocol';
 import type {
   ApprovalHandler,
   CoreDurableEvent,
@@ -23,11 +24,7 @@ import type { PatchJournalStore } from '../storage/patch-journal.js';
 import type { SnapshotStore } from '../storage/snapshot-store.js';
 import { normalizeForCompare } from '../workspace/path-utils.js';
 import type { ResolvedWorkspacePath, Workspace } from '../workspace/workspace.js';
-import {
-  TOOL_OUTPUT_MAX_BYTES,
-  truncateToolContent,
-  writeToolArtifact,
-} from './artifacts.js';
+import { finalizeToolResult, TOOL_OUTPUT_MAX_BYTES } from './artifacts.js';
 import { errorResult, type ToolContext, type ToolDef } from './types.js';
 
 export interface ToolExecutionRequest {
@@ -76,6 +73,8 @@ export interface ToolExecutorOptions {
   maxOutputBytes?: number;
   /** Injected clock for duration measurement. */
   now?: () => number;
+  /** Observability sink for non-fatal artifact spill/masking failures. */
+  onDiagnostic?: (message: string, error: unknown) => void;
 }
 
 interface PathContext {
@@ -85,10 +84,6 @@ interface PathContext {
   purpose?: string;
   /** True when target paths could not be determined and masking must be conservative. */
   credentialFallback?: boolean;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function formatIssues(error: ZodError): string {
@@ -143,7 +138,6 @@ function extractPathContext(
       break;
     }
     case 'apply_patch': {
-      push('.');
       try {
         const parsed = parsePatch(typeof args.patch === 'string' ? args.patch : '');
         for (const operation of parsed.operations) {
@@ -179,17 +173,79 @@ function extractPathContext(
   };
 }
 
+const APPROVAL_PREVIEW_MAX_CHARS = 4000;
+const APPROVAL_DIFF_TIMEOUT_MS = 100;
+const APPROVAL_DIFF_MAX_INPUT_BYTES = 256 * 1024;
+const APPROVAL_DIFF_MAX_INPUT_LINES = 2000;
+const APPROVAL_PREVIEW_OMITTED = '（变更内容过大，已省略预览）';
+const NO_NEWLINE_MARKER = '\\ No newline at end of file';
+
+function countLines(text: string): number {
+  if (text === '') {
+    return 0;
+  }
+  let lines = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    if (text.charCodeAt(index) === 10) {
+      lines += 1;
+    }
+  }
+  // A trailing newline terminates the last line rather than adding an empty one.
+  return text.endsWith('\n') ? lines : lines + 1;
+}
+
+/**
+ * Clamps a preview to the character budget while keeping part of the boundary
+ * line (and never splitting a surrogate pair) before the truncation marker.
+ * A trailing no-newline marker stays visible after truncation.
+ */
+function clampApprovalPreview(text: string): string {
+  if (text.length <= APPROVAL_PREVIEW_MAX_CHARS) {
+    return text;
+  }
+  const markerSuffix = text.endsWith(`\n${NO_NEWLINE_MARKER}\n`) ? `\n${NO_NEWLINE_MARKER}\n` : '';
+  let cut = Math.max(0, APPROVAL_PREVIEW_MAX_CHARS - markerSuffix.length);
+  if (cut > 0 && cut < text.length) {
+    const code = text.charCodeAt(cut - 1);
+    const next = text.charCodeAt(cut);
+    // A high surrogate followed by a low surrogate is one code point; step
+    // back so the preview never ends with a lone surrogate.
+    if (code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+      cut -= 1;
+    }
+  }
+  return `${text.slice(0, cut)}\n…[preview truncated]${markerSuffix}`;
+}
+
+/**
+ * Builds a standard unified diff (`---`/`+++` headers and `@@` hunks) with the
+ * diff library. Oversized inputs skip diffing entirely and diff computation is
+ * bounded by a timeout so a huge write/edit never blocks the server thread.
+ */
+function buildDiffPreview(filePath: string, before: string, after: string): string {
+  if (
+    Buffer.byteLength(before, 'utf8') > APPROVAL_DIFF_MAX_INPUT_BYTES ||
+    Buffer.byteLength(after, 'utf8') > APPROVAL_DIFF_MAX_INPUT_BYTES ||
+    countLines(before) > APPROVAL_DIFF_MAX_INPUT_LINES ||
+    countLines(after) > APPROVAL_DIFF_MAX_INPUT_LINES
+  ) {
+    return APPROVAL_PREVIEW_OMITTED;
+  }
+  const patch = createTwoFilesPatch(filePath, filePath, before, after, '', '', {
+    context: 3,
+    headerOptions: FILE_HEADERS_ONLY,
+    timeout: APPROVAL_DIFF_TIMEOUT_MS,
+  });
+  return patch === undefined ? APPROVAL_PREVIEW_OMITTED : clampApprovalPreview(patch);
+}
+
 function buildApprovalPreview(tool: ToolDef<unknown>, rawArgs: unknown): ApprovalPreview | undefined {
   if (!isRecord(rawArgs)) {
     return undefined;
   }
-  const clamp = (text: string): string => (text.length > 4000 ? `${text.slice(0, 4000)}\n…[preview truncated]` : text);
   if (tool.name === 'write_file' && typeof rawArgs.path === 'string' && typeof rawArgs.content === 'string') {
-    const lines = rawArgs.content.split(/\r?\n/).slice(0, 80);
-    return {
-      kind: 'diff',
-      content: clamp(`--- ${rawArgs.path}\n+++ ${rawArgs.path}\n${lines.map((line) => `+${line}`).join('\n')}`),
-    };
+    // Full-file write is previewed as a new-file unified diff (all lines added).
+    return { kind: 'diff', content: buildDiffPreview(rawArgs.path, '', rawArgs.content) };
   }
   if (
     tool.name === 'edit_file' &&
@@ -197,15 +253,15 @@ function buildApprovalPreview(tool: ToolDef<unknown>, rawArgs: unknown): Approva
     typeof rawArgs.old_string === 'string' &&
     typeof rawArgs.new_string === 'string'
   ) {
-    const removed = rawArgs.old_string.split(/\r?\n/).slice(0, 40).map((line) => `-${line}`);
-    const added = rawArgs.new_string.split(/\r?\n/).slice(0, 40).map((line) => `+${line}`);
+    // The matched span is replaced verbatim; previewing the old/new span as a
+    // unified diff yields real context, removal and addition lines.
     return {
       kind: 'diff',
-      content: clamp(`--- ${rawArgs.path}\n+++ ${rawArgs.path}\n${[...removed, ...added].join('\n')}`),
+      content: buildDiffPreview(rawArgs.path, rawArgs.old_string, rawArgs.new_string),
     };
   }
   if (tool.name === 'apply_patch' && typeof rawArgs.patch === 'string') {
-    return { kind: 'diff', content: clamp(rawArgs.patch) };
+    return { kind: 'diff', content: clampApprovalPreview(rawArgs.patch) };
   }
   return undefined;
 }
@@ -246,6 +302,8 @@ async function awaitAbortable<T>(promise: Promise<T>, signal?: AbortSignal): Pro
       },
       (error: unknown) => {
         signal.removeEventListener('abort', onAbort);
+        // Forward the approval wait's rejection reason unchanged.
+        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
         reject(error);
       },
     );
@@ -264,6 +322,10 @@ const processLocks = new Map<string, Promise<void>>();
 export function createToolExecutor(options: ToolExecutorOptions = {}): ToolExecutor {
   const maxOutputBytes = options.maxOutputBytes ?? TOOL_OUTPUT_MAX_BYTES;
   const now = options.now ?? ((): number => Date.now());
+  const onDiagnostic = options.onDiagnostic;
+  const diagnostic = (message: string, error: unknown): void => {
+    onDiagnostic?.(message, error);
+  };
   const locks = processLocks;
 
   async function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -309,65 +371,34 @@ export function createToolExecutor(options: ToolExecutorOptions = {}): ToolExecu
       startedAt: number,
     ): Promise<ToolExecutionOutcome> {
       throwIfAborted(request.signal);
-      let result = rawResult;
-      let persistedContent: string;
-      if (credential) {
-        if (rawResult.fullOutputPath !== undefined) {
-          try {
-            const full = readFileSync(rawResult.fullOutputPath, 'utf8');
-            writeFileSync(rawResult.fullOutputPath, maskCredentialContent(maskSecrets(full)), 'utf8');
-          } catch {
-            // Artifact sanitization is best-effort; persisted event/model text
-            // remains masked below regardless.
+      // Even non-credential tool output can contain obvious secret patterns
+      // (e.g. `echo sk-...`); mask them before artifacts/persistence while the
+      // raw `result.content` remains available to this run's model inference.
+      const sanitizeArtifact = credential
+        ? (content: string): string => maskCredentialContent(maskSecrets(content))
+        : (content: string): string => maskSecrets(content);
+      if (rawResult.fullOutputPath !== undefined) {
+        try {
+          const full = readFileSync(rawResult.fullOutputPath, 'utf8');
+          const sanitized = sanitizeArtifact(full);
+          if (sanitized !== full) {
+            writeFileSync(rawResult.fullOutputPath, sanitized, 'utf8');
           }
+        } catch (error) {
+          diagnostic('工具完整输出脱敏失败', error);
         }
-        const truncated = truncateToolContent(rawResult.content, maxOutputBytes);
-        if (truncated.truncated) {
-          let artifactPath: string | undefined;
-          try {
-            artifactPath = writeToolArtifact(
-              request.dataDir,
-              request.sessionId,
-              request.toolCallId,
-              maskCredentialContent(maskSecrets(rawResult.content)),
-            );
-          } catch {
-            artifactPath = undefined;
-          }
-          result = {
-            ...rawResult,
-            content: truncated.content,
-            truncated: true,
-            ...(artifactPath !== undefined
-              ? { fullOutputPath: rawResult.fullOutputPath ?? artifactPath }
-              : rawResult.fullOutputPath !== undefined
-                ? { fullOutputPath: rawResult.fullOutputPath }
-                : {}),
-          };
-        }
-        persistedContent = maskCredentialContent(maskSecrets(result.content));
-      } else {
-        const truncated = truncateToolContent(rawResult.content, maxOutputBytes);
-        if (truncated.truncated) {
-          let artifactPath = rawResult.fullOutputPath;
-          if (artifactPath === undefined) {
-            try {
-              artifactPath = writeToolArtifact(request.dataDir, request.sessionId, request.toolCallId, rawResult.content);
-            } catch {
-              artifactPath = undefined;
-            }
-          }
-          result = {
-            ...rawResult,
-            content: truncated.content,
-            truncated: true,
-            ...(artifactPath !== undefined ? { fullOutputPath: artifactPath } : {}),
-          };
-        } else {
-          result = { ...rawResult };
-        }
-        persistedContent = result.content;
       }
+      const result = finalizeToolResult(rawResult, {
+        dataDir: request.dataDir,
+        sessionId: request.sessionId,
+        callId: request.toolCallId,
+        maxBytes: maxOutputBytes,
+        sanitize: sanitizeArtifact,
+        ...(onDiagnostic !== undefined ? { onDiagnostic } : {}),
+      });
+      const persistedContent = credential
+        ? maskCredentialContent(maskSecrets(result.content))
+        : maskSecrets(result.content);
     const durationMs = Math.max(0, now() - startedAt);
     const preview = maskSecrets(persistedContent).slice(0, 600);
     await request.emitDurable({
@@ -433,7 +464,6 @@ export function createToolExecutor(options: ToolExecutorOptions = {}): ToolExecu
         );
       }
 
-      const preview = buildApprovalPreview(request.tool, request.rawArgs);
       const permissionRequest: PermissionRequest = {
         sessionId: request.sessionId,
         ...(request.runId !== undefined ? { runId: request.runId } : {}),
@@ -445,7 +475,6 @@ export function createToolExecutor(options: ToolExecutorOptions = {}): ToolExecu
         ...(pathContext.purpose !== undefined ? { purpose: pathContext.purpose } : {}),
         ...(pathContext.command !== undefined ? { command: pathContext.command } : {}),
         ...(pathContext.cwd !== undefined ? { cwd: pathContext.cwd } : {}),
-        ...(preview !== undefined ? { preview } : {}),
         paths: pathContext.paths,
       };
       const decision = request.permission.evaluate(permissionRequest);
@@ -475,9 +504,14 @@ export function createToolExecutor(options: ToolExecutorOptions = {}): ToolExecu
             startedAt,
           );
         }
+        // Diff previews are only needed when an approval will actually be
+        // created; auto/full/deny decisions skip diff computation entirely.
+        const preview = buildApprovalPreview(request.tool, request.rawArgs);
+        const approvalRequest: PermissionRequest =
+          preview !== undefined ? { ...permissionRequest, preview } : permissionRequest;
         let approval;
         try {
-          approval = request.permission.requestApproval(permissionRequest, decision);
+          approval = request.permission.requestApproval(approvalRequest, decision);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           return finishResult(request, errorResult(`无法创建审批：${message}`), credential, startedAt);
@@ -509,7 +543,7 @@ export function createToolExecutor(options: ToolExecutorOptions = {}): ToolExecu
           const handlerPromise = Promise.resolve(
             request.approvals({
               approval,
-              request: permissionRequest,
+              request: approvalRequest,
               decision,
               ...(request.signal !== undefined ? { signal: request.signal } : {}),
             }),

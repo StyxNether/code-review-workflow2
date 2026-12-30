@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { ToolArtifactIdSchema } from '@cra2/protocol';
 
 /** SHA-256 hex digest of raw bytes. */
 export function sha256Hex(data: Buffer | string): string {
@@ -10,7 +11,24 @@ export function sha256Hex(data: Buffer | string): string {
 /** Replaces characters that are unsafe in artifact file names. */
 export function safeFileSegment(value: string, fallback = 'unknown'): string {
   const cleaned = value.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
-  return cleaned === '' ? fallback : cleaned.slice(0, 120);
+  // A sanitized segment must never collapse to a dot segment (path traversal).
+  if (cleaned === '' || cleaned === '.' || cleaned === '..') {
+    return fallback;
+  }
+  return cleaned.slice(0, 120);
+}
+
+/** File-name segment for tool-output artifacts (≤ 120 chars). */
+export function artifactFileSegment(value: string, fallback = 'unknown'): string {
+  if (ToolArtifactIdSchema.safeParse(value).success) {
+    return value;
+  }
+  // Prefix `_` so a sanitized name can never collide with a whitelisted id
+  // (which cannot start with `_`), and append a short hash so distinct invalid
+  // ids do not overwrite each other either.
+  const hash = sha256Hex(value).slice(0, 8);
+  const base = safeFileSegment(value, fallback).slice(0, 120 - 10);
+  return `_${base}_${hash}`;
 }
 
 /**

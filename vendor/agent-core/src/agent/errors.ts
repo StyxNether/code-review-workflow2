@@ -8,6 +8,7 @@ export type AgentErrorCode =
   | 'too_many_failures'
   | 'budget_exceeded'
   | 'approval_conflict'
+  | 'review_session_read_only'
   | 'not_initialized';
 
 /** Runtime-level failure surfaced without leaking framework error types. */
