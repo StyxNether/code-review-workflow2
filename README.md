@@ -4,7 +4,7 @@
 
 本地单用户、以浏览器为主 + 薄 CLI 为辅的**多 Agent 代码审查工作流平台**：输入需求或既有代码，由编码、审查、修复等角色协作完成“写代码 → 查问题 → 修问题”的闭环；流程由**声明式工作流规格（Spec）**编译为 LangGraph `StateGraph`，支持分支、循环、并行、人工审批、子工作流、续跑与可视化运行。TypeScript + Web 实现。
 
-- 演示视频：[demo.mp4](demo.mp4)（约 34 秒，1440×900，H.264；真实模型 DeepSeek `deepseek-flash`，思考挡位 high；展示运行中实时节点工作——模型思考/输出增量/工具调用与结果、完成后 WorkLog `modelOutput` 与规范 JSON 入口、`encode → review → fix → review` 修复闭环、Findings/Fixes 与版本 Diff）
+- 演示视频：[demo.mp4](demo.mp4)（约 43 秒，1440×900，H.264；真实模型 DeepSeek `deepseek-flash`，思考挡位 high；展示运行中实时节点工作——模型思考/输出增量/工具调用与结果、完整工作流图、完成后 WorkLog `modelOutput` 与规范 JSON 入口、`encode → review → fix → review` 修复闭环、Findings/Fixes 与版本 Diff）
 - 设计文档：[docs/Design.md](docs/Design.md)
 - 仓库：<https://github.com/StyxNether/code-review-workflow2> · 版本：`0.1.0` · 许可：[MIT](LICENSE)
 
@@ -343,9 +343,9 @@ pnpm crw2 chat "你好" --spec ./my-review.yaml  # 自定义会话流程（须�
 
 ![版本目录与 Diff](docs/images/run-versions.png)
 
-▶ 演示视频：[demo.mp4](demo.mp4)（约 34 秒，1440×900；真实模型 `deepseek-flash`，思考挡位 high）
+▶ 演示视频：[demo.mp4](demo.mp4)（约 43 秒，1440×900；真实模型 `deepseek-flash`，思考挡位 high）
 
-> 演示使用与内置 `review-fix-loop` 同结构的自定义 Spec（`limits.maxToolRounds=80`）：视频前段的实时节点片段来自录制时启动的演示运行 `r-20261231-9137`（录制结束后随临时服务关闭停止）；完成视图来自真实模型运行 `r-20261231-ce16`：`encode → review（首审 4 项 findings：严重 1、一般 1、建议 2，其中 2 项阻塞）→ fix → review（复审通过，仅 3 项建议）`，产出 `code_v1 → code_v2`（10 次模型调用，缓存命中 70.2%）。视频展示运行中实时节点面板（模型思考、输出增量、工具调用与结果）、完成后 WorkLog `modelOutput` 与规范 JSON 入口、Findings/Fixes 与版本 Diff。为便于稳定展示修复闭环，该演示 Spec 的编码角色第一轮保留 TODO 缺陷交由审查发现并修复。
+> 演示使用与内置 `review-fix-loop` 同结构的自定义 Spec（`limits.maxToolRounds=80`）：视频前段的实时节点片段来自录制时启动的演示运行 `r-20261231-3140`；完成视图来自真实模型运行 `r-20261231-222a`：`encode → review（首审 3 项 findings：严重 1、建议 2，其中 1 项阻塞）→ fix → review（复审通过，仅 2 项建议）`，产出 `code_v1 → code_v2`（14 次模型调用，缓存命中 75.4%）。视频依次展示运行中实时节点面板（模型思考、输出增量、工具调用与结果）、约 6 秒完整工作流图（全部节点状态与回边）、完成后 WorkLog `modelOutput` 与规范 JSON 入口、Findings/Fixes 与版本 Diff。为便于稳定展示修复闭环，该演示 Spec 的编码角色第一轮保留 TODO 缺陷交由审查发现并修复。
 
 1. 启动服务并自动打开浏览器：
 
