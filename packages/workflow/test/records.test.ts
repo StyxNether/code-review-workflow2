@@ -38,8 +38,11 @@ import {
   readStateSnapshotSafe,
   readWorkLogProjection,
   redactSecrets,
+  redactSecretsWithStyle,
   sanitizeArgsSummary,
+  redactSecretsInText,
   sanitizeLogText,
+  sanitizePathText,
   workLogProjectionPath,
   writeFileAtomic,
   writeJsonAtomic,
@@ -300,6 +303,81 @@ describe('WorkLogRecord envelope and projections', () => {
     expect(() => WorkLogRecordSchema.parse({ ...record, outcome: 'unknown' })).toThrow();
   });
 
+  it('redacts Bearer/URL/private-key/ghp/AKIA/PII patterns consistently across log and memory styles', () => {
+    const secrets: Array<{ text: string; absent: string }> = [
+      { text: 'Authorization: Bearer abcdef1234567890', absent: 'abcdef1234567890' },
+      { text: 'https://user:pass123@example.com/repo.git', absent: 'pass123' },
+      { text: 'token ghp_abcdefghijklmnopqrstuvwxyz0123456789', absent: 'ghp_abcdefgh' },
+      { text: 'AKIAABCDEFGHIJKLMNOP', absent: 'AKIAABCDEFGHIJKLMNOP' },
+      {
+        text: '-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----',
+        absent: 'MIIBVQIBADANBgkqhkiG9w0BAQEFAASC',
+      },
+      { text: '联系 user@example.com 或 13800138000 处理', absent: 'user@example.com' },
+    ];
+    for (const item of secrets) {
+      const logged = redactSecrets(item.text);
+      const stored = redactSecretsInText(item.text).text;
+      expect(logged).not.toContain(item.absent);
+      expect(stored).not.toContain(item.absent);
+      expect(logged).toContain('[REDACTED]');
+      expect(stored).toContain('[REDACTED]');
+    }
+    expect(redactSecrets('sk-abc token=xyz')).toBe('sk-*** token=***');
+    expect(redactSecretsInText('sk-abcdef1234567890')).toEqual({
+      text: '[REDACTED]',
+      redacted: true,
+    });
+  });
+
+  it('does not mask ordinary words containing sk- and keeps sk- token prefixes', () => {
+    const ordinary = 'task-based risk-free disk-usage task-list';
+    expect(redactSecretsWithStyle(ordinary, 'memory')).toEqual({
+      text: ordinary,
+      redacted: false,
+    });
+    expect(redactSecretsWithStyle(ordinary, 'log')).toEqual({
+      text: ordinary,
+      redacted: false,
+    });
+    expect(redactSecrets(ordinary)).toBe(ordinary);
+    expect(redactSecretsInText(ordinary)).toEqual({ text: ordinary, redacted: false });
+
+    // Boundary-delimited keys are still masked while keeping surrounding text.
+    expect(redactSecretsWithStyle('use sk-abcdef1234 now', 'memory')).toEqual({
+      text: 'use [REDACTED] now',
+      redacted: true,
+    });
+    expect(redactSecrets('use sk-abcdef1234 now')).toBe('use sk-*** now');
+    expect(redactSecrets('token=sk-abcdef1234')).toBe('token=sk-***');
+    // Memory style keeps its legacy 6-char minimum; short standalone strings are not keys.
+    expect(redactSecretsInText('sk-abc')).toEqual({ text: 'sk-abc', redacted: false });
+  });
+
+  it('sanitizes raw, slash, JSON-escaped and case-variant home/appHome paths identically', () => {
+    const home = 'C:\\Users\\Example';
+    const appHome = 'C:\\Users\\Example\\crw2-data';
+    const text = `"${JSON.stringify(home).slice(1, -1)}\\proj"`;
+    const out = sanitizePathText(text, { home, appHome });
+    expect(out).not.toContain('Example');
+    expect(out).toContain('<home>');
+    for (const variant of [
+      `${home}\\proj`,
+      `${home.replace(/\\/g, '/')}/proj`,
+      JSON.stringify({ p: `${home}\\proj` }),
+      `${appHome}/settings.json`,
+    ]) {
+      const sanitized = sanitizePathText(variant, { home, appHome });
+      expect(sanitized).not.toContain('Example');
+      expect(sanitized).toContain(`<${variant.includes('crw2-data') ? 'data' : 'home'}>`);
+    }
+    if (process.platform === 'win32') {
+      expect(sanitizePathText('c:\\users\\example\\proj', { home, appHome })).toBe(
+        '<home>\\proj',
+      );
+    }
+  });
+
   it('redacts secrets, home paths, truncates argsSummary and sanitizes error text', () => {
     expect(redactSecrets('key=sk-secret123456 and sk-abc')).toBe('key=sk-*** and sk-***');
     expect(redactSecrets('api_key=abc123 token: xyz password = "pw"')).toBe(
@@ -314,6 +392,14 @@ describe('WorkLogRecord envelope and projections', () => {
     expect(redactSecrets(`password='a b c' token="d e"`)).toBe(
       `password='***' token="***"`,
     );
+    // Legacy memory keywords must stay masked in both log and memory styles.
+    expect(redactSecrets('passwd: hunter2')).toBe('passwd: ***');
+    expect(redactSecrets('access_token=abcdef123456')).toBe('access_token=***');
+    expect(redactSecretsInText('passwd: hunter2')).toEqual({ text: '[REDACTED]', redacted: true });
+    expect(redactSecretsInText('access_token=abcdef123456')).toEqual({
+      text: '[REDACTED]',
+      redacted: true,
+    });
     const home = os.homedir();
     expect(sanitizeLogText(`path ${home}/file`)).toContain('<home>/file');
     const long = sanitizeArgsSummary({ token: 'sk-supersecret', blob: 'x'.repeat(600) });

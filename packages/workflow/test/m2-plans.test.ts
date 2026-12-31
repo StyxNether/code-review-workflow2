@@ -320,12 +320,28 @@ describe('M2 dynamic plans: approval policy and bounded child runs', () => {
     expect(approved.providerCalls).toHaveLength(1);
     expect(approved.providerCalls[0]?.kind).toBe('plan');
     expect(approved.childRequests).toHaveLength(1);
-    fs.mkdirSync(path.join(env.runsRoot, 'r-20260101-cccc'), { recursive: true });
+    const childDir = path.join(env.runsRoot, 'r-20260101-cccc');
+    fs.mkdirSync(childDir, { recursive: true });
     fs.writeFileSync(
-      path.join(env.runsRoot, 'r-20260101-cccc', 'state.json'),
+      path.join(childDir, 'run.json'),
+      JSON.stringify({
+        recordVersion: 1,
+        id: 'r-20260101-cccc',
+        kind: 'plan',
+        status: 'completed',
+        specId: 'plan-child',
+        specHash: approvedResult.specHash,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        finishedAt: '2026-01-01T00:00:01.000Z',
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(childDir, 'state.json'),
       JSON.stringify({
         snapshotVersion: 1,
         ts: '2026-01-01T00:00:00.000Z',
+        specHash: approvedResult.specHash,
         state: { review_result: { findings: [], summary: '回放子状态' } },
       }),
       'utf8',
@@ -703,4 +719,299 @@ describe('M2 dynamic plans: orchestrator plan node end-to-end', () => {
     expect(records[0]?.childRunId).toBe(childRow?.id);
   });
 
+});
+
+function writeChildRunArtifacts(
+  runsRoot: string,
+  runId: string,
+  specHash: string,
+  status: string,
+  state: Record<string, unknown>,
+  error?: { code: string; message: string; retryable?: boolean },
+): void {
+  const dir = path.join(runsRoot, runId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, 'run.json'),
+    JSON.stringify({
+      recordVersion: 1,
+      id: runId,
+      kind: 'plan',
+      status,
+      specId: 'plan-child',
+      specHash,
+      startedAt: '2026-01-01T00:00:00.000Z',
+      finishedAt: '2026-01-01T00:00:01.000Z',
+      ...(error !== undefined ? { error } : {}),
+    }),
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(dir, 'state.json'),
+    JSON.stringify({ snapshotVersion: 1, ts: '2026-01-01T00:00:00.000Z', specHash, state }),
+    'utf8',
+  );
+}
+
+describe('M2 dynamic plans: memory/contract inheritance and replay hardening', () => {
+  const runTemplatePlan = {
+    kind: 'run_template' as const,
+    template: 'single-review',
+    rationale: '执行单次审查',
+  };
+
+  it('inherits the parent memory policy into both plan child kinds', () => {
+    const base = structuredClone(getBuiltinTemplate('chat-session')) as ReturnType<typeof parentSpec>;
+    base.memory = { enabled: false, read: 'none', write: 'none' };
+    const parent = parseWorkflowSpec(base);
+    const parentHash = computeSpecHash(parent);
+    const restricted = materializePlanSpec({
+      parentSpec: parent,
+      parentSpecHash: parentHash,
+      parentRunId: 'r-20260101-aaaa',
+      plan: { kind: 'run_template', template: 'single-review', rationale: '模板计划' },
+      planRecordId: 'pl_mem01',
+      depth: 1,
+    });
+    expect(restricted.spec.memory).toMatchObject({
+      enabled: false,
+      read: 'none',
+      write: 'none',
+    });
+    const allowedRef = parent.orchestration!.allowedNodes[0]!;
+    const nodesPlan = materializePlanSpec({
+      parentSpec: parent,
+      parentSpecHash: parentHash,
+      parentRunId: 'r-20260101-aaaa',
+      plan: {
+        kind: 'run_nodes',
+        nodes: [{ ...allowedRef, id: 'only_review' }],
+        edges: [],
+        rationale: '节点计划',
+      },
+      planRecordId: 'pl_mem02',
+      depth: 1,
+    });
+    expect(nodesPlan.spec.memory).toMatchObject({
+      enabled: false,
+      read: 'none',
+      write: 'none',
+    });
+
+    const writeOff = structuredClone(getBuiltinTemplate('chat-session')) as ReturnType<typeof parentSpec>;
+    writeOff.memory = { enabled: true, read: 'role', write: 'none' };
+    const writeOffParent = parseWorkflowSpec(writeOff);
+    const fromTemplate = materializePlanSpec({
+      parentSpec: writeOffParent,
+      parentSpecHash: computeSpecHash(writeOffParent),
+      parentRunId: 'r-20260101-aaaa',
+      plan: { kind: 'run_template', template: 'review-fix-loop', rationale: '模板计划' },
+      planRecordId: 'pl_mem03',
+      depth: 1,
+    });
+    expect(fromTemplate.spec.memory).toMatchObject({ write: 'none' });
+  });
+
+  it('merges referenced template contracts for run_nodes and rejects conflicting definitions', () => {
+    const templateSpec = parseWorkflowSpec({
+      specVersion: 1,
+      id: 'contract-tpl',
+      name: '契约模板',
+      roles: [{ id: 'worker', prompt: '工作', tools: [] }],
+      state: {
+        out: { reducer: { kind: 'replace' }, type: 'json', initial: null },
+      },
+      contracts: {
+        custom_out: {
+          type: 'object',
+          properties: { ok: { type: 'boolean' } },
+          required: ['ok'],
+        },
+      },
+      nodes: [
+        {
+          id: 'work',
+          type: 'agent',
+          role: 'worker',
+          task: '产出',
+          outputs: ['out'],
+          contract: 'custom_out',
+        },
+      ],
+      edges: [],
+      entry: 'work',
+      limits: { maxNodeExecutions: 3 },
+    });
+    const base = structuredClone(getBuiltinTemplate('chat-session')) as Record<string, unknown>;
+    const orchestration = {
+      allowedTemplates: ['contract-tpl'],
+      allowedNodeTypes: ['agent'],
+      allowedNodes: [{ ref: 'contract-tpl:work', type: 'agent', role: 'worker' }],
+      maxSteps: 4,
+      maxDepth: 2,
+      maxPlanBudget: {},
+    };
+    const parent = parseWorkflowSpec(
+      {
+        ...base,
+        id: 'contract-parent',
+        roles: [
+          ...(base.roles as Array<Record<string, unknown>>),
+          { id: 'worker', prompt: '工作', tools: [] },
+        ],
+        orchestration,
+      },
+      { knownTemplates: { 'contract-tpl': templateSpec } },
+    );
+    const resolved = materializePlanSpec({
+      parentSpec: parent,
+      parentSpecHash: computeSpecHash(parent),
+      parentRunId: 'r-20260101-bbbb',
+      plan: {
+        kind: 'run_nodes',
+        nodes: [{ ref: 'contract-tpl:work', id: 'work', type: 'agent', role: 'worker' }],
+        edges: [],
+        rationale: '自定义契约节点',
+      },
+      planRecordId: 'pl_contract01',
+      depth: 1,
+      knownTemplates: { 'contract-tpl': templateSpec },
+      resolveTemplate: (id) => (id === 'contract-tpl' ? templateSpec : getBuiltinTemplate(id)),
+    });
+    expect(resolved.spec.contracts?.custom_out).toBeDefined();
+    expect(resolved.spec.nodes[0]?.id).toBe('work');
+
+    const conflictingParent = parseWorkflowSpec(
+      {
+        ...base,
+        id: 'contract-conflict',
+        roles: [
+          ...(base.roles as Array<Record<string, unknown>>),
+          { id: 'worker', prompt: '工作', tools: [] },
+        ],
+        orchestration,
+        contracts: {
+          custom_out: { type: 'object', properties: { different: { type: 'string' } } },
+        },
+      },
+      { knownTemplates: { 'contract-tpl': templateSpec } },
+    );
+    expect(() =>
+      materializePlanSpec({
+        parentSpec: conflictingParent,
+        parentSpecHash: computeSpecHash(conflictingParent),
+        parentRunId: 'r-20260101-bbbb',
+        plan: {
+          kind: 'run_nodes',
+          nodes: [{ ref: 'contract-tpl:work', id: 'work', type: 'agent', role: 'worker' }],
+          edges: [],
+          rationale: '冲突契约',
+        },
+        planRecordId: 'pl_contract02',
+        depth: 1,
+        knownTemplates: { 'contract-tpl': templateSpec },
+        resolveTemplate: (id) => (id === 'contract-tpl' ? templateSpec : getBuiltinTemplate(id)),
+      }),
+    ).toThrow(/已合并契约定义冲突|plan_contract_conflict/);
+  });
+
+  it('replays failed plan children with their real status/error and cleans approval failures', async () => {
+    const env = setupEnv();
+    const budgetHost = planHost(env, {
+      executeChildRun: async (request) => {
+        const specHash = computeSpecHash(request.spec);
+        const childRunId = request.runId!;
+        const error = { code: 'budget_exhausted', message: '子预算耗尽' };
+        writeChildRunArtifacts(env.runsRoot, childRunId, specHash, 'budget_exhausted', {}, error);
+        return { runId: childRunId, status: 'budget_exhausted', state: {}, specHash, error };
+      },
+    });
+    const first = await executePlan(budgetHost.host, runTemplatePlan);
+    expect(first).toMatchObject({ ok: false, status: 'failed' });
+    const replay = await executePlan(budgetHost.host, runTemplatePlan);
+    expect(replay).toMatchObject({ ok: false, status: 'failed', childRunId: first.childRunId });
+    expect(replay.childResult).toMatchObject({
+      runId: first.childRunId,
+      status: 'budget_exhausted',
+      error: { code: 'budget_exhausted', message: '子预算耗尽' },
+    });
+
+    const fatalEnv = setupEnv();
+    const fatalHost = planHost(fatalEnv, {
+      executeChildRun: async (request) => {
+        const specHash = computeSpecHash(request.spec);
+        const childRunId = request.runId!;
+        const error = { code: 'contract_violation', message: '子 run 契约失败' };
+        writeChildRunArtifacts(fatalEnv.runsRoot, childRunId, specHash, 'failed', {}, error);
+        return { runId: childRunId, status: 'failed', state: {}, specHash, error };
+      },
+    });
+    const failedFirst = await executePlan(fatalHost.host, runTemplatePlan);
+    expect(failedFirst).toMatchObject({ ok: false, status: 'failed' });
+    const failedReplay = await executePlan(fatalHost.host, runTemplatePlan);
+    expect(failedReplay.childResult).toMatchObject({
+      status: 'failed',
+      error: { code: 'contract_violation', message: '子 run 契约失败' },
+    });
+
+    const providerEnv = setupEnv();
+    const providerHost = planHost(providerEnv, {
+      approvalProvider: () => {
+        throw new Error('provider down');
+      },
+    });
+    const providerResult = await executePlan(providerHost.host, runTemplatePlan);
+    expect(providerResult).toMatchObject({ ok: false, status: 'rejected' });
+    expect(providerResult.reason).toContain('approval_error');
+    const approvalRows = providerHost.approvals.listByRun('r-20260101-bbbb');
+    expect(approvalRows).toHaveLength(1);
+    expect(approvalRows[0]).toMatchObject({ status: 'denied' });
+    expect(approvalRows[0]?.decision?.reason).toContain('approval_error');
+    expect(listPlanRecords(providerEnv.owner, 'r-20260101-bbbb')[0]).toMatchObject({
+      status: 'rejected',
+    });
+    expect(providerHost.events.some((event) => event.type === 'approval.resolved')).toBe(true);
+  });
+
+  it('rejects executed plan replays with missing or mismatched child state', async () => {
+    const env = setupEnv();
+    const hostEnv = planHost(env);
+    const result = await executePlan(hostEnv.host, runTemplatePlan);
+    expect(result).toMatchObject({ ok: true, status: 'executed', childRunId: 'r-20260101-cccc' });
+    const childDir = path.join(env.runsRoot, 'r-20260101-cccc');
+    fs.mkdirSync(childDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(childDir, 'run.json'),
+      JSON.stringify({
+        recordVersion: 1,
+        id: 'r-20260101-cccc',
+        kind: 'plan',
+        status: 'completed',
+        specId: 'plan-child',
+        specHash: result.specHash,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        finishedAt: '2026-01-01T00:00:01.000Z',
+      }),
+      'utf8',
+    );
+    // Missing state snapshot must not masquerade as completed with {}.
+    const missingState = await executePlan(hostEnv.host, runTemplatePlan);
+    expect(missingState).toMatchObject({ ok: false, status: 'failed' });
+    expect(missingState.childResult?.status).toBe('failed');
+    expect(missingState.childResult?.error?.code).toBe('plan_child_state_missing');
+
+    fs.writeFileSync(
+      path.join(childDir, 'state.json'),
+      JSON.stringify({
+        snapshotVersion: 1,
+        ts: '2026-01-01T00:00:00.000Z',
+        specHash: 'sha256:different',
+        state: {},
+      }),
+      'utf8',
+    );
+    const mismatched = await executePlan(hostEnv.host, runTemplatePlan);
+    expect(mismatched).toMatchObject({ ok: false, status: 'failed' });
+    expect(mismatched.childResult?.error?.code).toBe('plan_child_state_mismatch');
+  });
 });

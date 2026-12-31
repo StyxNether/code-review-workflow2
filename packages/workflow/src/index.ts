@@ -13,6 +13,13 @@ export * from './compiler.js';
 export * from './sqlite.js';
 export * from './checkpoint.js';
 export * from './records.js';
+export {
+  redactSecretsWithStyle,
+  sanitizePathText,
+  type RedactedText,
+  type SanitizePathOptions,
+  type SecretRedactionStyle,
+} from './redaction.js';
 export * from './reconciler.js';
 export * from './context.js';
 export * from './fingerprints.js';
@@ -29,6 +36,8 @@ export * from './rounds.js';
 export * from './exit-codes.js';
 export * from './json-patch.js';
 export * from './spec-patches.js';
+export * from './spec-overrides.js';
+export * from './workflow-registry.js';
 export * from './session.js';
 export * from './settings.js';
 export * from './api-dto.js';

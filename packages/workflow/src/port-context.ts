@@ -34,6 +34,33 @@ function canonicalToolInputs(tools: readonly ToolDefinition[]) {
   }));
 }
 
+function wrapTagged(tag: 'agent_status' | 'environment', content: string): string {
+  const open = `<${tag}>`;
+  return content.startsWith(open) ? content : `${open}\n${content}\n</${tag}>`;
+}
+
+/** Dynamic tail messages injected after history (status, memory, environment). */
+function tailMessagesFor(input: {
+  readonly status?: string;
+  readonly memories?: readonly { readonly id?: string; readonly content: string }[];
+  readonly environment?: string;
+}): ChatMessage[] {
+  const tail: ChatMessage[] = [];
+  if (input.status !== undefined) {
+    tail.push({ role: 'user', content: wrapTagged('agent_status', input.status) });
+  }
+  for (const memory of input.memories ?? []) {
+    tail.push({
+      role: 'user',
+      content: `<role_memory>\n${memory.id ? `[${memory.id}] ` : ''}${memory.content}\n</role_memory>`,
+    });
+  }
+  if (input.environment !== undefined) {
+    tail.push({ role: 'user', content: wrapTagged('environment', input.environment) });
+  }
+  return tail;
+}
+
 /** Builds the H2 canonical ContextBuilder over role/request prefix formulas. */
 export function createPortContextBuilder(): ContextBuilder {
   const roleFingerprint = (input: {
@@ -72,15 +99,7 @@ export function createPortContextBuilder(): ContextBuilder {
     buildRequest(input) {
       const messages: ChatMessage[] = [{ role: 'system', content: input.systemPrompt }];
       for (const message of input.history) messages.push(message);
-      if (input.status !== undefined) {
-        messages.push({ role: 'user', content: `<agent_status>\n${input.status}\n</agent_status>` });
-      }
-      for (const memory of input.memories ?? []) {
-        messages.push({
-          role: 'user',
-          content: `<role_memory>\n${memory.id ? `[${memory.id}] ` : ''}${memory.content}\n</role_memory>`,
-        });
-      }
+      messages.push(...tailMessagesFor(input));
       const rolePrefixFingerprint = roleFingerprint(input);
       const requestPrefixFingerprint = requestFingerprint(
         rolePrefixFingerprint,
@@ -108,7 +127,7 @@ export function createPortContextBuilder(): ContextBuilder {
         rolePrefixFingerprint,
         input.epoch ?? 1,
         input.summaryHash,
-        input.history,
+        [...input.history, ...tailMessagesFor(input)],
       );
       return { rolePrefixFingerprint, requestPrefixFingerprint };
     },

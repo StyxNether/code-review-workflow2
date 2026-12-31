@@ -316,7 +316,7 @@ export type ContinueRunResponse = z.infer<typeof ContinueRunResponseSchema>;
 export const FromVersionSchema = z
   .string()
   .min(1)
-  .regex(/^(?:code_)?v?\d+$/, 'fromVersion 必须形如 code_v2 / v2 / 2');
+  .regex(/^(?:code_v|v)?\d+$/, 'fromVersion 必须形如 code_v2 / v2 / 2');
 
 export const RestartRunRequestSchema = z.strictObject({
   fromVersion: FromVersionSchema.optional(),

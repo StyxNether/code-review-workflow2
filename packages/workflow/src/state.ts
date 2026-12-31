@@ -156,7 +156,22 @@ export function assertJsonSerializable(value: unknown, path = 'state'): void {
         seen.add(current);
         try {
           if (Array.isArray(current)) {
-            current.forEach((item, index) => visit(item, `${currentPath}[${index}]`));
+            for (let index = 0; index < current.length; index += 1) {
+              if (!Object.hasOwn(current, index)) {
+                throw new NonSerializableStateError(
+                  `${currentPath}[${index}]: 稀疏数组空洞不可序列化`,
+                );
+              }
+              visit(current[index], `${currentPath}[${index}]`);
+            }
+            for (const key of Object.keys(current)) {
+              const index = Number(key);
+              if (!Number.isInteger(index) || index < 0 || index >= current.length || String(index) !== key) {
+                throw new NonSerializableStateError(
+                  `${currentPath}.${key}: 数组不允许额外属性`,
+                );
+              }
+            }
             return;
           }
           const prototype = Object.getPrototypeOf(current);
@@ -295,7 +310,7 @@ export function mergeFindingsReducer(left: unknown, right: unknown): FindingsSta
       }
       if (typeof raw.uncertain === 'boolean') entry.uncertain = raw.uncertain;
       void viewsFallback;
-      const key = `${location}\u0000${issue}`;
+      const key = canonicalJson([location, issue]);
       const existing = entries.get(key);
       if (existing === undefined) {
         entries.set(key, { index: ordinal, entry });
@@ -357,10 +372,20 @@ function normalizeUsage(value: unknown, side: string): UsageTotals {
   };
   if (value.cachedTokens !== undefined) usage.cachedTokens = read('cachedTokens');
   if (value.reasoningTokens !== undefined) usage.reasoningTokens = read('reasoningTokens');
-  if (isRecord(value.byModel)) {
+  if (value.byModel !== undefined) {
+    if (!isRecord(value.byModel)) {
+      throw new TypeError(`sumUsage: ${side}.byModel 必须是 usage 对象映射`);
+    }
     const byModel: Record<string, ModelUsageTotals> = {};
     for (const [model, raw] of Object.entries(value.byModel)) {
-      byModel[model] = normalizeModelUsage(raw, `${side}.byModel.${model}`);
+      // defineProperty keeps model names such as "__proto__" as own data
+      // properties instead of invoking the prototype setter.
+      Object.defineProperty(byModel, model, {
+        value: normalizeModelUsage(raw, `${side}.byModel.${model}`),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     usage.byModel = byModel;
   }
@@ -436,7 +461,12 @@ export function sumUsageReducer(left: unknown, right: unknown): UsageTotals {
         b.byModel?.[model] ?? emptyUsage(),
       );
       finalizeCacheHitRate(merged);
-      byModel[model] = merged;
+      Object.defineProperty(byModel, model, {
+        value: merged,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     summed.byModel = byModel;
   }

@@ -1,12 +1,56 @@
 import { createHash, randomBytes } from 'node:crypto';
-import os from 'node:os';
 import { canonicalJson } from '@cra2/protocol';
-import {
-  BudgetExhaustedError,
-  NodeExecutionError,
-} from './contracts.js';
+import { NodeExecutionError, classifyError } from './contracts.js';
+import { redactSecrets, redactSecretsWithStyle } from './redaction.js';
 import type { SqliteConnectionOwner } from './sqlite.js';
-import type { ErrorCategory, NodeBudget, NodeLimits, WorkflowLimits } from './spec.js';
+import type { ErrorCategory } from './spec.js';
+
+const MAX_ERROR_MESSAGE_CHARS = 2000;
+
+/** Canonical JSON equality; key order differences never look like conflicts. */
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  try {
+    return canonicalJson(a ?? null) === canonicalJson(b ?? null);
+  } catch {
+    return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  }
+}
+
+function assertValidDecision(decision: unknown): asserts decision is ApprovalDecisionValue {
+  if (decision !== 'approve' && decision !== 'deny') {
+    throw new Error(
+      `非法审批决定：${JSON.stringify(decision)}（只允许 approve / deny）`,
+    );
+  }
+}
+
+const SENSITIVE_APPROVAL_KEY =
+  /^(?:authorization|proxy-authorization|cookie|set-cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd)$/i;
+
+/**
+ * Recursively masks credentials in approval payloads before persistence and
+ * on read (so legacy rows written unredacted are also masked when returned).
+ */
+export function redactApprovalPayload(value: unknown, seen: Set<object> = new Set()): unknown {
+  if (typeof value === 'string') return redactSecretsWithStyle(value, 'memory').text;
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => redactApprovalPayload(item, seen));
+    }
+    const result: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      result[key] = SENSITIVE_APPROVAL_KEY.test(key)
+        ? '[REDACTED]'
+        : redactApprovalPayload(entry, seen);
+    }
+    return result;
+  } finally {
+    seen.delete(value);
+  }
+}
 
 /**
  * Persistent execution primitives (Design §5.4/§10.3): write-ahead attempt &
@@ -252,7 +296,7 @@ export class AttemptService {
         throw new NodeExecutionError('fatal', 'attempt_missing', `尝试不存在：${attemptKey}`);
       }
       if (existing.status === 'completed') {
-        if (JSON.stringify(existing.result ?? null) !== resultJson) {
+        if (!sameJsonValue(existing.result ?? null, result ?? null)) {
           throw new NodeExecutionError(
             'fatal',
             'attempt_conflict',
@@ -482,8 +526,7 @@ export class StepJournalService {
         throw new Error(`step_journal 未找到意图记录：${idempotencyKey}`);
       }
       if (existing.status === 'completed') {
-        if (existing.requestFingerprint === undefined) return existing;
-        if (JSON.stringify(existing.result ?? null) !== resultJson) {
+        if (!sameJsonValue(existing.result ?? null, result ?? null)) {
           throw new StepReplayDriftError(`步骤 ${idempotencyKey} 重复提交了不同结果`);
         }
         return existing;
@@ -577,7 +620,7 @@ function rowToApproval(row: ApprovalDbRow): ApprovalRow {
     attemptNo: row.attempt_no,
     toolCallId: row.tool_call_id,
     kind: row.kind,
-    payload: JSON.parse(row.payload_json) as unknown,
+    payload: redactApprovalPayload(JSON.parse(row.payload_json) as unknown),
     status: row.status,
     ...(row.decision_json !== null
       ? { decision: JSON.parse(row.decision_json) as ApprovalDecisionRecord }
@@ -610,6 +653,7 @@ export class ApprovalService {
 
   getOrCreate(input: ApprovalRequestInput): ApprovalRow {
     const now = this.now().toISOString();
+    const payload = redactApprovalPayload(input.payload ?? null);
     return this.owner.transaction(() => {
       const existing = this.findByKey(
         input.runId,
@@ -618,7 +662,16 @@ export class ApprovalService {
         input.attemptNo,
         input.toolCallId,
       );
-      if (existing !== undefined) return existing;
+      if (existing !== undefined) {
+        if (existing.kind !== input.kind || !sameJsonValue(existing.payload, payload)) {
+          throw new NodeExecutionError(
+            'fatal',
+            'approval_conflict',
+            `审批 ${existing.id} 的 kind/payload 与请求不一致，拒绝静默复用`,
+          );
+        }
+        return existing;
+      }
       const approvalId = id('ap');
       this.owner
         .prepare(
@@ -634,7 +687,7 @@ export class ApprovalService {
           input.attemptNo,
           input.toolCallId,
           input.kind,
-          JSON.stringify(input.payload ?? null),
+          JSON.stringify(payload),
           now,
         );
       return this.getById(approvalId)!;
@@ -679,6 +732,7 @@ export class ApprovalService {
     approvalId: string,
     decision: { readonly decision: ApprovalDecisionValue; readonly reason?: string; readonly actor?: string },
   ): { readonly row: ApprovalRow; readonly alreadyDecided: boolean } {
+    assertValidDecision(decision.decision);
     const now = this.now().toISOString();
     return this.owner.transaction(() => {
       const existing = this.getById(approvalId);
@@ -708,15 +762,21 @@ export class ApprovalService {
     });
   }
 
-  /** Marks an already decided pending row consumed (idempotent). */
+  /** Marks an already decided approval consumed (idempotent). */
   markConsumed(approvalId: string): ApprovalRow {
     const now = this.now().toISOString();
-    this.owner
-      .prepare(
-        `UPDATE approvals SET consumed_at = COALESCE(consumed_at, ?) WHERE id = ?`,
-      )
-      .run(now, approvalId);
-    return this.getById(approvalId)!;
+    return this.owner.transaction(() => {
+      const existing = this.getById(approvalId);
+      if (existing === undefined) throw new Error(`审批不存在：${approvalId}`);
+      if (existing.status === 'pending') {
+        throw new Error(`审批 ${approvalId} 尚未决定（pending），不能标记已消费`);
+      }
+      if (existing.consumedAt !== undefined) return existing;
+      this.owner
+        .prepare(`UPDATE approvals SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`)
+        .run(now, approvalId);
+      return this.getById(approvalId)!;
+    });
   }
 }
 
@@ -805,13 +865,25 @@ export class DeletionApprovalService {
   propose(input: ProposeDeletionInput): DeletionApprovalRow {
     const now = this.now().toISOString();
     return this.owner.transaction(() => {
-      const existing = this.owner
+      const pending = this.owner
         .prepare(
           `SELECT * FROM deletion_approvals
            WHERE run_id = ? AND node_id = ? AND path = ? AND status = 'pending'
-           ORDER BY created_at DESC LIMIT 1`,
+           ORDER BY created_at DESC`,
         )
-        .get(input.runId, input.nodeId, input.path) as DeletionDbRow | undefined;
+        .all(input.runId, input.nodeId, input.path) as DeletionDbRow[];
+      // Reuse only a pending row that matches content hash/size and attempt
+      // ownership; reusing a stale row for new content would fail the later
+      // hash check forever.
+      const existing = pending.find(
+        (row) =>
+          row.sha256 === input.sha256 &&
+          row.size === input.size &&
+          (input.executionKey === undefined ||
+            (row.execution_key ?? undefined) === input.executionKey) &&
+          (input.attemptKey === undefined ||
+            (row.attempt_key ?? undefined) === input.attemptKey),
+      );
       if (existing !== undefined) return rowToDeletion(existing);
       const approvalId = id('del');
       this.owner
@@ -855,6 +927,7 @@ export class DeletionApprovalService {
     approvalId: string,
     decision: { readonly decision: ApprovalDecisionValue; readonly reason?: string; readonly actor?: string },
   ): { readonly row: DeletionApprovalRow; readonly alreadyDecided: boolean } {
+    assertValidDecision(decision.decision);
     const now = this.now().toISOString();
     return this.owner.transaction(() => {
       const existing = this.getById(approvalId);
@@ -916,726 +989,16 @@ export class DeletionApprovalService {
 }
 
 // ---------------------------------------------------------------------------
-// Shared budget ledger (atomic reserve + settle, Design §5.3)
+// Shared budget ledger (atomic reserve + settle, Design §5.3) — extracted to budget-ledger.ts
 // ---------------------------------------------------------------------------
 
-export type BudgetKind = 'tokens' | 'tool_rounds' | 'node_executions';
-
-export interface BudgetLimits {
-  readonly maxTokens?: number;
-  readonly maxToolRounds?: number;
-  readonly maxNodeExecutions?: number;
-}
-
-export interface BudgetSnapshot {
-  readonly maxTokens?: number;
-  readonly maxToolRounds?: number;
-  readonly maxNodeExecutions?: number;
-  readonly reservedTokens: number;
-  readonly spentTokens: number;
-  readonly toolRounds: number;
-  readonly nodeExecutions: number;
-  readonly exhausted: boolean;
-}
-
-export interface BudgetReservation {
-  readonly id: string;
-  readonly kind: BudgetKind;
-  readonly amount: number;
-  readonly status: 'held' | 'settled' | 'released';
-}
-
-export interface BudgetPort {
-  reserve(input: {
-    readonly kind: BudgetKind;
-    readonly amount: number;
-    readonly idempotencyKey?: string;
-  }): BudgetReservation;
-  settle(reservationId: string, actual: number): void;
-  release(reservationId: string): void;
-  snapshot(): BudgetSnapshot;
-  checkHeadroom(kind: BudgetKind, amount: number): void;
-}
-
-interface ReservationDbRow {
-  id: string;
-  run_id: string;
-  scope_kind: string;
-  scope_id: string;
-  kind: BudgetKind;
-  amount: number;
-  status: 'held' | 'settled' | 'released';
-  idempotency_key: string | null;
-  created_at: string;
-  settled_at: string | null;
-}
-
-const ROOT_SCOPE = { kind: 'run', id: 'root' } as const;
-
-function normalizeLimit(value: number | undefined, label: string): number | undefined {
-  if (value === undefined) return undefined;
-  if (!Number.isInteger(value) || value < 0) {
-    throw new Error(`${label} 必须是非负整数，收到 ${JSON.stringify(value)}`);
-  }
-  return value;
-}
-
-/**
- * SQLite-backed atomic budget ledger shared across parallel branches,
- * subworkflows, plan child runs and memory/compaction calls. Reservations are
- * persisted before work starts; settlement records actual usage and refunds
- * the unused reservation; exhaustion raises non-retryable BudgetExhaustedError.
- */
-export class SharedBudgetLedger implements BudgetPort {
-  private readonly runId: string;
-  private readonly limits: BudgetLimits;
-  private exhaustedFlag = false;
-
-  constructor(
-    private readonly owner: SqliteConnectionOwner,
-    runId: string,
-    limits: BudgetLimits,
-    private readonly now: () => Date = () => new Date(),
-  ) {
-    this.runId = runId;
-    this.limits = {
-      ...(limits.maxTokens !== undefined
-        ? { maxTokens: normalizeLimit(limits.maxTokens, 'maxTokens') }
-        : {}),
-      ...(limits.maxToolRounds !== undefined
-        ? { maxToolRounds: normalizeLimit(limits.maxToolRounds, 'maxToolRounds') }
-        : {}),
-      ...(limits.maxNodeExecutions !== undefined
-        ? { maxNodeExecutions: normalizeLimit(limits.maxNodeExecutions, 'maxNodeExecutions') }
-        : {}),
-    };
-    this.ensureRow();
-  }
-
-  private ensureRow(): void {
-    const now = this.now().toISOString();
-    this.owner.transaction(() => {
-      const row = this.owner
-        .prepare(
-          'SELECT * FROM budget_ledger WHERE run_id = ? AND scope_kind = ? AND scope_id = ?',
-        )
-        .get(this.runId, ROOT_SCOPE.kind, ROOT_SCOPE.id) as
-        | {
-            max_tokens: number | null;
-            max_tool_rounds: number | null;
-            max_node_executions: number | null;
-          }
-        | undefined;
-      if (row === undefined) {
-        this.owner
-          .prepare(
-            `INSERT INTO budget_ledger
-              (run_id, scope_kind, scope_id, max_tokens, max_tool_rounds, max_node_executions, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            this.runId,
-            ROOT_SCOPE.kind,
-            ROOT_SCOPE.id,
-            this.limits.maxTokens ?? null,
-            this.limits.maxToolRounds ?? null,
-            this.limits.maxNodeExecutions ?? null,
-            now,
-          );
-      } else {
-        const tightened = {
-          max_tokens: minLimit(row.max_tokens, this.limits.maxTokens),
-          max_tool_rounds: minLimit(row.max_tool_rounds, this.limits.maxToolRounds),
-          max_node_executions: minLimit(
-            row.max_node_executions,
-            this.limits.maxNodeExecutions,
-          ),
-        };
-        this.owner
-          .prepare(
-            `UPDATE budget_ledger SET max_tokens = ?, max_tool_rounds = ?, max_node_executions = ?, updated_at = ?
-             WHERE run_id = ? AND scope_kind = ? AND scope_id = ?`,
-          )
-          .run(
-            tightened.max_tokens,
-            tightened.max_tool_rounds,
-            tightened.max_node_executions,
-            now,
-            this.runId,
-            ROOT_SCOPE.kind,
-            ROOT_SCOPE.id,
-          );
-      }
-    });
-  }
-
-  private ledgerRow(): {
-    max_tokens: number | null;
-    max_tool_rounds: number | null;
-    max_node_executions: number | null;
-    reserved_tokens: number;
-    spent_tokens: number;
-    tool_rounds: number;
-    node_executions: number;
-  } {
-    return this.owner
-      .prepare(
-        `SELECT max_tokens, max_tool_rounds, max_node_executions, reserved_tokens, spent_tokens, tool_rounds, node_executions
-         FROM budget_ledger WHERE run_id = ? AND scope_kind = ? AND scope_id = ?`,
-      )
-      .get(this.runId, ROOT_SCOPE.kind, ROOT_SCOPE.id) as {
-      max_tokens: number | null;
-      max_tool_rounds: number | null;
-      max_node_executions: number | null;
-      reserved_tokens: number;
-      spent_tokens: number;
-      tool_rounds: number;
-      node_executions: number;
-    };
-  }
-
-  private heldFor(kind: BudgetKind): number {
-    const row = this.owner
-      .prepare(
-        `SELECT COALESCE(SUM(amount), 0) AS total FROM budget_reservations
-         WHERE run_id = ? AND scope_kind = ? AND scope_id = ? AND kind = ? AND status = 'held'`,
-      )
-      .get(this.runId, ROOT_SCOPE.kind, ROOT_SCOPE.id, kind) as { total: number };
-    return row.total;
-  }
-
-  snapshot(): BudgetSnapshot {
-    const row = this.ledgerRow();
-    const reservedTokens =
-      row.reserved_tokens > 0 ? row.reserved_tokens : this.heldFor('tokens');
-    return {
-      ...(row.max_tokens !== null ? { maxTokens: row.max_tokens } : {}),
-      ...(row.max_tool_rounds !== null ? { maxToolRounds: row.max_tool_rounds } : {}),
-      ...(row.max_node_executions !== null ? { maxNodeExecutions: row.max_node_executions } : {}),
-      reservedTokens,
-      spentTokens: row.spent_tokens,
-      toolRounds: row.tool_rounds,
-      nodeExecutions: row.node_executions,
-      exhausted: this.exhaustedFlag,
-    };
-  }
-
-  checkHeadroom(kind: BudgetKind, amount: number): void {
-    this.assertWithinLimits(kind, amount);
-  }
-
-  private assertWithinLimits(kind: BudgetKind, amount: number): void {
-    const row = this.ledgerRow();
-    const held = this.heldFor(kind);
-    if (kind === 'tokens' && row.max_tokens !== null) {
-      if (row.spent_tokens + held + amount > row.max_tokens) {
-        this.exhaustedFlag = true;
-        throw new BudgetExhaustedError(
-          `token 预算耗尽：已用 ${row.spent_tokens} + 已预占 ${held} + 本次 ${amount} 超过上限 ${row.max_tokens}`,
-          { kind, limit: row.max_tokens, spent: row.spent_tokens, held, requested: amount },
-        );
-      }
-    } else if (kind === 'tool_rounds' && row.max_tool_rounds !== null) {
-      if (row.tool_rounds + held + amount > row.max_tool_rounds) {
-        this.exhaustedFlag = true;
-        throw new BudgetExhaustedError(
-          `工具轮次预算耗尽：已用 ${row.tool_rounds} + 已预占 ${held} + 本次 ${amount} 超过上限 ${row.max_tool_rounds}`,
-          { kind, limit: row.max_tool_rounds, spent: row.tool_rounds, held, requested: amount },
-        );
-      }
-    } else if (kind === 'node_executions' && row.max_node_executions !== null) {
-      if (row.node_executions + held + amount > row.max_node_executions) {
-        this.exhaustedFlag = true;
-        throw new BudgetExhaustedError(
-          `节点执行预算耗尽：已用 ${row.node_executions} + 已预占 ${held} + 本次 ${amount} 超过上限 ${row.max_node_executions}`,
-          { kind, limit: row.max_node_executions, spent: row.node_executions, held, requested: amount },
-        );
-      }
-    }
-  }
-
-  reserve(input: {
-    readonly kind: BudgetKind;
-    readonly amount: number;
-    readonly idempotencyKey?: string;
-  }): BudgetReservation {
-    if (!Number.isInteger(input.amount) || input.amount < 0) {
-      throw new Error(`预算预占金额必须是非负整数，收到 ${JSON.stringify(input.amount)}`);
-    }
-    const now = this.now().toISOString();
-    return this.owner.transaction(() => {
-      if (input.idempotencyKey !== undefined) {
-        const existing = this.owner
-          .prepare(
-            'SELECT * FROM budget_reservations WHERE run_id = ? AND idempotency_key = ?',
-          )
-          .get(this.runId, input.idempotencyKey) as ReservationDbRow | undefined;
-        if (existing !== undefined) {
-          return { id: existing.id, kind: existing.kind, amount: existing.amount, status: existing.status };
-        }
-      }
-      this.assertWithinLimits(input.kind, input.amount);
-      const reservationId = id('br');
-      this.owner
-        .prepare(
-          `INSERT INTO budget_reservations
-            (id, run_id, scope_kind, scope_id, kind, amount, status, idempotency_key, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'held', ?, ?)`,
-        )
-        .run(
-          reservationId,
-          this.runId,
-          ROOT_SCOPE.kind,
-          ROOT_SCOPE.id,
-          input.kind,
-          input.amount,
-          input.idempotencyKey ?? null,
-          now,
-        );
-      if (input.kind === 'tokens') {
-        this.owner
-          .prepare(
-            `UPDATE budget_ledger SET reserved_tokens = reserved_tokens + ?, updated_at = ?
-             WHERE run_id = ? AND scope_kind = ? AND scope_id = ?`,
-          )
-          .run(input.amount, now, this.runId, ROOT_SCOPE.kind, ROOT_SCOPE.id);
-      }
-      return { id: reservationId, kind: input.kind, amount: input.amount, status: 'held' };
-    });
-  }
-
-  private getReservation(reservationId: string): ReservationDbRow {
-    const row = this.owner
-      .prepare('SELECT * FROM budget_reservations WHERE id = ? AND run_id = ?')
-      .get(reservationId, this.runId) as ReservationDbRow | undefined;
-    if (row === undefined) throw new Error(`预算预占不存在：${reservationId}`);
-    return row;
-  }
-
-  settle(reservationId: string, actual: number): void {
-    if (!Number.isInteger(actual) || actual < 0) {
-      throw new Error(`预算结算金额必须是非负整数，收到 ${JSON.stringify(actual)}`);
-    }
-    const now = this.now().toISOString();
-    let exceededMessage: string | undefined;
-    this.owner.transaction(() => {
-      const reservation = this.getReservation(reservationId);
-      if (reservation.status !== 'held') return;
-      this.owner
-        .prepare(
-          `UPDATE budget_reservations SET status = 'settled', amount = ?, settled_at = ? WHERE id = ?`,
-        )
-        .run(actual, now, reservationId);
-      if (reservation.kind === 'tokens') {
-        this.owner
-          .prepare(
-            `UPDATE budget_ledger
-             SET reserved_tokens = MAX(0, reserved_tokens - ?), spent_tokens = spent_tokens + ?, updated_at = ?
-             WHERE run_id = ? AND scope_kind = ? AND scope_id = ?`,
-          )
-          .run(reservation.amount, actual, now, this.runId, ROOT_SCOPE.kind, ROOT_SCOPE.id);
-        const row = this.ledgerRow();
-        if (row.max_tokens !== null && row.spent_tokens > row.max_tokens) {
-          this.exhaustedFlag = true;
-          exceededMessage = `token 预算实际消耗 ${row.spent_tokens} 超过上限 ${row.max_tokens}`;
-        }
-      } else if (reservation.kind === 'tool_rounds') {
-        this.owner
-          .prepare(
-            `UPDATE budget_ledger SET tool_rounds = tool_rounds + ?, updated_at = ?
-             WHERE run_id = ? AND scope_kind = ? AND scope_id = ?`,
-          )
-          .run(actual, now, this.runId, ROOT_SCOPE.kind, ROOT_SCOPE.id);
-        const row = this.ledgerRow();
-        if (row.max_tool_rounds !== null && row.tool_rounds > row.max_tool_rounds) {
-          this.exhaustedFlag = true;
-          exceededMessage = `工具轮次实际消耗 ${row.tool_rounds} 超过上限 ${row.max_tool_rounds}`;
-        }
-      } else {
-        this.owner
-          .prepare(
-            `UPDATE budget_ledger SET node_executions = node_executions + ?, updated_at = ?
-             WHERE run_id = ? AND scope_kind = ? AND scope_id = ?`,
-          )
-          .run(actual, now, this.runId, ROOT_SCOPE.kind, ROOT_SCOPE.id);
-        const row = this.ledgerRow();
-        if (row.max_node_executions !== null && row.node_executions > row.max_node_executions) {
-          this.exhaustedFlag = true;
-          exceededMessage = `节点执行实际消耗 ${row.node_executions} 超过上限 ${row.max_node_executions}`;
-        }
-      }
-    });
-    if (exceededMessage !== undefined) {
-      throw new BudgetExhaustedError(exceededMessage);
-    }
-  }
-
-  release(reservationId: string): void {
-    const now = this.now().toISOString();
-    this.owner.transaction(() => {
-      const reservation = this.getReservation(reservationId);
-      if (reservation.status !== 'held') return;
-      this.owner
-        .prepare(`UPDATE budget_reservations SET status = 'released', settled_at = ? WHERE id = ?`)
-        .run(now, reservationId);
-      if (reservation.kind === 'tokens') {
-        this.owner
-          .prepare(
-            `UPDATE budget_ledger SET reserved_tokens = MAX(0, reserved_tokens - ?), updated_at = ?
-             WHERE run_id = ? AND scope_kind = ? AND scope_id = ?`,
-          )
-          .run(reservation.amount, now, this.runId, ROOT_SCOPE.kind, ROOT_SCOPE.id);
-      }
-    });
-  }
-}
-
-function minLimit(current: number | null, next: number | undefined): number | null {
-  if (next === undefined) return current;
-  if (current === null) return next;
-  return Math.min(current, next);
-}
-
-/**
- * Derives a stricter budget view (e.g. subworkflow or plan child run) that
- * reserves through the shared parent ledger while also enforcing local caps.
- */
-export class CappedBudget implements BudgetPort {
-  private readonly localReserved: Record<BudgetKind, number> = {
-    tokens: 0,
-    tool_rounds: 0,
-    node_executions: 0,
-  };
-  private readonly localSpent: Record<BudgetKind, number> = {
-    tokens: 0,
-    tool_rounds: 0,
-    node_executions: 0,
-  };
-  private readonly records = new Map<
-    string,
-    { kind: BudgetKind; amount: number; status: 'held' | 'settled' | 'released' }
-  >();
-  private readonly idempotencyMap = new Map<string, string>();
-  private localExhausted = false;
-
-  constructor(
-    private readonly parent: BudgetPort,
-    private readonly caps: BudgetLimits,
-  ) {}
-
-  private capFor(kind: BudgetKind): number | undefined {
-    return kind === 'tokens'
-      ? this.caps.maxTokens
-      : kind === 'tool_rounds'
-        ? this.caps.maxToolRounds
-        : this.caps.maxNodeExecutions;
-  }
-
-  snapshot(): BudgetSnapshot {
-    const parent = this.parent.snapshot();
-    return {
-      ...(this.caps.maxTokens !== undefined ? { maxTokens: this.caps.maxTokens } : {}),
-      ...(this.caps.maxToolRounds !== undefined ? { maxToolRounds: this.caps.maxToolRounds } : {}),
-      ...(this.caps.maxNodeExecutions !== undefined
-        ? { maxNodeExecutions: this.caps.maxNodeExecutions }
-        : {}),
-      reservedTokens: this.localReserved.tokens,
-      spentTokens: this.localSpent.tokens,
-      toolRounds: this.localSpent.tool_rounds,
-      nodeExecutions: this.localSpent.node_executions,
-      exhausted: parent.exhausted || this.localExhausted,
-    };
-  }
-
-  private assertLocal(kind: BudgetKind, amount: number): void {
-    const cap = this.capFor(kind);
-    if (cap === undefined) return;
-    if (this.localSpent[kind] + this.localReserved[kind] + amount > cap) {
-      this.localExhausted = true;
-      throw new BudgetExhaustedError(
-        `子作用域 ${kind} 预算耗尽：已用 ${this.localSpent[kind]} + 已预占 ${this.localReserved[kind]} + 本次 ${amount} 超过上限 ${cap}`,
-      );
-    }
-  }
-
-  reserve(input: {
-    readonly kind: BudgetKind;
-    readonly amount: number;
-    readonly idempotencyKey?: string;
-  }): BudgetReservation {
-    if (input.idempotencyKey !== undefined) {
-      const existingId = this.idempotencyMap.get(input.idempotencyKey);
-      if (existingId !== undefined) {
-        const existing = this.records.get(existingId);
-        if (existing !== undefined) {
-          return {
-            id: existingId,
-            kind: existing.kind,
-            amount: existing.amount,
-            status: existing.status,
-          };
-        }
-      }
-    }
-    this.assertLocal(input.kind, input.amount);
-    const inner = this.parent.reserve(input);
-    const reservationId = `cap_${inner.id}`;
-    if (inner.status === 'held') {
-      this.localReserved[input.kind] += input.amount;
-      this.records.set(reservationId, { kind: input.kind, amount: input.amount, status: 'held' });
-    } else {
-      if (inner.status === 'settled') this.localSpent[input.kind] += input.amount;
-      this.records.set(reservationId, { kind: input.kind, amount: input.amount, status: inner.status });
-    }
-    if (input.idempotencyKey !== undefined) {
-      this.idempotencyMap.set(input.idempotencyKey, reservationId);
-    }
-    return {
-      id: reservationId,
-      kind: input.kind,
-      amount: input.amount,
-      status: inner.status,
-    };
-  }
-
-  settle(reservationId: string, actual: number): void {
-    const local = this.records.get(reservationId);
-    if (local === undefined) throw new Error(`子作用域预算预占不存在：${reservationId}`);
-    if (local.status !== 'held') return;
-    this.localReserved[local.kind] = Math.max(0, this.localReserved[local.kind] - local.amount);
-    this.localSpent[local.kind] += actual;
-    local.status = 'settled';
-    this.parent.settle(reservationId.slice('cap_'.length), actual);
-    const cap = this.capFor(local.kind);
-    if (cap !== undefined && this.localSpent[local.kind] > cap) {
-      this.localExhausted = true;
-      throw new BudgetExhaustedError(
-        `子作用域 ${local.kind} 实际消耗 ${this.localSpent[local.kind]} 超过上限 ${cap}`,
-      );
-    }
-  }
-
-  release(reservationId: string): void {
-    const local = this.records.get(reservationId);
-    if (local === undefined || local.status !== 'held') return;
-    this.localReserved[local.kind] = Math.max(0, this.localReserved[local.kind] - local.amount);
-    local.status = 'released';
-    this.parent.release(reservationId.slice('cap_'.length));
-  }
-
-  checkHeadroom(kind: BudgetKind, amount: number): void {
-    this.assertLocal(kind, amount);
-    this.parent.checkHeadroom(kind, amount);
-  }
-}
-
-/**
- * Limit priority (Design §5.3): effective = min(explicit node, role, spec,
- * config default) for each dimension; missing upper levels inherit downward.
- */
-export function resolveEffectiveLimits(input: {
-  readonly node?: NodeLimits & NodeBudget;
-  readonly role?: { readonly maxToolRounds?: number; readonly maxTotalTokens?: number };
-  readonly spec?: WorkflowLimits;
-  readonly defaults?: BudgetLimits;
-}): {
-  readonly maxToolRounds?: number;
-  readonly maxTotalTokens?: number;
-  readonly timeoutMs?: number;
-  readonly maxNodeExecutions?: number;
-} {
-  const values = (
-    dimension: 'maxToolRounds' | 'maxTotalTokens' | 'timeoutMs' | 'maxNodeExecutions',
-  ): number | undefined => {
-    const raw: Array<number | undefined> = [
-      input.node?.[dimension],
-      dimension === 'maxTotalTokens' ? input.node?.maxTokens : undefined,
-      dimension === 'maxToolRounds' || dimension === 'maxTotalTokens'
-        ? input.role?.[dimension]
-        : undefined,
-      dimension === 'maxToolRounds'
-        ? input.spec?.maxToolRounds
-        : dimension === 'maxTotalTokens'
-          ? input.spec?.maxTotalTokens
-          : dimension === 'timeoutMs'
-            ? input.spec?.timeoutMs
-            : input.spec?.maxNodeExecutions,
-      dimension === 'maxNodeExecutions'
-        ? input.defaults?.maxNodeExecutions
-        : dimension === 'maxToolRounds'
-          ? input.defaults?.maxToolRounds
-          : dimension === 'maxTotalTokens'
-            ? input.defaults?.maxTokens
-            : undefined,
-    ];
-    const candidates: number[] = [];
-    for (const value of raw) {
-      if (typeof value === 'number' && Number.isFinite(value)) candidates.push(value);
-    }
-    if (candidates.length === 0) return undefined;
-    return Math.min(...candidates);
-  };
-  const maxToolRounds = values('maxToolRounds');
-  const maxTotalTokens = values('maxTotalTokens');
-  const timeoutMs = values('timeoutMs');
-  const maxNodeExecutions = values('maxNodeExecutions');
-  return {
-    ...(maxToolRounds !== undefined ? { maxToolRounds } : {}),
-    ...(maxTotalTokens !== undefined ? { maxTotalTokens } : {}),
-    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-    ...(maxNodeExecutions !== undefined ? { maxNodeExecutions } : {}),
-  };
-}
-
+export * from './budget-ledger.js';
 
 // ---------------------------------------------------------------------------
-// Run locks
+// Run locks — extracted to run-locks.ts
 // ---------------------------------------------------------------------------
 
-export class RunLockConflictError extends Error {
-  readonly code = 'run_locked';
-  constructor(message: string) {
-    super(message);
-    this.name = 'RunLockConflictError';
-  }
-}
-
-export interface RunLockRow {
-  readonly runId: string;
-  readonly ownerId: string;
-  readonly acquiredAt: string;
-  readonly heartbeatAt: string;
-  readonly ownerPid?: number;
-  readonly ownerHost?: string;
-}
-
-interface StoredRunLockRow {
-  run_id: string;
-  owner_id: string;
-  acquired_at: string;
-  heartbeat_at: string;
-  owner_pid: number | null;
-  owner_host: string | null;
-}
-
-/** Returns true when a PID exists on this host (EPERM still means alive). */
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    const code =
-      error !== null && typeof error === 'object' && 'code' in error
-        ? String((error as { code?: unknown }).code)
-        : '';
-    return code === 'EPERM';
-  }
-}
-
-/**
- * A lock left by a dead process on the same host is stale immediately, even
- * when its heartbeat is recent (hard crash / power loss), while locks from
- * another host or legacy rows without PID fall back to the heartbeat TTL.
- */
-export function isRunLockOwnerDead(
-  ownerPid: number | null | undefined,
-  ownerHost: string | null | undefined,
-): boolean {
-  if (ownerPid === null || ownerPid === undefined) return false;
-  if (ownerHost === null || ownerHost === undefined) return false;
-  if (ownerHost !== os.hostname()) return false;
-  return !isProcessAlive(ownerPid);
-}
-
-function isDeadSameHostOwner(row: StoredRunLockRow): boolean {
-  return isRunLockOwnerDead(row.owner_pid, row.owner_host);
-}
-
-function storedLockToRow(row: StoredRunLockRow): RunLockRow {
-  return {
-    runId: row.run_id,
-    ownerId: row.owner_id,
-    acquiredAt: row.acquired_at,
-    heartbeatAt: row.heartbeat_at,
-    ...(row.owner_pid !== null && row.owner_pid !== undefined ? { ownerPid: row.owner_pid } : {}),
-    ...(row.owner_host !== null && row.owner_host !== undefined ? { ownerHost: row.owner_host } : {}),
-  };
-}
-
-export class RunLockService {
-  constructor(
-    private readonly owner: SqliteConnectionOwner,
-    private readonly now: () => Date = () => new Date(),
-  ) {}
-
-  acquire(runId: string, ownerId: string, ttlMs = 30 * 60 * 1000): RunLockRow {
-    const now = this.now();
-    const nowIso = now.toISOString();
-    const ownerPid = process.pid;
-    const ownerHost = os.hostname();
-    return this.owner.transaction(() => {
-      const row = this.owner
-        .prepare('SELECT * FROM run_locks WHERE run_id = ?')
-        .get(runId) as StoredRunLockRow | undefined;
-      if (row !== undefined) {
-        const heartbeat = Date.parse(row.heartbeat_at);
-        const staleByHeartbeat = !Number.isFinite(heartbeat) || now.getTime() - heartbeat > ttlMs;
-        const stale = staleByHeartbeat || isDeadSameHostOwner(row);
-        if (!stale && row.owner_id !== ownerId) {
-          throw new RunLockConflictError(
-            `run ${runId} 已被 ${row.owner_id} 锁定（心跳 ${row.heartbeat_at}）`,
-          );
-        }
-        this.owner
-          .prepare(
-            `UPDATE run_locks SET owner_id = ?, owner_pid = ?, owner_host = ?, acquired_at = ?, heartbeat_at = ? WHERE run_id = ?`,
-          )
-          .run(
-            ownerId,
-            ownerPid,
-            ownerHost,
-            row.owner_id === ownerId ? row.acquired_at : nowIso,
-            nowIso,
-            runId,
-          );
-      } else {
-        this.owner
-          .prepare(
-            'INSERT INTO run_locks (run_id, owner_id, acquired_at, heartbeat_at, owner_pid, owner_host) VALUES (?, ?, ?, ?, ?, ?)',
-          )
-          .run(runId, ownerId, nowIso, nowIso, ownerPid, ownerHost);
-      }
-      const stored = this.owner
-        .prepare('SELECT * FROM run_locks WHERE run_id = ?')
-        .get(runId) as StoredRunLockRow;
-      return storedLockToRow(stored);
-    });
-  }
-
-  renew(runId: string, ownerId: string): void {
-    const nowIso = this.now().toISOString();
-    const result = this.owner
-      .prepare('UPDATE run_locks SET heartbeat_at = ? WHERE run_id = ? AND owner_id = ?')
-      .run(nowIso, runId, ownerId);
-    if (Number(result.changes) === 0) {
-      throw new RunLockConflictError(`run ${runId} 的锁不属于 ${ownerId}`);
-    }
-  }
-
-  release(runId: string, ownerId: string): void {
-    this.owner
-      .prepare('DELETE FROM run_locks WHERE run_id = ? AND owner_id = ?')
-      .run(runId, ownerId);
-  }
-
-  get(runId: string): RunLockRow | undefined {
-    const row = this.owner
-      .prepare('SELECT * FROM run_locks WHERE run_id = ?')
-      .get(runId) as StoredRunLockRow | undefined;
-    return row === undefined ? undefined : storedLockToRow(row);
-  }
-}
+export * from './run-locks.js';
 
 export function errorCategoryOf(error: unknown): ErrorCategory {
   if (error instanceof NodeExecutionError) return error.category;
@@ -1648,16 +1011,16 @@ export function serializeError(error: unknown): {
   retryable?: boolean;
   category?: ErrorCategory;
 } {
-  if (error instanceof NodeExecutionError) {
-    return {
-      code: error.code,
-      message: error.message,
-      retryable: error.retryable,
-      category: error.category,
-    };
-  }
-  if (error instanceof Error) {
-    return { code: 'error', message: error.message, retryable: false, category: 'fatal' };
-  }
-  return { code: 'error', message: String(error), retryable: false, category: 'fatal' };
+  const classified = classifyError(error);
+  const masked = redactSecrets(classified.message);
+  const message =
+    masked.length > MAX_ERROR_MESSAGE_CHARS
+      ? `${masked.slice(0, MAX_ERROR_MESSAGE_CHARS)}…(已截断)`
+      : masked;
+  return {
+    code: redactSecrets(classified.code) || 'error',
+    message: message.length > 0 ? message : '未知错误',
+    retryable: classified.retryable,
+    category: classified.category,
+  };
 }

@@ -1,45 +1,34 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { z } from 'zod';
 import { interrupt as interruptHumanApproval, isGraphInterrupt } from '@langchain/langgraph';
 import { canonicalJson } from '@cra2/protocol';
 import {
-  BUILTIN_CONTRACT_IDS,
   BUILTIN_ROLE_IDS,
   BUILTIN_ROLE_TOOLS,
   resolveStateDeclarations,
   type NodeSpec,
   type RoleSpec,
-  type StateValueType,
   type WorkflowSpec,
 } from './spec.js';
 import {
   BUILTIN_TOOL_REGISTRY,
   EXEC_TOOL_NAME,
+  MAX_COMMAND_TIMEOUT_MS,
   MEMORY_TOOL_NAMES,
   getToolParamsSchema,
   type RegisteredToolDefinition,
 } from './tools.js';
 import {
-  computePromptState,
-  decodeStoredMessage,
-  encodeStoredMessage,
   makeAttemptKey,
-  makeContextKey,
   makeExecutionKey,
-  storedMessageTokenText,
-  type CompactionResult,
   type ContextBinding,
-  type NodeContextStore,
-  type NodeMessageRow,
   type PromptState,
 } from './context.js';
 import {
   canonicalMessageRecord,
   canonicalToolSchemas,
-  computeToolSchemaHash,
   sha256CanonicalJson,
 } from './fingerprints.js';
 import { formatRoleMemoryInjection } from './memory.js';
@@ -55,22 +44,11 @@ import {
   CrashSignalError,
   NodeExecutionError,
   RetryableNodeError,
-  checkFixDiskClaims,
-  checkCodeResultAgainstFiles,
-  checkReviewEvidence,
   classifyError,
-  codeResultFromManifestFiles,
   computeBlockingCount,
   extractJsonFence,
   resolveRetryPolicy,
   shouldRetryAttempt,
-  validateBuiltinContract,
-  validateCodeResult,
-  validateFixResult,
-  validateJsonSchemaValue,
-  validateReviewResult,
-  type CodeResult,
-  type ContractValidationResult,
   type ResolvedRetryPolicy,
 } from './contracts.js';
 import {
@@ -79,38 +57,23 @@ import {
   type ChatMessage,
   type ChatModelPort,
   type ChatModelResponse,
-  type CoreRuntimePort,
   type PermissionEngine,
   type PermissionMode,
   type ToolDefinition,
-  type ToolEvent,
   type ToolResult,
 } from './core-port.js';
 import {
   CappedBudget,
   resolveEffectiveLimits,
   serializeError,
-  type ApprovalService,
-  type AttemptService,
+  stepIdempotencyKey,
   type BudgetPort,
-  type DeletionApprovalService,
-  type StepJournalService,
 } from './persistence.js';
 import {
   OrchestratorPlanSchema,
   OrchestratorRouteSchema,
-  executePlan,
   type OrchestratorRoute,
-  type PlanApprovalPolicy,
-  type PlanExecutionHost,
-  type PlanExecutionResult,
 } from './plans.js';
-import {
-  resolveRoundSettings,
-  RoundsValidationError,
-  type RoundsConfig,
-  type RoundsMode,
-} from './rounds.js';
 import { proposeSpecPatch, SpecPatchError } from './spec-patches.js';
 import {
   appendWorkLogProjection,
@@ -123,14 +86,11 @@ import {
 } from './records.js';
 import {
   AttemptWorkspace,
-  StagingError,
   VersionStore,
   computeManifestFromEntries,
-  manifestArtifactRef,
-  normalizeVersionPath,
   parseVersionManifest,
   sha256Buffer,
-  type SeededVersionSpec,
+  type StagingFileHashPlan,
   type VersionManifest,
 } from './staging.js';
 import {
@@ -142,187 +102,73 @@ import {
   validateStateValue,
   type ArtifactRef,
   type FindingsState,
-  type FixesState,
-  type FixItem,
   type JsonValue,
   type UsageTotals,
   type WorkflowState,
 } from './state.js';
 import { evaluateConditionSource, type ConditionState } from './conditions.js';
-import type { SqliteConnectionOwner } from './sqlite.js';
-import type { WorkflowEventType } from './event-types.js';
 
-// ---------------------------------------------------------------------------
-// Host & public option types
-// ---------------------------------------------------------------------------
+import {
+  createChildInterruptState,
+  handleChildInterrupt,
+  normalizeApprovalResumeValue,
+} from './runtime-child.js';
+import { parseAgentResult, validateContractRaw } from './runtime-contracts.js';
+import {
+  appendAttemptMessageRow,
+  appendToolMessageIfMissing,
+  decodeMessageRow,
+  estimateWithCore,
+  maybeCompactContext,
+  prepareAttemptTailMessages,
+  prepareNodeContext,
+  promptStateFor,
+  readAttemptHistory,
+  refreshContextProgress,
+  syncToolMessagesFromRequest,
+  verifyPromptStateMatchesEpoch,
+} from './runtime-context.js';
+import {
+  assignAgentOutputs,
+  findFindingsInput,
+  isRecord,
+  readVersionRef,
+  stateTypeOf,
+  type ChildRunResult,
+  type NodeAttemptContext,
+  type NodeRuntimeHost,
+} from './runtime-host.js';
+import {
+  applyPlanChildUsage,
+  degradeOrchestratorOutput,
+  deriveChildSeedVersions,
+  executePlanForOrchestrator,
+  orchestratorRouteDelta,
+  planOutputValues,
+  resolveOrchestratorRounds,
+} from './runtime-orchestrator.js';
+import {
+  memoryReadAllowed,
+  memoryWriteAllowed,
+  resolveHookMemoryScope,
+  selectAgentTools,
+  suppressedMemoryTools,
+  toJsonSchema,
+  toolSchemaHashOf,
+} from './runtime-tools.js';
 
-export interface MemoryRecallEntry {
-  readonly id: string;
-  readonly content: string;
-  readonly kind?: string;
-  readonly scope?: 'session' | 'project';
-  readonly source?: string;
-  readonly sourceId?: string;
-  readonly validFrom?: string;
-  readonly validUntil?: string;
-  readonly importance?: number;
-  readonly authoredBy?: 'user' | 'system' | 'node';
-  readonly updatedAt?: string;
-}
-
-export interface MemoryNodeHooks {
-  recall(input: {
-    readonly runId: string;
-    readonly nodeId: string;
-    readonly role: string;
-    readonly executionKey: string;
-    readonly attemptKey: string;
-    readonly query: string;
-    readonly stateHints?: string;
-    readonly topK?: number;
-    readonly sessionId?: string;
-    readonly projectId?: string;
-  }): Promise<readonly MemoryRecallEntry[]> | readonly MemoryRecallEntry[];
-  search(input: {
-    readonly role: string;
-    readonly query: string;
-    readonly topK?: number;
-    readonly runId: string;
-    readonly nodeId: string;
-    readonly sessionId?: string;
-    readonly projectId?: string;
-  }): Promise<readonly MemoryRecallEntry[]> | readonly MemoryRecallEntry[];
-  remember(input: {
-    readonly role: string;
-    readonly candidate: Record<string, unknown>;
-    readonly runId: string;
-    readonly nodeId: string;
-    readonly executionKey: string;
-    readonly attemptKey: string;
-    readonly sessionId?: string;
-    readonly projectId?: string;
-  }):
-    | Promise<{
-        readonly accepted: boolean;
-        readonly id?: string;
-        readonly reason?: string;
-        readonly action?: string;
-        readonly duplicate?: boolean;
-      }>
-    | {
-        readonly accepted: boolean;
-        readonly id?: string;
-        readonly reason?: string;
-        readonly action?: string;
-        readonly duplicate?: boolean;
-      };
-}
-
-export interface UserApprovalRequest {
-  readonly kind: 'tool' | 'human_approval' | 'deletion' | 'plan' | 'spec_patch';
-  readonly approvalId?: string;
-  readonly runId: string;
-  readonly nodeId: string;
-  readonly prompt?: string;
-  readonly payload?: unknown;
-  readonly path?: string;
-  readonly sha256?: string;
-  readonly size?: number;
-  readonly reason?: string;
-}
-
-export interface UserApprovalDecision {
-  readonly decision: 'approve' | 'deny';
-  readonly reason?: string;
-  readonly actor?: string;
-}
-
-export type UserApprovalProvider = (
-  request: UserApprovalRequest,
-) => Promise<UserApprovalDecision> | UserApprovalDecision;
-
-export interface RuntimeTestHooks {
-  readonly afterStep?: (kind: 'llm' | 'tool', idempotencyKey: string) => void;
-}
-
-export interface ChildRunRequest {
-  readonly kind: 'subworkflow' | 'plan';
-  readonly runId?: string;
-  readonly spec: WorkflowSpec;
-  readonly input?: Record<string, unknown>;
-  readonly parentRunId: string;
-  readonly depth: number;
-  readonly budget: BudgetPort;
-  readonly provenance?: {
-    readonly parentRunId: string;
-    readonly parentSpecHash: string;
-    readonly planRecordId: string;
-    readonly depth: number;
-  };
-  /** Versions seeded from the parent run workspace before the child starts. */
-  readonly seedVersions?: readonly SeededVersionSpec[];
-  readonly signal?: AbortSignal;
-}
-
-export interface ChildRunResult {
-  readonly runId: string;
-  readonly status: string;
-  readonly state: Record<string, unknown>;
-  readonly specHash: string;
-  readonly error?: { readonly code: string; readonly message: string; readonly retryable?: boolean };
-}
-
-export interface NodeRuntimeHost {
-  readonly runId: string;
-  readonly sessionId?: string;
-  readonly runDir: string;
-  readonly runsRoot: string;
-  readonly spec: WorkflowSpec;
-  readonly specHash: string;
-  readonly depth: number;
-  readonly parentRunId?: string;
-  readonly parentSpecHash?: string;
-  readonly core: CoreRuntimePort;
-  readonly owner: SqliteConnectionOwner;
-  readonly contextStore: NodeContextStore;
-  readonly versions: VersionStore;
-  readonly attempts: AttemptService;
-  readonly journal: StepJournalService;
-  readonly approvals: ApprovalService;
-  readonly deletionApprovals: DeletionApprovalService;
-  readonly budget: BudgetPort;
-  readonly interactionMode: 'interactive' | 'non_interactive';
-  readonly approvalProvider: UserApprovalProvider;
-  readonly planApprovalPolicy: PlanApprovalPolicy;
-  readonly autoApprovePlans?: boolean;
-  readonly autoApproveApprovals?: boolean;
-  /** Spec patch approval policy: explicit user approval by default (Design §5.7). */
-  readonly specPatchApprovalPolicy?: PlanApprovalPolicy;
-  readonly autoApproveSpecPatches?: boolean;
-  readonly memoryHooks?: MemoryNodeHooks;
-  readonly toolOverrides?: Readonly<Record<string, NonNullable<ToolDefinition['execute']>>>;
-  readonly disableExec?: boolean;
-  readonly projectId?: string;
-  readonly defaultModelRef?: string;
-  readonly defaultThinking?: string;
-  /** Fallback permission mode when a role declares no explicit permissions. */
-  readonly defaultPermissionMode?: 'ask' | 'auto' | 'full';
-  /** Fallback compaction threshold when a node does not override it. */
-  readonly defaultCompactionThreshold?: number;
-  /** Fallback run_command timeout (ms) when the tool call omits timeoutMs. */
-  readonly defaultCommandTimeoutMs?: number;
-  /** Context budget used to trigger epoch compaction (defaults to 8192 tokens). */
-  readonly contextTokenBudget?: number;
-  readonly signal: AbortSignal;
-  readonly testHooks?: RuntimeTestHooks;
-  readonly resolveRole: (roleId: string) => RoleSpec | undefined;
-  readonly resolveTemplate: (id: string) => WorkflowSpec | undefined;
-  readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
-  readonly executeChildRun: (request: ChildRunRequest) => Promise<ChildRunResult>;
-  readonly emitEvent: (type: WorkflowEventType, data?: unknown) => void;
-  readonly onBudgetExhausted: (error: BudgetExhaustedError) => void;
-  readonly recordFatalError: (error: NodeExecutionError) => void;
-}
+export type {
+  ChildRunRequest,
+  ChildRunResult,
+  MemoryNodeHooks,
+  MemoryRecallEntry,
+  NodeAttemptContext,
+  NodeRuntimeHost,
+  RuntimeTestHooks,
+  UserApprovalDecision,
+  UserApprovalProvider,
+  UserApprovalRequest,
+} from './runtime-host.js';
 
 // ---------------------------------------------------------------------------
 // Small utilities
@@ -334,25 +180,6 @@ function sha256Hex(value: string): string {
 
 function sha256Canonical(value: unknown): string {
   return `sha256:${sha256Hex(canonicalJson(value as JsonValue))}`;
-}
-
-function isFindingsState(value: unknown): value is FindingsState {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    Array.isArray((value as { findings?: unknown }).findings) &&
-    typeof (value as { summary?: unknown }).summary === 'string'
-  );
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function readVersionRef(value: unknown): string | undefined {
-  if (isRecord(value) && value.kind === 'version' && typeof value.ref === 'string') return value.ref;
-  return undefined;
 }
 
 const DEFAULT_ROLE_PROMPTS: Record<string, string> = {
@@ -429,14 +256,6 @@ function resolvePermission(
     ...(permissions.allow !== undefined ? { allow: permissions.allow } : {}),
     ...(permissions.deny !== undefined ? { deny: permissions.deny } : {}),
   };
-}
-
-function roleAllowedTools(role: RoleSpec): readonly string[] {
-  if (role.tools !== undefined) return role.tools;
-  if ((BUILTIN_ROLE_IDS as readonly string[]).includes(role.id)) {
-    return BUILTIN_ROLE_TOOLS[role.id as keyof typeof BUILTIN_ROLE_TOOLS];
-  }
-  return [...BUILTIN_TOOL_REGISTRY.keys()];
 }
 
 function emptyUsageTotals(): UsageTotals {
@@ -551,36 +370,6 @@ function computeAttemptPlan(
   return { executionNo, startAttemptNo: last.attemptNo + 1 };
 }
 
-export interface NodeAttemptContext {
-  readonly host: NodeRuntimeHost;
-  readonly node: NodeSpec;
-  readonly state: WorkflowState;
-  readonly contextKey: string;
-  /** Current context epoch; advances when compaction opens a new epoch. */
-  epochNo: number;
-  readonly binding: ContextBinding;
-  readonly executionKey: string;
-  readonly executionNo: number;
-  readonly attemptKey: string;
-  readonly attemptNo: number;
-  readonly startedAtMs: number;
-  stepSeq: number;
-  readonly usageEntries: WorkLogUsageEntry[];
-  readonly toolEvents: ToolEvent[];
-  readonly decisions: WorkLogRecord['decisions'];
-  readonly approvalIds: string[];
-  readonly memoryRecalledIds: string[];
-  readonly memoryCommittedIds: string[];
-  readonly pendingMemoryCandidates: Record<string, unknown>[];
-  readonly role?: string;
-  readonly rolePromptVersion?: string;
-  readonly rolePromptHash: string;
-  readonly rolePrefixFingerprint: string;
-  readonly inputRefs: WorkLogRecord['inputRefs'];
-  readonly outputRefs: WorkLogRecord['outputRefs'];
-  readonly priorErrorFeedback?: string;
-}
-
 interface AttemptOutcome {
   readonly delta: Record<string, unknown>;
   readonly outputRefs?: WorkLogRecord['outputRefs'];
@@ -589,281 +378,6 @@ interface AttemptOutcome {
 }
 
 type AttemptRunner = (ctx: NodeAttemptContext) => Promise<AttemptOutcome>;
-
-interface PreparedNodeContext {
-  readonly contextKey: string;
-  readonly epochNo: number;
-  readonly rolePromptHash: string;
-  readonly rolePrefixFingerprint: string;
-  readonly requestPrefixFingerprint: string;
-  readonly tokenCount: number;
-  readonly binding: ContextBinding;
-  readonly createdNewEpoch: boolean;
-}
-
-const DEFAULT_CONTEXT_TOKEN_BUDGET = 8192;
-const COMPACTION_DEFAULT_THRESHOLD = 0.8;
-const COMPACTION_RETAIN_MAX_MESSAGES = 8;
-
-function estimateWithCore(host: NodeRuntimeHost, text: string): number {
-  return host.core.context.estimateTokens(text);
-}
-
-function promptStateFor(
-  host: NodeRuntimeHost,
-  contextKey: string,
-  epochNo: number,
-  rolePrefixFingerprint: string,
-): PromptState {
-  return computePromptState(host.contextStore, {
-    contextKey,
-    epochNo,
-    rolePrefixFingerprint,
-    estimateTokens: (text) => estimateWithCore(host, text),
-  });
-}
-
-/** Verifies the rebuilt prompt prefix matches the stored epoch fingerprint. */
-function verifyPromptStateMatchesEpoch(
-  host: NodeRuntimeHost,
-  ctx: NodeAttemptContext,
-  state: PromptState,
-): void {
-  const epoch = host.contextStore.getEpoch(ctx.contextKey, state.epochNo);
-  if (
-    epoch !== undefined &&
-    epoch.newRequestPrefixFp !== null &&
-    epoch.newRequestPrefixFp !== state.requestPrefixFingerprint
-  ) {
-    throw new NodeExecutionError(
-      'fatal',
-      'context_rebuild_mismatch',
-      `节点上下文前缀指纹不一致（${ctx.contextKey}#${state.epochNo}）：存储 ${epoch.newRequestPrefixFp}，重算 ${state.requestPrefixFingerprint}；请显式 restart-from-version`,
-    );
-  }
-}
-
-function prepareNodeContext(
-  host: NodeRuntimeHost,
-  node: NodeSpec,
-  rolePromptHash: string,
-  toolSchemaHash: string,
-  rolePrefixFingerprint: string,
-): PreparedNodeContext {
-  const contextKey = makeContextKey(
-    host.sessionId !== undefined
-      ? { sessionId: host.sessionId, nodeId: node.id }
-      : { runId: host.runId, nodeId: node.id },
-  );
-  const binding: ContextBinding = {
-    specHash: host.specHash,
-    rolePromptHash,
-    toolSchemaHash,
-  };
-  const ensured = host.contextStore.ensureEpoch({
-    contextKey,
-    binding,
-    rolePrefixFingerprint,
-  });
-  const state = promptStateFor(host, contextKey, ensured.epoch.epochNo, rolePrefixFingerprint);
-  if (
-    ensured.epoch.newRequestPrefixFp !== null &&
-    ensured.epoch.newRequestPrefixFp !== state.requestPrefixFingerprint
-  ) {
-    throw new NodeExecutionError(
-      'fatal',
-      'context_rebuild_mismatch',
-      `节点上下文重建前缀指纹不一致（${contextKey}#${ensured.epoch.epochNo}）：存储 ${ensured.epoch.newRequestPrefixFp}，重算 ${state.requestPrefixFingerprint}；请显式 restart-from-version`,
-    );
-  }
-  const updated = host.contextStore.updateEpochProgress({
-    contextKey,
-    epochNo: ensured.epoch.epochNo,
-    rolePrefixFingerprint,
-    requestPrefixFingerprint: state.requestPrefixFingerprint,
-    tokenCount: state.tokenCount,
-  });
-  if (ensured.createdNewEpoch) {
-    host.emitEvent('context.epoch_started', {
-      nodeId: node.id,
-      contextKey,
-      epochNo: updated.epochNo,
-      reason: ensured.epochCreated ? 'initial' : 'drift',
-      binding,
-      rolePrefixFingerprint,
-      requestPrefixFingerprint: state.requestPrefixFingerprint,
-      tokenCount: state.tokenCount,
-    });
-  }
-  return {
-    contextKey,
-    epochNo: updated.epochNo,
-    rolePromptHash,
-    rolePrefixFingerprint,
-    requestPrefixFingerprint: state.requestPrefixFingerprint,
-    tokenCount: state.tokenCount,
-    binding,
-    createdNewEpoch: ensured.createdNewEpoch,
-  };
-}
-
-/** Recomputes and persists the current epoch prefix fingerprint/token count. */
-function refreshContextProgress(host: NodeRuntimeHost, ctx: NodeAttemptContext): PromptState {
-  const state = promptStateFor(host, ctx.contextKey, ctx.epochNo, ctx.rolePrefixFingerprint);
-  host.contextStore.updateEpochProgress({
-    contextKey: ctx.contextKey,
-    epochNo: ctx.epochNo,
-    rolePrefixFingerprint: ctx.rolePrefixFingerprint,
-    requestPrefixFingerprint: state.requestPrefixFingerprint,
-    tokenCount: state.tokenCount,
-  });
-  return state;
-}
-
-function resolveContextTokenBudget(host: NodeRuntimeHost, node: NodeSpec): number {
-  if (host.contextTokenBudget !== undefined && host.contextTokenBudget > 0) {
-    return host.contextTokenBudget;
-  }
-  // Context-window budget defaults to 8192 tokens; explicit node/spec total
-  // limits cap it (taking the minimum so large run budgets don't disable compaction).
-  const candidates: number[] = [DEFAULT_CONTEXT_TOKEN_BUDGET];
-  if (node.type === 'agent' && node.limits?.maxTotalTokens !== undefined) {
-    candidates.push(node.limits.maxTotalTokens);
-  }
-  if (node.type === 'agent' && node.budget?.maxTokens !== undefined) {
-    candidates.push(node.budget.maxTokens);
-  }
-  if (host.spec.limits.maxTotalTokens !== undefined) {
-    candidates.push(host.spec.limits.maxTotalTokens);
-  }
-  return Math.max(1, Math.min(...candidates));
-}
-
-function buildCompactionSummary(
-  nodeId: string,
-  archived: readonly NodeMessageRow[],
-  retainedFromSeq: number,
-): string {
-  const roleCounts: Record<string, number> = {};
-  const memoryIds = new Set<string>();
-  for (const row of archived) {
-    const decoded = decodeStoredMessage(row);
-    roleCounts[decoded.role] = (roleCounts[decoded.role] ?? 0) + 1;
-    for (const match of decoded.content.matchAll(/\brm_[A-Za-z0-9_-]{4,64}\b/g)) {
-      memoryIds.add(match[0]);
-    }
-  }
-  const snippets = archived
-    .slice(-3)
-    .map((row) => decodeStoredMessage(row).content.replace(/\s+/g, ' ').trim().slice(0, 160))
-    .filter((snippet) => snippet.length > 0);
-  const base = `节点 ${nodeId} 上下文压缩：归档 ${archived.length} 条历史消息（${JSON.stringify(
-    roleCounts,
-  )}），保留 seq>=${retainedFromSeq} 的尾段。${
-    memoryIds.size > 0 ? `记忆引用：${[...memoryIds].slice(0, 10).join(',')}。` : ''
-  }要点：${snippets.join(' | ')}`;
-  return base.length > 900 ? base.slice(0, 900) : base;
-}
-
-/**
- * Compaction trigger (Design §8.2): when the epoch prompt exceeds the
- * configured budget threshold, archive old rows into a new epoch with a
- * summary + retained tail, never editing archived rows.
- */
-function maybeCompactContext(
-  host: NodeRuntimeHost,
-  ctx: NodeAttemptContext,
-): CompactionResult | undefined {
-  const node = ctx.node;
-  const budget = resolveContextTokenBudget(host, node);
-  const threshold =
-    node.type === 'agent'
-      ? node.config?.compactionThreshold ??
-        host.defaultCompactionThreshold ??
-        COMPACTION_DEFAULT_THRESHOLD
-      : host.defaultCompactionThreshold ?? COMPACTION_DEFAULT_THRESHOLD;
-  const state = promptStateFor(host, ctx.contextKey, ctx.epochNo, ctx.rolePrefixFingerprint);
-  if (state.tokenCount <= threshold * budget) return undefined;
-  const rows = [...state.messages];
-  if (rows.length <= 1) return undefined;
-  // Do not repeatedly re-compact the summary/tail of a freshly compacted epoch.
-  if (state.summaryMessageId !== null && rows.length <= COMPACTION_RETAIN_MAX_MESSAGES + 2) {
-    return undefined;
-  }
-  const retainBudget = Math.max(1, Math.floor(threshold * budget * 0.4));
-  let retainedCount = 0;
-  let retainedTokens = 0;
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    const row = rows[index]!;
-    const cost =
-      estimateWithCore(host, storedMessageTokenText(decodeStoredMessage(row))) + 4;
-    if (
-      retainedCount >= COMPACTION_RETAIN_MAX_MESSAGES ||
-      (retainedCount >= 1 && retainedTokens + cost > retainBudget)
-    ) {
-      break;
-    }
-    retainedCount += 1;
-    retainedTokens += cost;
-  }
-  if (retainedCount >= rows.length) return undefined;
-  const retainedStartRow = rows[rows.length - retainedCount]!;
-  const retainedFromSeq = retainedStartRow.seq;
-  const archived = rows.filter((row) => row.seq < retainedFromSeq);
-  if (archived.length === 0) return undefined;
-  let summary = buildCompactionSummary(node.id, archived, retainedFromSeq);
-  const maxSummaryTokens = Math.max(8, Math.floor(threshold * budget * 0.25));
-  while (summary.length > 20 && estimateWithCore(host, summary) + 4 > maxSummaryTokens) {
-    summary = summary.slice(0, Math.max(20, Math.floor(summary.length * 0.7)));
-  }
-  const oldEpochNo = ctx.epochNo;
-  const result = host.contextStore.compactContext({
-    contextKey: ctx.contextKey,
-    epochNo: oldEpochNo,
-    executionKey: ctx.executionKey,
-    attemptKey: ctx.attemptKey,
-    attempt: ctx.attemptNo,
-    summary,
-    retainedFromSeq,
-    rolePrefixFingerprint: ctx.rolePrefixFingerprint,
-    estimateTokens: (text) => estimateWithCore(host, text),
-  });
-  ctx.epochNo = result.epoch.epochNo;
-  ctx.decisions.push({
-    kind: 'context.compaction',
-    detail: `epoch ${oldEpochNo}->${result.epoch.epochNo} archived=${archived.length} retained=${result.retainedMessages.length} tokens=${state.tokenCount}->${result.epoch.newTokens ?? 0}`,
-    outcome: 'compacted',
-  });
-  host.emitEvent('context.compacted', {
-    nodeId: node.id,
-    contextKey: ctx.contextKey,
-    fromEpoch: oldEpochNo,
-    toEpoch: result.epoch.epochNo,
-    archivedCoversSeq: result.archivedCoversSeq,
-    summaryMessageId: result.summaryMessageId,
-    oldRolePrefixFp: result.archivedEpoch.oldRolePrefixFp,
-    newRolePrefixFp: result.archivedEpoch.newRolePrefixFp,
-    oldRequestPrefixFp: result.archivedEpoch.oldRequestPrefixFp,
-    newRequestPrefixFp: result.archivedEpoch.newRequestPrefixFp,
-    oldRolePrefixFingerprint: result.archivedEpoch.oldRolePrefixFp,
-    newRolePrefixFingerprint: result.archivedEpoch.newRolePrefixFp,
-    oldRequestPrefixFingerprint: result.archivedEpoch.oldRequestPrefixFp,
-    newRequestPrefixFingerprint: result.archivedEpoch.newRequestPrefixFp,
-    oldTokens: result.archivedEpoch.oldTokens,
-    newTokens: result.epoch.newTokens,
-  });
-  host.emitEvent('context.epoch_started', {
-    nodeId: node.id,
-    contextKey: ctx.contextKey,
-    epochNo: result.epoch.epochNo,
-    reason: 'compaction',
-    binding: result.epoch.binding,
-    rolePrefixFingerprint: ctx.rolePrefixFingerprint,
-    requestPrefixFingerprint: result.epoch.newRequestPrefixFp,
-    tokenCount: result.epoch.newTokens,
-  });
-  return result;
-}
 
 function mapErrorOutcome(error: NodeExecutionError, willRetry: boolean): WorkLogOutcome {
   if (willRetry) return 'abandoned';
@@ -1084,6 +598,7 @@ async function runNodeWithAttempts(
       attemptNo,
       startedAtMs,
       stepSeq: 0,
+      externalSideEffectExecuted: false,
       usageEntries: [],
       toolEvents: [],
       decisions: [],
@@ -1148,6 +663,11 @@ async function runNodeWithAttempts(
       // WorkLog is written before marking the attempt completed so a crash in
       // between cannot leave a completed attempt without its record.
       upsertAttemptWorkLog(host, node, recordCtx, effectiveOutcome);
+      host.testHooks?.afterAttemptWorkLog?.({
+        nodeId: node.id,
+        attemptKey: ctx.attemptKey,
+        outcome: effectiveOutcome,
+      });
       host.attempts.completeAttempt(host.runId, attemptKey, delta);
       host.emitEvent('node.completed', {
         nodeId: node.id,
@@ -1197,10 +717,26 @@ async function runNodeWithAttempts(
       if (host.signal.aborted && !(host.signal.reason instanceof BudgetExhaustedError) && nodeError.category === 'fatal') {
         nodeError = new CancelledError('运行已取消');
       }
-      const willRetry =
+      let willRetry =
         nodeError.category !== 'budget' &&
         nodeError.category !== 'cancelled' &&
         shouldRetryAttempt(policy, nodeError.category, attemptNo);
+      if (
+        willRetry &&
+        ctx.externalSideEffectExecuted &&
+        nodeError.category !== 'budget' &&
+        nodeError.category !== 'cancelled'
+      ) {
+        // Re-running a node that already executed an external side-effect tool
+        // (e.g. run_command) could duplicate side effects; fail instead of retrying.
+        willRetry = false;
+        ctx.decisions.push({
+          kind: 'retry.blocked',
+          detail: 'external_side_effect',
+          outcome: 'failed',
+          reason: nodeError.code,
+        });
+      }
       if (nodeError.category === 'budget') {
         host.onBudgetExhausted(nodeError as BudgetExhaustedError);
       }
@@ -1268,297 +804,17 @@ async function runNodeWithAttempts(
 }
 
 // ---------------------------------------------------------------------------
-// Message persistence (append-only context, Design §8.2)
+// Version, state & staging helpers
 // ---------------------------------------------------------------------------
-
-function decodeMessageRow(row: NodeMessageRow): ChatMessage {
-  return decodeStoredMessage(row) as ChatMessage;
-}
-
-/** Logical prompt history: committed rows of previous attempts in the epoch. */
-function readAttemptHistory(
-  host: NodeRuntimeHost,
-  contextKey: string,
-  epochNo: number,
-  attemptKey: string,
-): ChatMessage[] {
-  return host.contextStore
-    .getPromptMessages(contextKey, epochNo)
-    .filter((row) => row.attemptKey !== attemptKey)
-    .map(decodeMessageRow);
-}
-
-/** Appends one message row for the current attempt (inside caller's transaction). */
-function appendAttemptMessageRow(
-  host: NodeRuntimeHost,
-  ctx: NodeAttemptContext,
-  message: ChatMessage,
-  status: 'committed' | 'abandoned' = 'committed',
-): NodeMessageRow {
-  return host.contextStore.appendMessage({
-    contextKey: ctx.contextKey,
-    epochNo: ctx.epochNo,
-    executionKey: ctx.executionKey,
-    attemptKey: ctx.attemptKey,
-    attempt: ctx.attemptNo,
-    role: message.role,
-    contentRef: encodeStoredMessage(message),
-    status,
-  });
-}
-
-/**
- * Persists the per-attempt dynamic tail blocks (status / memory / task) once.
- * A crash-resumed attempt reuses its persisted tail so replay fingerprints stay
- * identical even when volatile status fields (e.g. spent budget) changed.
- */
-function prepareAttemptTailMessages(
-  host: NodeRuntimeHost,
-  ctx: NodeAttemptContext,
-  tailMessages: readonly ChatMessage[],
-): ChatMessage[] {
-  // Scan epochs in order so a crash-resumed attempt after compaction still
-  // recovers the complete original tail (archived rows remain readable).
-  const epochs = host.contextStore.listEpochs(ctx.contextKey);
-  for (const epoch of epochs) {
-    const rows = host.contextStore
-      .listMessages(ctx.contextKey, epoch.epochNo, { attemptKey: ctx.attemptKey })
-      .filter((row) => row.status === 'committed');
-    if (rows.length === 0) continue;
-    const persistedTail: ChatMessage[] = [];
-    for (const row of rows) {
-      const decoded = decodeMessageRow(row);
-      if (decoded.role === 'system') continue; // compaction summary row
-      if (decoded.role !== 'user') break;
-      persistedTail.push(decoded);
-    }
-    if (persistedTail.length > 0) return persistedTail;
-  }
-  host.owner.transaction(() => {
-    for (const message of tailMessages) appendAttemptMessageRow(host, ctx, message);
-    refreshContextProgress(host, ctx);
-  });
-  return [...tailMessages];
-}
-
-/** Appends a tool result message row if the call id is not already persisted. */
-function appendToolMessageIfMissing(
-  host: NodeRuntimeHost,
-  ctx: NodeAttemptContext,
-  message: ChatMessage,
-): void {
-  const existing = host.contextStore
-    .listMessages(ctx.contextKey, ctx.epochNo, { attemptKey: ctx.attemptKey })
-    .map(decodeMessageRow)
-    .filter((row) => row.role === 'tool');
-  if (
-    message.toolCallId !== undefined &&
-    existing.some((row) => row.toolCallId === message.toolCallId)
-  ) {
-    return;
-  }
-  host.owner.transaction(() => {
-    appendAttemptMessageRow(host, ctx, message);
-    refreshContextProgress(host, ctx);
-  });
-}
-
-/**
- * Captures tool result messages produced inside TaskRuntime without going
- * through our executor wrapper (e.g. approval-denied calls) so the next
- * request and crash rebuild see the same history.
- */
-function syncToolMessagesFromRequest(
-  host: NodeRuntimeHost,
-  ctx: NodeAttemptContext,
-  messages: readonly ChatMessage[],
-  activeToolCallIds: ReadonlySet<string>,
-): void {
-  if (activeToolCallIds.size === 0) return;
-  const existing = host.contextStore
-    .listMessages(ctx.contextKey, ctx.epochNo, { attemptKey: ctx.attemptKey })
-    .map(decodeMessageRow)
-    .filter((row) => row.role === 'tool');
-  const knownCallIds = new Set(
-    existing.map((row) => row.toolCallId).filter((id): id is string => id !== undefined),
-  );
-  // Only sync tool results for calls emitted by this TaskRuntime run (e.g.
-  // approval-denied tools); historical/archived tool messages stay untouched.
-  const missing = messages.filter(
-    (message) =>
-      message.role === 'tool' &&
-      message.toolCallId !== undefined &&
-      activeToolCallIds.has(message.toolCallId) &&
-      !knownCallIds.has(message.toolCallId),
-  );
-  if (missing.length === 0) return;
-  host.owner.transaction(() => {
-    for (const message of missing) {
-      appendAttemptMessageRow(host, ctx, message);
-      if (message.toolCallId !== undefined) knownCallIds.add(message.toolCallId);
-    }
-    refreshContextProgress(host, ctx);
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Agent tool definitions & journaling wrappers
-// ---------------------------------------------------------------------------
-
-interface SelectedTool {
-  readonly definition: RegisteredToolDefinition;
-}
-
-function roleMemoryDisabled(role: RoleSpec): boolean {
-  return typeof role.memory === 'object' && role.memory.enabled === false;
-}
-
-function memoryReadAllowed(host: NodeRuntimeHost, node: NodeSpec, role: RoleSpec): boolean {
-  const nodeAllowsRead =
-    node.type === 'agent'
-      ? node.memory?.read === 'role'
-      : node.type === 'orchestrator';
-  return (
-    nodeAllowsRead &&
-    !roleMemoryDisabled(role) &&
-    host.spec.memory?.enabled !== false &&
-    host.spec.memory?.read !== 'none' &&
-    host.memoryHooks !== undefined
-  );
-}
-
-function memoryWriteAllowed(
-  host: NodeRuntimeHost,
-  node: NodeSpec,
-  role?: RoleSpec,
-): boolean {
-  if (role !== undefined && roleMemoryDisabled(role)) return false;
-  const nodeAllowsWrite =
-    node.type === 'agent' &&
-    node.memory?.write !== 'none' &&
-    (node.memory?.write === 'role' || node.config?.memoryWrite === true);
-  return (
-    nodeAllowsWrite &&
-    host.spec.memory?.enabled !== false &&
-    host.spec.memory?.write !== 'none' &&
-    host.memoryHooks !== undefined
-  );
-}
-
-/**
- * Resolves the role memory scope fields passed to MemoryNodeHooks. Role spec
- * `memory.scope` wins when configured; without a project binding the runtime
- * falls back to the available scope identifier.
- */
-function resolveHookMemoryScope(
-  host: NodeRuntimeHost,
-  role: RoleSpec,
-): { readonly sessionId?: string; readonly projectId?: string } | undefined {
-  if (roleMemoryDisabled(role)) return undefined;
-  const configured = typeof role.memory === 'object' ? role.memory.scope : undefined;
-  if (configured === 'project') {
-    if (host.projectId !== undefined) return { projectId: host.projectId };
-    if (host.sessionId !== undefined) return { sessionId: host.sessionId };
-    return undefined;
-  }
-  if (configured === 'session') {
-    if (host.sessionId !== undefined) {
-      return {
-        sessionId: host.sessionId,
-        ...(host.projectId !== undefined ? { projectId: host.projectId } : {}),
-      };
-    }
-    if (host.projectId !== undefined) return { projectId: host.projectId };
-    return undefined;
-  }
-  if (host.sessionId !== undefined) {
-    return {
-      sessionId: host.sessionId,
-      ...(host.projectId !== undefined ? { projectId: host.projectId } : {}),
-    };
-  }
-  if (host.projectId !== undefined) return { projectId: host.projectId };
-  return undefined;
-}
-
-/** Lists memory tools that would be exposed but are suppressed by missing scope. */
-function suppressedMemoryTools(
-  host: NodeRuntimeHost,
-  node: NodeSpec,
-  role: RoleSpec,
-): string[] {
-  if (node.type !== 'agent' || host.memoryHooks === undefined) return [];
-  if (resolveHookMemoryScope(host, role) !== undefined) return [];
-  const roleTools = new Set(roleAllowedTools(role));
-  const allow = node.tools?.allow;
-  const deny = new Set(node.tools?.deny ?? []);
-  const suppressed: string[] = [];
-  for (const name of MEMORY_TOOL_NAMES) {
-    if (!roleTools.has(name)) continue;
-    if (allow !== undefined && !allow.includes(name)) continue;
-    if (deny.has(name)) continue;
-    if (name === 'memory_search' && (!roleMayUseMemoryTool(role.id, 'memory_search') || !memoryReadAllowed(host, node, role))) continue;
-    if (name === 'remember' && (!roleMayUseMemoryTool(role.id, 'remember') || !memoryWriteAllowed(host, node, role))) continue;
-    suppressed.push(name);
-  }
-  return suppressed;
-}
-
-function selectAgentTools(
-  host: NodeRuntimeHost,
-  node: NodeSpec,
-  role: RoleSpec,
-): SelectedTool[] {
-  if (node.type === 'orchestrator') return [];
-  if (node.type !== 'agent') return [];
-  const roleTools = new Set(roleAllowedTools(role));
-  const allow = node.tools?.allow;
-  const deny = new Set(node.tools?.deny ?? []);
-  const selected: SelectedTool[] = [];
-  for (const name of roleTools) {
-    if (allow !== undefined && !allow.includes(name)) continue;
-    if (deny.has(name)) continue;
-    if (name === EXEC_TOOL_NAME && host.disableExec === true) continue;
-    const definition = BUILTIN_TOOL_REGISTRY.get(name);
-    if (definition === undefined) continue;
-    if ((MEMORY_TOOL_NAMES as readonly string[]).includes(name)) {
-      if (host.memoryHooks === undefined) continue;
-      // Without a session/project scope the tool would always fail; do not expose it.
-      if (resolveHookMemoryScope(host, role) === undefined) continue;
-      if (name === 'memory_search') {
-        if (!roleMayUseMemoryTool(role.id, 'memory_search')) continue;
-        if (!memoryReadAllowed(host, node, role)) continue;
-      }
-      if (name === 'remember') {
-        if (!roleMayUseMemoryTool(role.id, 'remember')) continue;
-        if (!memoryWriteAllowed(host, node, role)) continue;
-      }
-    }
-    selected.push({ definition });
-  }
-  return selected.sort((a, b) => (a.definition.name < b.definition.name ? -1 : 1));
-}
-
-function toolSchemaHashOf(tools: readonly SelectedTool[]): string {
-  return computeToolSchemaHash(
-    tools.map((tool) => ({
-      name: tool.definition.name,
-      description: tool.definition.description,
-      parameters: toJsonSchema(tool.definition.params),
-    })),
-  );
-}
-
-function toJsonSchema(schema: z.ZodType<Record<string, unknown>>): Record<string, unknown> {
-  const json = z.toJSONSchema(schema, { unrepresentable: 'any' }) as Record<string, unknown>;
-  const { $schema: _schema, ...rest } = json;
-  void _schema;
-  return rest;
-}
 
 function truncateText(text: string, max = 20000): string {
   return text.length <= max ? text : `${text.slice(0, max)}\n...(已截断)`;
 }
+
+const READ_FILE_MAX_CHARS = 20_000;
+// UTF-8 uses at most 4 bytes per code point; +4 guarantees more than 20k chars
+// so truncateText always sees and reports the cut.
+const READ_FILE_MAX_BYTES = READ_FILE_MAX_CHARS * 4 + 4;
 
 function resolveBaseVersion(host: NodeRuntimeHost, node: NodeSpec, state: WorkflowState): string | undefined {
   if (node.type === 'agent' && node.config?.baseVersion !== undefined) {
@@ -1613,61 +869,42 @@ function verifyBaseVersionStateRef(
   }
   for (const key of keys) {
     const value = state[key];
-    if (
-      isRecord(value) &&
-      value.kind === 'version' &&
-      value.ref === baseVersion &&
-      typeof value.sha256 === 'string'
-    ) {
-      const row = host.versions.getVersionRow(baseVersion);
-      const fingerprint =
-        row?.fingerprint ?? host.versions.readVersion(baseVersion)?.manifest.fingerprint;
-      if (fingerprint !== undefined && value.sha256 !== fingerprint) {
+    if (!isRecord(value) || value.kind !== 'version' || value.ref !== baseVersion) continue;
+    let row: ReturnType<VersionStore['getVersionRow']>;
+    let disk: ReturnType<VersionStore['readVersion']>;
+    try {
+      row = host.versions.getVersionRow(baseVersion);
+      disk = host.versions.readVersion(baseVersion);
+    } catch (error) {
+      throw new ContractError(
+        `state.${key} 引用的版本 ${baseVersion} 校验失败：${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    const fingerprint = row?.fingerprint ?? disk?.manifest.fingerprint;
+    if (fingerprint === undefined) continue;
+    if (typeof value.sha256 === 'string' && value.sha256.length > 0) {
+      if (value.sha256 !== fingerprint) {
         throw new ContractError(
           `state.${key} 引用的版本 ${baseVersion} sha256 与磁盘 manifest 不一致（${value.sha256} != ${fingerprint}）`,
         );
       }
-      return;
+    } else {
+      // Without a state-provided sha256, still verify the version's DB row
+      // fingerprint matches the on-disk manifest (no silent skip).
+      if (row !== undefined && disk === undefined) {
+        throw new ContractError(
+          `state.${key} 引用的版本 ${baseVersion} 在磁盘缺少版本目录（索引指纹 ${row.fingerprint}）`,
+        );
+      }
+      if (row !== undefined && disk !== undefined && row.fingerprint !== disk.manifest.fingerprint) {
+        throw new ContractError(
+          `state.${key} 引用的版本 ${baseVersion} 索引指纹与磁盘 manifest 不一致（${row.fingerprint} != ${disk.manifest.fingerprint}）`,
+        );
+      }
     }
   }
-}
-
-function versionArtifactRef(host: NodeRuntimeHost, versionName: string): ArtifactRef {
-  const row = host.versions.getVersionRow(versionName);
-  if (row !== undefined) {
-    return { kind: 'version', ref: row.versionName, sha256: row.fingerprint };
-  }
-  const fromDisk = host.versions.readVersion(versionName);
-  if (fromDisk !== undefined) {
-    return { kind: 'version', ref: versionName, sha256: fromDisk.manifest.fingerprint };
-  }
-  throw new ContractError(`版本 "${versionName}" 不存在`);
-}
-
-/**
- * True only when the node actually received inline code/file content: a
- * fenced code block inside an input string, or a non-empty code/file content
- * key (refs and plain requirement text are not inspection evidence).
- */
-function isInlineCodeValue(key: string, value: unknown): boolean {
-  const keyLooksLikeContent = /(^|_)(code|file|content|source|snippet|patch)(_|$)/i.test(key);
-  if (typeof value === 'string') {
-    const text = value.trim();
-    if (text.length === 0) return false;
-    if (text.includes('```')) return true;
-    return keyLooksLikeContent;
-  }
-  if (Array.isArray(value)) {
-    return value.some(
-      (entry) => typeof entry === 'string' && entry.trim().length > 0 && (entry.includes('```') || keyLooksLikeContent),
-    );
-  }
-  return false;
-}
-
-function hasInlineInput(node: NodeSpec, state: WorkflowState): boolean {
-  const inputs = 'inputs' in node && node.inputs !== undefined ? node.inputs : [];
-  return inputs.some((key) => isInlineCodeValue(key, state[key]));
 }
 
 /**
@@ -1774,90 +1011,224 @@ function subworkflowChildRunId(
   return `r-${date}-${suffix}`;
 }
 
-function outputFeedsFindingMerge(spec: WorkflowSpec, node: NodeSpec): boolean {
-  const outputs = 'outputs' in node && node.outputs !== undefined ? node.outputs : [];
-  if (outputs.length === 0) return false;
-  return spec.nodes.some(
-    (candidate) =>
-      candidate.type === 'merge' &&
-      candidate.strategy === 'findings' &&
-      candidate.inputs.some((input) => outputs.includes(input)),
-  );
+function hashTextContent(content: string | undefined): string | null {
+  return content === undefined ? null : sha256Buffer(Buffer.from(content, 'utf8'));
 }
 
-function findFindingsInput(
-  node: NodeSpec,
-  state: WorkflowState,
-): FindingsState | undefined {
-  // Only declared node inputs are considered; never guess by state key name.
-  const inputs = 'inputs' in node && node.inputs !== undefined ? node.inputs : [];
-  for (const key of inputs) {
-    if (isFindingsState(state[key])) return state[key] as FindingsState;
+function planStagingToolReplay(
+  workspace: AttemptWorkspace,
+  toolName: string,
+  args: Record<string, unknown>,
+): readonly StagingFileHashPlan[] | undefined {
+  try {
+    if (toolName === 'edit_file') {
+      const filePath = String(args.path);
+      const current = workspace.read(filePath);
+      const oldText = String(args.oldText);
+      const newText = String(args.newText);
+      if (!current.includes(oldText)) return undefined;
+      const next =
+        args.replaceAll === true
+          ? current.split(oldText).join(newText)
+          : current.replace(oldText, () => newText);
+      return [
+        {
+          path: filePath,
+          beforeHash: hashTextContent(current),
+          afterHash: hashTextContent(next)!,
+        },
+      ];
+    }
+    if (toolName === 'apply_patch') {
+      return workspace.planPatch(String(args.patch));
+    }
+  } catch {
+    // Planning is best-effort: the real execution still reports the failure.
+    return undefined;
   }
   return undefined;
 }
 
-function stateTypeOf(host: NodeRuntimeHost, key: string): StateValueType | undefined {
-  return resolveStateDeclarations(host.spec).get(key)?.type;
-}
-
-function assignAgentOutputs(
-  host: NodeRuntimeHost,
-  node: NodeSpec,
-  values: {
-    readonly findings?: FindingsState;
-    readonly fixes?: FixesState;
-    readonly ref?: ArtifactRef;
-    readonly codeResult?: CodeResult;
-    readonly raw?: unknown;
-    readonly text?: string;
-  },
-): Record<string, unknown> {
-  const outputs = 'outputs' in node && node.outputs !== undefined ? node.outputs : [];
-  const delta: Record<string, unknown> = {};
-  for (const output of outputs) {
-    const type = stateTypeOf(host, output);
-    if (values.ref !== undefined && (type === 'ref' || output.startsWith('code_'))) {
-      delta[output] = values.ref;
-    } else if (values.fixes !== undefined && (type === 'fixes' || /fix/i.test(output))) {
-      delta[output] = values.fixes;
-    } else if (values.findings !== undefined && (type === 'findings' || /review|finding/i.test(output))) {
-      delta[output] = values.findings;
-    } else if (values.codeResult !== undefined && /code/i.test(output) && type !== 'ref') {
-      delta[output] = values.codeResult;
-    } else if (values.raw !== undefined) {
-      if (type === 'string') {
-        delta[output] = typeof values.raw === 'string' ? values.raw : JSON.stringify(values.raw);
-      } else {
-        delta[output] = values.raw;
-      }
-    } else if (values.findings !== undefined) {
-      delta[output] = values.findings;
-    } else if (values.fixes !== undefined) {
-      delta[output] = values.fixes;
-    } else if (values.ref !== undefined) {
-      delta[output] = values.ref;
-    } else if (values.text !== undefined) {
-      delta[output] = values.text;
+function extractStagingReplayFiles(intent: unknown): readonly StagingFileHashPlan[] | undefined {
+  if (!isRecord(intent)) return undefined;
+  const raw = intent.stagingFiles;
+  if (!Array.isArray(raw)) return undefined;
+  const plans: StagingFileHashPlan[] = [];
+  for (const entry of raw) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.path !== 'string' ||
+      typeof entry.afterHash !== 'string' ||
+      !(entry.beforeHash === null || typeof entry.beforeHash === 'string')
+    ) {
+      return undefined;
     }
+    plans.push({
+      path: entry.path,
+      beforeHash: entry.beforeHash as string | null,
+      afterHash: entry.afterHash,
+    });
   }
-  return delta;
+  return plans;
 }
 
-function executeStagingTool(
+function resolveCommandCwd(stagingDir: string, rawCwd: unknown): string {
+  const root = path.resolve(stagingDir);
+  if (rawCwd === undefined) return root;
+  const text = String(rawCwd);
+  if (text.trim().length === 0) throw new Error('run_command: cwd 不能为空');
+  if (
+    path.isAbsolute(text) ||
+    /^[A-Za-z]:/.test(text) ||
+    text.startsWith('/') ||
+    text.startsWith('\\')
+  ) {
+    throw new Error('run_command: cwd 必须是 staging 工作根内的相对路径');
+  }
+  const resolved = path.resolve(root, text);
+  const relative = path.relative(root, resolved);
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw new Error('run_command: cwd 越出 staging 工作根');
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(resolved);
+  } catch {
+    throw new Error(`run_command: cwd 目录不存在：${text}`);
+  }
+  if (!stat.isDirectory()) throw new Error(`run_command: cwd 不是目录：${text}`);
+  try {
+    const realRoot = fs.realpathSync(root);
+    const realResolved = fs.realpathSync(resolved);
+    const realRelative = path.relative(realRoot, realResolved);
+    if (realRelative.startsWith('..') || path.isAbsolute(realRelative)) {
+      throw new Error('run_command: cwd 越出 staging 工作根');
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('越出 staging')) throw error;
+  }
+  return resolved;
+}
+
+const COMMAND_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+
+function runShellCommand(
+  command: string,
+  cwd: string,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<{ readonly exitCode: number; readonly output: string; readonly timedOut: boolean }> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve({ exitCode: 130, output: '命令已取消', timedOut: false });
+      return;
+    }
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(command, {
+        shell: true,
+        cwd,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      resolve({
+        exitCode: 1,
+        output: `命令启动失败：${error instanceof Error ? error.message : String(error)}`,
+        timedOut: false,
+      });
+      return;
+    }
+    let output = '';
+    let truncated = false;
+    let timedOut = false;
+    let settled = false;
+    const append = (chunk: Buffer | string): void => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      if (output.length >= COMMAND_MAX_OUTPUT_BYTES) {
+        truncated = true;
+        return;
+      }
+      const remaining = COMMAND_MAX_OUTPUT_BYTES - output.length;
+      if (text.length > remaining) {
+        output += text.slice(0, remaining);
+        truncated = true;
+      } else {
+        output += text;
+      }
+    };
+    const finish = (exitCode: number, prefix?: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      let text = prefix !== undefined ? `${prefix}\n${output}` : output;
+      if (truncated) text = `${text}\n...(输出已截断)`;
+      resolve({ exitCode, output: text, timedOut });
+    };
+    const onAbort = (): void => {
+      try {
+        child.kill();
+      } catch {
+        // best-effort kill on abort
+      }
+      finish(130, '命令已取消');
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill();
+      } catch {
+        // best-effort kill on timeout
+      }
+      finish(124, `命令执行超时（${timeoutMs}ms）`);
+    }, timeoutMs);
+    child.stdout?.on('data', append);
+    child.stderr?.on('data', append);
+    signal.addEventListener('abort', onAbort, { once: true });
+    child.on('error', (error) => {
+      finish(1, `命令执行失败：${error.message}`);
+    });
+    child.on('close', (code) => {
+      if (timedOut) {
+        finish(124, `命令执行超时（${timeoutMs}ms）`);
+      } else if (signal.aborted) {
+        finish(130, '命令已取消');
+      } else {
+        finish(code ?? (output.length > 0 ? 1 : 0));
+      }
+    });
+  });
+}
+
+async function executeStagingTool(
   host: NodeRuntimeHost,
   toolName: string,
   args: Record<string, unknown>,
   workspace: AttemptWorkspace,
-): ToolResult {
+  replayFiles?: readonly StagingFileHashPlan[],
+  toolSignal?: AbortSignal,
+): Promise<ToolResult> {
   switch (toolName) {
     case 'read_file': {
       const filePath = String(args.path);
-      const content = workspace.read(filePath, {
-        ...(typeof args.startLine === 'number' ? { startLine: args.startLine } : {}),
-        ...(typeof args.endLine === 'number' ? { endLine: args.endLine } : {}),
-      });
-      return { ok: true, content: truncateText(content) };
+      // Bound the read before truncating so oversized staging files (e.g. from
+      // run_command) are never loaded fully into memory, including ranged reads.
+      const bounded = workspace.readLimited(filePath, READ_FILE_MAX_BYTES);
+      if (typeof args.startLine === 'number' || typeof args.endLine === 'number') {
+        const lines = bounded.text.split('\n');
+        const start = Math.max(1, typeof args.startLine === 'number' ? args.startLine : 1);
+        const end = Math.min(
+          lines.length,
+          typeof args.endLine === 'number' ? args.endLine : lines.length,
+        );
+        const selected = start > lines.length || end < start ? '' : lines.slice(start - 1, end).join('\n');
+        const suffix = bounded.truncated
+          ? `\n...(文件过大，仅读取前 ${READ_FILE_MAX_BYTES} 字节；请用 grep 或缩小行号范围)`
+          : '';
+        return { ok: true, content: truncateText(`${selected}${suffix}`) };
+      }
+      return { ok: true, content: truncateText(bounded.text) };
     }
     case 'write_file': {
       const filePath = String(args.path);
@@ -1873,27 +1244,49 @@ function executeStagingTool(
       const filePath = String(args.path);
       const oldText = String(args.oldText);
       const newText = String(args.newText);
+      const replayPlan = replayFiles?.find((plan) => plan.path === filePath);
+      let current: string | undefined;
       try {
-        workspace.edit(filePath, oldText, newText, args.replaceAll === true);
-      } catch (error) {
-        // Replay after a crash between staging write and step commit: the
-        // edit may already be applied.
-        let current: string | undefined;
-        try {
-          current = workspace.read(filePath);
-        } catch {
-          current = undefined;
-        }
-        if (
-          current !== undefined &&
-          !current.includes(oldText) &&
-          (newText.length === 0 || current.includes(newText))
-        ) {
+        current = workspace.read(filePath);
+      } catch {
+        current = undefined;
+      }
+      if (replayPlan !== undefined) {
+        const currentHash = hashTextContent(current);
+        if (currentHash === replayPlan.afterHash) {
           return {
             ok: true,
             content: `已编辑 ${filePath}（检测到已应用）`,
             metadata: { files: [{ path: filePath, kind: 'update' }] },
           };
+        }
+        if (currentHash !== replayPlan.beforeHash) {
+          throw new Error(`edit_file: 重放时文件内容与记录的修改前后哈希均不匹配（${filePath}）`);
+        }
+      }
+      try {
+        workspace.edit(filePath, oldText, newText, args.replaceAll === true);
+      } catch (error) {
+        // Legacy journal rows without recorded hashes still fall back to the
+        // conservative "old text gone, new text present" heuristic.
+        if (replayPlan === undefined) {
+          let currentAfter: string | undefined;
+          try {
+            currentAfter = workspace.read(filePath);
+          } catch {
+            currentAfter = undefined;
+          }
+          if (
+            currentAfter !== undefined &&
+            !currentAfter.includes(oldText) &&
+            (newText.length === 0 || currentAfter.includes(newText))
+          ) {
+            return {
+              ok: true,
+              content: `已编辑 ${filePath}（检测到已应用）`,
+              metadata: { files: [{ path: filePath, kind: 'update' }] },
+            };
+          }
         }
         throw error;
       }
@@ -1905,14 +1298,12 @@ function executeStagingTool(
     }
     case 'apply_patch': {
       const patchText = String(args.patch);
-      if (/^\+\+\+\s+\/dev\/null\s*$/m.test(patchText)) {
-        return {
-          ok: false,
-          content:
-            '错误：apply_patch 不允许删除文件；删除只能通过 fix_result.deleted 提案并经过独立审批',
-        };
-      }
-      const touched = workspace.applyPatch(patchText);
+      // Deletion capability is never exposed to agent patches; parsed diff
+      // sections (not header text) decide whether a patch deletes a file.
+      const touched = workspace.applyPatch(patchText, {
+        allowDeletion: false,
+        ...(replayFiles !== undefined ? { replay: replayFiles } : {}),
+      });
       return {
         ok: true,
         content: `已应用补丁：${touched.join(', ')}`,
@@ -1943,25 +1334,25 @@ function executeStagingTool(
       }
       workspace.ensure();
       const command = String(args.command);
-      const cwd = workspace.stagingDir;
-      const timeout =
+      const cwd = resolveCommandCwd(workspace.stagingDir, args.cwd);
+      const requestedTimeout =
         typeof args.timeoutMs === 'number'
           ? args.timeoutMs
           : host.defaultCommandTimeoutMs ?? 30_000;
-      const result = spawnSync(command, {
-        shell: true,
-        cwd,
-        encoding: 'utf8',
-        timeout,
-        windowsHide: true,
-        maxBuffer: 4 * 1024 * 1024,
-      });
-      const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
-      const exitCode = result.status ?? (result.error !== undefined ? 1 : 0);
+      const boundedTimeout = Number.isFinite(requestedTimeout)
+        ? Math.floor(requestedTimeout)
+        : 30_000;
+      const timeoutMs = Math.min(MAX_COMMAND_TIMEOUT_MS, Math.max(1, boundedTimeout));
+      const signals = [host.signal, ...(toolSignal !== undefined ? [toolSignal] : [])];
+      const effectiveSignal =
+        signals.length > 1 ? AbortSignal.any(signals) : (signals[0] ?? new AbortController().signal);
+      const result = await runShellCommand(command, cwd, timeoutMs, effectiveSignal);
       return {
-        ok: exitCode === 0,
-        content: truncateText(output.length > 0 ? output : `exitCode=${exitCode}`),
-        metadata: { exitCode },
+        ok: result.exitCode === 0 && !result.timedOut,
+        content: truncateText(
+          result.output.length > 0 ? result.output : `exitCode=${result.exitCode}`,
+        ),
+        metadata: { exitCode: result.exitCode },
       };
     }
     case 'memory_search': {
@@ -2010,6 +1401,7 @@ async function proposeSpecPatchTool(
             decision: provided.decision,
             ...(provided.reason !== undefined ? { reason: provided.reason } : {}),
             ...(provided.actor !== undefined ? { actor: provided.actor } : {}),
+            ...(provided.preserveRevision === true ? { preserveRevision: true } : {}),
           };
         },
         emitEvent: (type, data) => host.emitEvent(type, data),
@@ -2071,6 +1463,27 @@ async function proposeSpecPatchTool(
   }
 }
 
+function preflightStagingToolCall(
+  workspace: AttemptWorkspace,
+  toolName: string,
+  args: Record<string, unknown>,
+): string | undefined {
+  try {
+    if (toolName === 'write_file') {
+      workspace.checkWrite(String(args.path), String(args.content));
+    } else if (toolName === 'edit_file') {
+      if (String(args.oldText).length === 0) return '错误：edit_file: oldText 不能为空';
+      const bytes = Buffer.byteLength(String(args.newText), 'utf8');
+      if (bytes > workspace.store.limits.maxFileBytes) {
+        return `错误：文件大小 ${bytes} 超过单文件限额 ${workspace.store.limits.maxFileBytes}`;
+      }
+    }
+  } catch (error) {
+    return `错误：${error instanceof Error ? error.message : String(error)}`;
+  }
+  return undefined;
+}
+
 function createAttemptToolHandler(
   host: NodeRuntimeHost,
   node: NodeSpec,
@@ -2080,9 +1493,10 @@ function createAttemptToolHandler(
   role: RoleSpec,
 ): NonNullable<ToolDefinition['execute']> {
   const override = host.toolOverrides?.[definition.name];
+  const replayFilesByCallId = new Map<string, readonly StagingFileHashPlan[]>();
   const baseHandler: NonNullable<ToolDefinition['execute']> = override
     ? async (args, toolCtx) => override(args, toolCtx)
-    : async (args) => {
+    : async (args, toolCtx) => {
         if ((MEMORY_TOOL_NAMES as readonly string[]).includes(definition.name)) {
           if (host.memoryHooks === undefined) {
             return { ok: false, content: `错误：${definition.name} 需要角色记忆钩子` };
@@ -2148,7 +1562,14 @@ function createAttemptToolHandler(
           const handled = await proposeSpecPatchTool(host, node, ctx, args);
           return handled.result;
         }
-        return executeStagingTool(host, definition.name, args, workspace);
+        return executeStagingTool(
+          host,
+          definition.name,
+          args,
+          workspace,
+          replayFilesByCallId.get(toolCtx.callId),
+          toolCtx.signal,
+        );
       };
   return async (args, toolCtx) => {
     const parsedParams = definition.params.safeParse(args);
@@ -2165,6 +1586,20 @@ function createAttemptToolHandler(
       return { ok: false, content };
     }
     const validatedArgs = parsedParams.data as Record<string, unknown>;
+    // Reject over-limit staging writes before the write-ahead step intent
+    // persists the full arguments (staging content/limits check is pure).
+    if (override === undefined) {
+      const preflight = preflightStagingToolCall(workspace, definition.name, validatedArgs);
+      if (preflight !== undefined) {
+        appendToolMessageIfMissing(host, ctx, {
+          role: 'tool',
+          content: preflight,
+          toolCallId: toolCtx.callId,
+          name: definition.name,
+        });
+        return { ok: false, content: preflight };
+      }
+    }
     const stepSeq = (ctx.stepSeq += 1);
     const callId = toolCtx.callId;
     const identity = {
@@ -2177,11 +1612,17 @@ function createAttemptToolHandler(
       callId,
     };
     const requestFingerprint = sha256Canonical({ tool: definition.name, args: validatedArgs });
+    const replayPlan =
+      override === undefined
+        ? planStagingToolReplay(workspace, definition.name, validatedArgs)
+        : undefined;
     const { row, existing } = host.journal.recordIntent(identity, requestFingerprint, {
       tool: definition.name,
       args: validatedArgs,
+      ...(replayPlan !== undefined ? { stagingFiles: replayPlan } : {}),
     });
     if (row.status === 'completed') {
+      if (definition.sideEffect === 'external') ctx.externalSideEffectExecuted = true;
       if (definition.name === 'remember' && memoryWriteAllowed(host, node, role)) {
         const intent = row.intent as { readonly args?: Record<string, unknown> } | undefined;
         const candidate = intent?.args;
@@ -2271,6 +1712,15 @@ function createAttemptToolHandler(
       host.journal.markFailed(row.idempotencyKey, serializeError(error));
       throw error;
     }
+    if (definition.sideEffect === 'external') {
+      ctx.externalSideEffectExecuted = true;
+    }
+    const intentReplayFiles = existing
+      ? extractStagingReplayFiles(row.intent) ?? replayPlan
+      : replayPlan;
+    if (intentReplayFiles !== undefined) {
+      replayFilesByCallId.set(callId, intentReplayFiles);
+    }
     let result: ToolResult;
     try {
       result = await baseHandler(validatedArgs, toolCtx);
@@ -2289,6 +1739,8 @@ function createAttemptToolHandler(
         ok: false,
         content: `错误：${error instanceof Error ? error.message : String(error)}`,
       };
+    } finally {
+      replayFilesByCallId.delete(callId);
     }
     let toolBudgetError: BudgetExhaustedError | undefined;
     const toolMessage: ChatMessage = {
@@ -2358,6 +1810,22 @@ function extractCapturedPrefix(intent: unknown): CapturedPrefix | undefined {
   };
 }
 
+function extractIntentMessageCount(intent: unknown): number | undefined {
+  if (intent === null || typeof intent !== 'object') return undefined;
+  const record = intent as { messageCount?: unknown; messages?: unknown };
+  if (
+    typeof record.messageCount === 'number' &&
+    Number.isInteger(record.messageCount) &&
+    record.messageCount > 0
+  ) {
+    return record.messageCount;
+  }
+  if (Array.isArray(record.messages) && record.messages.length > 0) {
+    return record.messages.length;
+  }
+  return undefined;
+}
+
 function createJournaledChatModel(
   host: NodeRuntimeHost,
   base: ChatModelPort,
@@ -2391,6 +1859,32 @@ function createJournaledChatModel(
       stepSeq,
       callId,
     };
+    const buildPromptState = (): PromptState =>
+      promptStateFor(host, ctx.contextKey, ctx.epochNo, ctx.rolePrefixFingerprint);
+    const promptState = buildPromptState();
+    verifyPromptStateMatchesEpoch(host, ctx, promptState);
+    const effectivePrefix: CapturedPrefix = {
+      rolePrefixFingerprint: ctx.rolePrefixFingerprint,
+      requestPrefixFingerprint: promptState.requestPrefixFingerprint,
+      epochNo: ctx.epochNo,
+      tokenCount: promptState.tokenCount,
+    };
+    // On crash replay, later steps of the same attempt may already have appended
+    // rows to the epoch; reconstruct the request prefix this step originally
+    // sent (including system prompt) so legitimate replays keep the same
+    // fingerprint while drift inside that prefix still fails loudly.
+    const existingStep = host.journal.getByIdempotencyKey(stepIdempotencyKey(identity));
+    const storedMessageCount = extractIntentMessageCount(existingStep?.intent);
+    const promptRows =
+      storedMessageCount !== undefined && storedMessageCount > 0
+        ? promptState.messages.slice(0, Math.max(0, storedMessageCount - 1))
+        : promptState.messages;
+    const effectiveMessages: ChatMessage[] = [
+      { role: 'system', content: options.systemPrompt },
+      ...promptRows.map((messageRow) => decodeMessageRow(messageRow)),
+    ];
+    // Fingerprint the actually sent request (systemPrompt + tools + persisted
+    // promptState messages), not the H1 runtime's raw messages argument.
     const requestFingerprint = sha256CanonicalJson({
       systemPrompt: options.systemPrompt,
       tools: canonicalToolSchemas(
@@ -2400,21 +1894,12 @@ function createJournaledChatModel(
           parameters: tool.parameters,
         })),
       ),
-      messages: messages.map((message) => canonicalMessageRecord(message)),
+      messages: effectiveMessages.map((message) => canonicalMessageRecord(message)),
     });
-    const buildPromptState = (): PromptState =>
-      promptStateFor(host, ctx.contextKey, ctx.epochNo, ctx.rolePrefixFingerprint);
-    let promptState = buildPromptState();
-    verifyPromptStateMatchesEpoch(host, ctx, promptState);
-    const currentPrefix: CapturedPrefix = {
-      rolePrefixFingerprint: ctx.rolePrefixFingerprint,
-      requestPrefixFingerprint: promptState.requestPrefixFingerprint,
-      epochNo: ctx.epochNo,
-      tokenCount: promptState.tokenCount,
-    };
     const { row } = host.journal.recordIntent(identity, requestFingerprint, {
-      messages: messages.map((message) => canonicalMessageRecord(message)),
-      prefix: currentPrefix,
+      messages: effectiveMessages.map((message) => canonicalMessageRecord(message)),
+      messageCount: effectiveMessages.length,
+      prefix: effectivePrefix,
     });
     const recordUsage = (
       response: ChatModelResponse,
@@ -2442,7 +1927,7 @@ function createJournaledChatModel(
     if (row.status === 'completed') {
       const cached = row.result as ChatModelResponse;
       trackResponseToolCalls(cached);
-      const cachedPrefix = extractCapturedPrefix(row.intent) ?? currentPrefix;
+      const cachedPrefix = extractCapturedPrefix(row.intent) ?? effectivePrefix;
       recordUsage(cached, cachedPrefix);
       callIndex += 1;
       return cached;
@@ -2454,18 +1939,6 @@ function createJournaledChatModel(
         `LLM 步骤 ${row.idempotencyKey} 状态为 ${row.status}，不能自动重放`,
       );
     }
-    promptState = buildPromptState();
-    verifyPromptStateMatchesEpoch(host, ctx, promptState);
-    const effectivePrefix: CapturedPrefix = {
-      rolePrefixFingerprint: ctx.rolePrefixFingerprint,
-      requestPrefixFingerprint: promptState.requestPrefixFingerprint,
-      epochNo: ctx.epochNo,
-      tokenCount: promptState.tokenCount,
-    };
-    const effectiveMessages: ChatMessage[] = [
-      { role: 'system', content: options.systemPrompt },
-      ...promptState.messages.map((messageRow) => decodeMessageRow(messageRow)),
-    ];
     const estimate = Math.max(
       1,
       host.core.context.estimateTokens(
@@ -2583,8 +2056,28 @@ function createAttemptApprovalHandler(
     } else if (host.autoApproveApprovals === true) {
       answer = { decision: 'approve', reason: 'auto_approved', actor: 'policy' };
     } else {
-      try {
-        const provided = await host.approvalProvider({
+      const timeoutAnswer = (reason: unknown): { decision: 'deny'; reason: string; actor: string } => {
+        let text = 'approval_timeout';
+        if (isRecord(reason) && typeof reason.reason === 'string' && reason.reason.length > 0) {
+          text = reason.reason;
+        } else if (reason instanceof Error && reason.message.length > 0) {
+          text = reason.message;
+        } else if (typeof reason === 'string' && reason.length > 0) {
+          text = reason;
+        }
+        return { decision: 'deny', reason: text, actor: 'system' };
+      };
+      const fromProvided = (provided: {
+        readonly decision: 'approve' | 'deny';
+        readonly reason?: string;
+        readonly actor?: string;
+      }): { decision: 'approve' | 'deny'; reason?: string; actor?: string } => ({
+        decision: provided.decision,
+        ...(provided.reason !== undefined ? { reason: provided.reason } : {}),
+        ...(provided.actor !== undefined ? { actor: provided.actor } : {}),
+      });
+      const providerPromise = Promise.resolve().then(() =>
+        host.approvalProvider({
           kind: 'tool',
           approvalId: approval.id,
           runId: host.runId,
@@ -2592,18 +2085,51 @@ function createAttemptApprovalHandler(
           prompt: `是否允许工具 ${request.tool}？`,
           payload: request,
           reason: request.purpose,
+        }),
+      );
+      const signal = request.signal;
+      if (signal !== undefined && signal.aborted) {
+        answer = timeoutAnswer(signal.reason);
+      } else if (signal !== undefined) {
+        let onAbort: (() => void) | undefined;
+        const abortPromise = new Promise<{ readonly kind: 'abort' }>((resolve) => {
+          onAbort = () => resolve({ kind: 'abort' });
+          signal.addEventListener('abort', onAbort, { once: true });
         });
-        answer = {
-          decision: provided.decision,
-          ...(provided.reason !== undefined ? { reason: provided.reason } : {}),
-          ...(provided.actor !== undefined ? { actor: provided.actor } : {}),
-        };
-      } catch (error) {
-        answer = {
-          decision: 'deny',
-          reason: `approval_error: ${error instanceof Error ? error.message : String(error)}`,
-          actor: 'system',
-        };
+        try {
+          const raced = await Promise.race([
+            providerPromise.then(
+              (value) => ({ kind: 'value' as const, value }),
+              (error: unknown) => ({ kind: 'error' as const, error }),
+            ),
+            abortPromise,
+          ]);
+          if (raced.kind === 'abort') {
+            answer = timeoutAnswer(signal.reason);
+          } else if (raced.kind === 'error') {
+            answer = {
+              decision: 'deny',
+              reason: `approval_error: ${
+                raced.error instanceof Error ? raced.error.message : String(raced.error)
+              }`,
+              actor: 'system',
+            };
+          } else {
+            answer = fromProvided(raced.value);
+          }
+        } finally {
+          if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
+        }
+      } else {
+        try {
+          answer = fromProvided(await providerPromise);
+        } catch (error) {
+          answer = {
+            decision: 'deny',
+            reason: `approval_error: ${error instanceof Error ? error.message : String(error)}`,
+            actor: 'system',
+          };
+        }
       }
     }
     const decided = host.approvals.decide(approval.id, answer);
@@ -2629,890 +2155,8 @@ function createAttemptApprovalHandler(
 }
 
 // ---------------------------------------------------------------------------
-// Agent / orchestrator contract handling
-// ---------------------------------------------------------------------------
-
-function parseReviewContract(
-  host: NodeRuntimeHost,
-  node: NodeSpec,
-  state: WorkflowState,
-  ctx: NodeAttemptContext,
-  toolEvents: readonly ToolEvent[],
-  text: string,
-  baseVersion: string | undefined,
-): Record<string, unknown> {
-  const fence = extractJsonFence(text);
-  if (!fence.ok) throw new ContractError(fence.error ?? 'review_result 解析失败');
-  const validation = validateReviewResult(fence.value, {
-    ...(typeof state.fixRounds === 'number' ? { expectedIteration: state.fixRounds } : {}),
-    ...(baseVersion !== undefined ? { expectedCodeVersion: baseVersion } : {}),
-  });
-  if (!validation.ok || validation.value === undefined) {
-    throw new ContractError(`review_result 契约校验失败：${validation.errors.join('; ')}`);
-  }
-  for (const warning of validation.warnings) {
-    ctx.decisions.push({ kind: 'contract.warning', detail: warning });
-  }
-  const evidenceError = checkReviewEvidence(validation.value, {
-    successfulToolEvents: toolEvents.filter((event) => event.status === 'ok').length,
-    inlineInputsDelivered: hasInlineInput(node, state),
-  });
-  if (evidenceError !== undefined) throw new ContractError(evidenceError);
-  const delta = assignAgentOutputs(host, node, { findings: validation.value });
-  if (!outputFeedsFindingMerge(host.spec, node)) {
-    delta.blockingCount = computeBlockingCount(
-      validation.value.findings,
-      state.severeOnly === true,
-    );
-  }
-  ctx.decisions.push({
-    kind: 'review.result',
-    detail: `findings=${validation.value.findings.length}`,
-    outcome: 'validated',
-  });
-  return delta;
-}
-
-function appendSkipNote(item: FixItem, path: string, reason: string): FixItem {
-  const addition = `删除未获批准（${path}）：${reason}`;
-  return {
-    finding_id: item.finding_id,
-    status: 'skipped',
-    note: item.note.trim().length > 0 ? `${item.note}；${addition}` : addition,
-  };
-}
-
-async function parseFixContract(
-  host: NodeRuntimeHost,
-  node: NodeSpec,
-  state: WorkflowState,
-  ctx: NodeAttemptContext,
-  text: string,
-  workspace: AttemptWorkspace,
-  baseVersion: string | undefined,
-): Promise<Record<string, unknown>> {
-  const fence = extractJsonFence(text);
-  if (!fence.ok) throw new ContractError(fence.error ?? 'fix_result 解析失败');
-  const findingsState = findFindingsInput(node, state);
-  const allFindings = findingsState?.findings ?? [];
-  const allIds = allFindings
-    .map((finding) => finding.id)
-    .filter((id): id is string => id !== undefined);
-  // up-to only requires blocking findings (severe+general, or severe only);
-  // exact/polish rounds cover every finding from the latest review.
-  const severeOnly = state.severeOnly === true;
-  const blockingIds = allFindings
-    .filter((finding) =>
-      severeOnly ? finding.severity === '严重' : finding.severity !== '建议',
-    )
-    .map((finding) => finding.id)
-    .filter((id): id is string => id !== undefined);
-  const requiredIds = state.roundsMode === 'exact' ? allIds : blockingIds;
-  const validation = validateFixResult(fence.value, {
-    requiredFindingIds: requiredIds,
-    allowedFindingIds: allIds,
-  });
-  if (!validation.ok || validation.value === undefined) {
-    throw new ContractError(`fix_result 契约校验失败：${validation.errors.join('; ')}`);
-  }
-  for (const warning of validation.warnings) {
-    ctx.decisions.push({ kind: 'contract.warning', detail: warning });
-  }
-  let fixes: FixItem[] = validation.value.fixes.map((item) => ({ ...item }));
-  const approvedDeletions: Array<{ readonly approvalId: string; readonly path: string }> = [];
-  const approvedPaths: string[] = [];
-  const deniedProposals: Array<{
-    readonly path: string;
-    readonly reason: string;
-    readonly findingId?: string;
-  }> = [];
-
-  for (const proposal of validation.value.deleted) {
-    let normalizedPath: string;
-    try {
-      normalizedPath = normalizeVersionPath(proposal.path);
-    } catch (error) {
-      throw new ContractError(`删除提案路径非法：${error instanceof Error ? error.message : String(error)}`);
-    }
-    const existingPending = host.deletionApprovals
-      .listByRun(host.runId)
-      .find(
-        (row) =>
-          row.nodeId === node.id &&
-          row.path === normalizedPath &&
-          row.attemptKey === ctx.attemptKey &&
-          (row.status === 'pending' || row.status === 'approved' || row.status === 'denied'),
-      );
-    let sha256: string;
-    let size: number;
-    if (existingPending !== undefined) {
-      sha256 = existingPending.sha256;
-      size = existingPending.size;
-    } else {
-      let content: string | undefined;
-      try {
-        content = workspace.read(normalizedPath);
-      } catch {
-        content = undefined;
-      }
-      if (content === undefined) {
-        throw new ContractError(`删除提案文件不存在：${normalizedPath}`);
-      }
-      const buffer = Buffer.from(content, 'utf8');
-      sha256 = sha256Buffer(buffer);
-      size = buffer.length;
-    }
-    const defaultItem = fixes.find((item) => item.note.includes(normalizedPath));
-    const reason =
-      proposal.reason.trim().length > 0
-        ? proposal.reason
-        : defaultItem?.note.trim().length
-          ? defaultItem.note
-          : `fix_result 提议删除 ${normalizedPath}`;
-    let approval =
-      existingPending ??
-      host.deletionApprovals.propose({
-        runId: host.runId,
-        nodeId: node.id,
-        path: normalizedPath,
-        sha256,
-        size,
-        reason,
-        ...(proposal.findingId !== undefined ? { findingId: proposal.findingId } : {}),
-        executionKey: ctx.executionKey,
-        attemptKey: ctx.attemptKey,
-      });
-    if (!ctx.approvalIds.includes(approval.id)) ctx.approvalIds.push(approval.id);
-    if (approval.status === 'pending') {
-      host.emitEvent('approval.requested', {
-        approvalId: approval.id,
-        kind: 'deletion',
-        nodeId: node.id,
-        path: normalizedPath,
-        sha256,
-        size,
-        reason,
-      });
-      let answer: { decision: 'approve' | 'deny'; reason?: string; actor?: string };
-      if (host.interactionMode === 'non_interactive') {
-        answer = { decision: 'deny', reason: 'non_interactive', actor: 'system' };
-      } else if (host.autoApproveApprovals === true) {
-        answer = { decision: 'approve', reason: 'auto_approved', actor: 'policy' };
-      } else {
-        try {
-          const provided = await host.approvalProvider({
-            kind: 'deletion',
-            approvalId: approval.id,
-            runId: host.runId,
-            nodeId: node.id,
-            prompt: `批准删除 ${normalizedPath}？`,
-            path: normalizedPath,
-            sha256,
-            size,
-            reason,
-            payload: { path: normalizedPath, sha256, size, reason, findingId: proposal.findingId },
-          });
-          answer = {
-            decision: provided.decision,
-            ...(provided.reason !== undefined ? { reason: provided.reason } : {}),
-            ...(provided.actor !== undefined ? { actor: provided.actor } : {}),
-          };
-        } catch (error) {
-          answer = {
-            decision: 'deny',
-            reason: `approval_error: ${error instanceof Error ? error.message : String(error)}`,
-            actor: 'system',
-          };
-        }
-      }
-      const decided = host.deletionApprovals.decide(approval.id, answer);
-      approval = decided.row;
-      host.emitEvent('approval.resolved', {
-        approvalId: approval.id,
-        kind: 'deletion',
-        decision: approval.decision?.decision ?? answer.decision,
-        ...(approval.decision?.reason !== undefined ? { reason: approval.decision.reason } : {}),
-      });
-    }
-    ctx.decisions.push({
-      kind: 'deletion',
-      detail: `${normalizedPath} (${sha256}, ${size} bytes)`,
-      outcome: approval.status === 'approved' ? 'approved' : 'denied',
-      reason: approval.decision?.reason ?? approval.reason,
-    });
-    if (approval.status === 'approved') {
-      const alreadyDeleted = workspace.deletedPaths().includes(normalizedPath);
-      if (!alreadyDeleted) {
-        let currentContent: string;
-        try {
-          currentContent = workspace.read(normalizedPath);
-        } catch {
-          throw new ContractError(`删除审批目标文件不存在：${normalizedPath}`);
-        }
-        const currentBuffer = Buffer.from(currentContent, 'utf8');
-        if (
-          sha256Buffer(currentBuffer) !== approval.sha256 ||
-          currentBuffer.length !== approval.size
-        ) {
-          throw new ContractError(
-            `删除审批哈希不匹配：${normalizedPath}（当前 ${sha256Buffer(currentBuffer)}/${currentBuffer.length}，审批 ${approval.sha256}/${approval.size}）`,
-          );
-        }
-      }
-      workspace.delete(normalizedPath);
-      approvedPaths.push(normalizedPath);
-      approvedDeletions.push({ approvalId: approval.id, path: normalizedPath });
-    } else {
-      deniedProposals.push({
-        path: normalizedPath,
-        reason: approval.decision?.reason ?? approval.reason,
-        ...(proposal.findingId !== undefined
-          ? { findingId: proposal.findingId }
-          : approval.findingId !== undefined
-            ? { findingId: approval.findingId }
-            : {}),
-      });
-    }
-  }
-
-  for (const denied of deniedProposals) {
-    let targetIndex = -1;
-    if (denied.findingId !== undefined) {
-      targetIndex = fixes.findIndex((item) => item.finding_id === denied.findingId);
-    }
-    if (targetIndex === -1) {
-      targetIndex = fixes.findIndex((item) => item.note.includes(denied.path));
-    }
-    if (targetIndex === -1 && fixes.length === 1) targetIndex = 0;
-    if (targetIndex >= 0) {
-      fixes = fixes.map((item, index) =>
-        index === targetIndex ? appendSkipNote(item, denied.path, denied.reason) : item,
-      );
-    }
-  }
-
-  const commitKey = `${ctx.attemptKey}:commit`;
-  const existingVersion = host.versions.findVersionByCommitKey(commitKey);
-  if (existingVersion !== undefined) {
-    for (const approved of approvedDeletions) {
-      host.deletionApprovals.markApplied(approved.approvalId, existingVersion.versionName);
-    }
-    const fixesState: FixesState = {
-      fixes,
-      ...(approvedPaths.length > 0 ? { deleted: [...approvedPaths].sort() } : {}),
-    };
-    const ref: ArtifactRef = {
-      kind: 'version',
-      ref: existingVersion.versionName,
-      sha256: existingVersion.fingerprint,
-    };
-    ctx.outputRefs.push({ kind: 'version', ref: ref.ref, sha256: ref.sha256 ?? existingVersion.fingerprint });
-    ctx.decisions.push({
-      kind: 'version.commit',
-      detail: `${existingVersion.versionName} fingerprint=${existingVersion.fingerprint}`,
-      outcome: 'reused',
-    });
-    workspace.discard();
-    const delta = assignAgentOutputs(host, node, { fixes: fixesState, ref });
-    delta.fixRounds = Number(state.fixRounds ?? 0) + 1;
-    return delta;
-  }
-  let preValidation: ReturnType<AttemptWorkspace['validation']>;
-  try {
-    preValidation = workspace.validation();
-  } catch (error) {
-    if (error instanceof StagingError) throw new ContractError(`staging 校验失败：${error.message}`);
-    throw error;
-  }
-  const changed = [...new Set([...preValidation.changedPaths, ...preValidation.deletedPaths])].sort();
-  const diskClaimError = checkFixDiskClaims(fixes, changed);
-  if (diskClaimError !== undefined) throw new ContractError(diskClaimError);
-  for (const changedPath of preValidation.changedPaths) {
-    const buffer = preValidation.files.get(changedPath);
-    if (buffer !== undefined && buffer.length === 0) {
-      throw new ContractError(`staged 文件为空：${changedPath}`);
-    }
-  }
-
-  let versionRef: ArtifactRef | undefined;
-  if (changed.length > 0) {
-    let committed;
-    try {
-      committed = workspace.commit({ commitKey });
-    } catch (error) {
-      if (error instanceof StagingError) {
-        throw new ContractError(`版本提交校验失败：${error.message}`);
-      }
-      throw error;
-    }
-    for (const approved of approvedDeletions) {
-      const firstApply = host.deletionApprovals.markApplied(approved.approvalId, committed.version);
-      if (!firstApply) {
-        ctx.decisions.push({
-          kind: 'deletion.applied',
-          detail: approved.path,
-          outcome: 'already_applied',
-        });
-      }
-    }
-    versionRef = manifestArtifactRef(committed);
-    ctx.decisions.push({
-      kind: 'version.commit',
-      detail: `${committed.version} fingerprint=${committed.fingerprint}`,
-      outcome: committed.alreadyCommitted ? 'reused' : 'created',
-    });
-    ctx.outputRefs.push({
-      kind: 'version',
-      ref: committed.version,
-      sha256: committed.fingerprint,
-    });
-  } else if (baseVersion !== undefined) {
-    try {
-      versionRef = versionArtifactRef(host, baseVersion);
-    } catch {
-      versionRef = undefined;
-    }
-  }
-
-  const fixesState: FixesState = {
-    fixes,
-    ...(approvedPaths.length > 0 ? { deleted: [...approvedPaths].sort() } : {}),
-  };
-  const delta = assignAgentOutputs(host, node, {
-    fixes: fixesState,
-    ...(versionRef !== undefined ? { ref: versionRef } : {}),
-  });
-  delta.fixRounds = Number(state.fixRounds ?? 0) + 1;
-  return delta;
-}
-
-function parseCodeContract(
-  host: NodeRuntimeHost,
-  node: NodeSpec,
-  state: WorkflowState,
-  ctx: NodeAttemptContext,
-  text: string,
-  workspace: AttemptWorkspace,
-): Record<string, unknown> {
-  void state;
-  const commitKey = `${ctx.attemptKey}:commit`;
-  const existingVersion = host.versions.findVersionByCommitKey(commitKey);
-  const staged =
-    existingVersion !== undefined
-      ? existingVersion.manifest.files.map((file) => file.path)
-      : workspace.listFiles();
-  let codeResult: CodeResult;
-  const fence = extractJsonFence(text);
-  if (fence.ok) {
-    const validation = validateCodeResult(fence.value);
-    if (!validation.ok || validation.value === undefined) {
-      throw new ContractError(`code_result 契约校验失败：${validation.errors.join('; ')}`);
-    }
-    for (const warning of validation.warnings) {
-      ctx.decisions.push({ kind: 'contract.warning', detail: warning });
-    }
-    codeResult = validation.value;
-  } else if (staged.length > 0 && (fence.error ?? '').includes('缺少')) {
-    codeResult = codeResultFromManifestFiles(staged);
-  } else {
-    throw new ContractError(fence.error ?? 'code_result 解析失败');
-  }
-  const fileCheck = checkCodeResultAgainstFiles(codeResult, staged);
-  if (fileCheck !== undefined) throw new ContractError(fileCheck);
-  if (existingVersion !== undefined) {
-    const ref: ArtifactRef = {
-      kind: 'version',
-      ref: existingVersion.versionName,
-      sha256: existingVersion.fingerprint,
-    };
-    ctx.outputRefs.push({ kind: 'version', ref: ref.ref, sha256: existingVersion.fingerprint });
-    ctx.decisions.push({
-      kind: 'version.commit',
-      detail: `${existingVersion.versionName} fingerprint=${existingVersion.fingerprint}`,
-      outcome: 'reused',
-    });
-    return assignAgentOutputs(host, node, { ref, codeResult });
-  }
-  let validation: ReturnType<AttemptWorkspace['validation']>;
-  try {
-    validation = workspace.validation();
-  } catch (error) {
-    if (error instanceof StagingError) throw new ContractError(`staging 校验失败：${error.message}`);
-    throw error;
-  }
-  for (const changedPath of validation.changedPaths) {
-    const buffer = validation.files.get(changedPath);
-    if (buffer !== undefined && buffer.length === 0) {
-      throw new ContractError(`staged 文件为空：${changedPath}`);
-    }
-  }
-  let committed;
-  try {
-    committed = workspace.commit({ commitKey });
-  } catch (error) {
-    if (error instanceof StagingError) {
-      throw new ContractError(`版本提交校验失败：${error.message}`);
-    }
-    throw error;
-  }
-  const ref = manifestArtifactRef(committed);
-  ctx.outputRefs.push({ kind: 'version', ref: committed.version, sha256: committed.fingerprint });
-  ctx.decisions.push({
-    kind: 'version.commit',
-    detail: `${committed.version} fingerprint=${committed.fingerprint}`,
-    outcome: committed.alreadyCommitted ? 'reused' : 'created',
-  });
-  const delta = assignAgentOutputs(host, node, { ref, codeResult });
-  return delta;
-}
-
-/** Validates raw output against built-in contracts or spec-declared custom contracts. */
-function validateContractRaw(
-  spec: WorkflowSpec,
-  contract: string,
-  raw: unknown,
-  seen: Set<string> = new Set(),
-): ContractValidationResult<unknown> {
-  if ((BUILTIN_CONTRACT_IDS as readonly string[]).includes(contract)) {
-    return validateBuiltinContract(contract, raw);
-  }
-  if (seen.has(contract)) {
-    return { ok: false, errors: [`契约引用循环：${contract}`], warnings: [] };
-  }
-  seen.add(contract);
-  const ref = spec.contracts?.[contract];
-  if (ref === undefined) {
-    return { ok: false, errors: [`未定义的契约 "${contract}"`], warnings: [] };
-  }
-  if (typeof ref === 'string') {
-    return validateContractRaw(spec, ref, raw, seen);
-  }
-  return validateJsonSchemaValue(ref, raw);
-}
-
-function assignCustomContractOutputs(
-  host: NodeRuntimeHost,
-  node: NodeSpec,
-  value: unknown,
-): Record<string, unknown> {
-  const outputs = 'outputs' in node && node.outputs !== undefined ? node.outputs : [];
-  if (outputs.length === 0) return {};
-  const delta: Record<string, unknown> = {};
-  const coerce = (key: string, raw: unknown): unknown => {
-    const type = stateTypeOf(host, key);
-    return type === 'string' && typeof raw !== 'string' ? JSON.stringify(raw) : raw;
-  };
-  if (outputs.length === 1) {
-    const key = outputs[0]!;
-    delta[key] = coerce(key, value);
-    return delta;
-  }
-  if (!isRecord(value)) {
-    throw new ContractError(`节点 "${node.id}" 的自定义契约结果必须是对象才能映射到多个 outputs`);
-  }
-  for (const key of outputs) {
-    if (!(key in value)) {
-      throw new ContractError(`节点 "${node.id}" 的自定义契约结果缺少输出字段 "${key}"`);
-    }
-    delta[key] = coerce(key, value[key]);
-  }
-  return delta;
-}
-
-async function parseAgentResult(
-  host: NodeRuntimeHost,
-  node: NodeSpec,
-  state: WorkflowState,
-  ctx: NodeAttemptContext,
-  result: {
-    readonly text: string;
-    readonly toolEvents: readonly ToolEvent[];
-  },
-  workspace: AttemptWorkspace,
-  baseVersion: string | undefined,
-): Promise<Record<string, unknown>> {
-  const contract = node.type === 'agent' ? node.contract : undefined;
-  if (contract === 'review_result') {
-    return parseReviewContract(host, node, state, ctx, result.toolEvents, result.text, baseVersion);
-  }
-  if (contract === 'fix_result') {
-    return await parseFixContract(host, node, state, ctx, result.text, workspace, baseVersion);
-  }
-  if (contract === 'code_result') {
-    return parseCodeContract(host, node, state, ctx, result.text, workspace);
-  }
-  if (contract !== undefined) {
-    if (host.spec.contracts?.[contract] === undefined) {
-      throw new ContractError(`节点 "${node.id}" 引用了未知契约 "${contract}"`);
-    }
-    const fence = extractJsonFence(result.text);
-    if (!fence.ok) throw new ContractError(fence.error ?? `契约 ${contract} 解析失败`);
-    const validation = validateContractRaw(host.spec, contract, fence.value);
-    if (!validation.ok || validation.value === undefined) {
-      throw new ContractError(`契约 ${contract} 校验失败：${validation.errors.join('; ')}`);
-    }
-    for (const warning of validation.warnings) {
-      ctx.decisions.push({ kind: 'contract.warning', detail: warning });
-    }
-    const delta = assignCustomContractOutputs(host, node, validation.value);
-    ctx.decisions.push({ kind: 'contract.result', detail: `contract=${contract}`, outcome: 'validated' });
-    return delta;
-  }
-  // No contract: accept raw text or a JSON fence.
-  const outputs = 'outputs' in node && node.outputs !== undefined ? node.outputs : [];
-  const first = outputs[0];
-  const type = first !== undefined ? stateTypeOf(host, first) : undefined;
-  if (first !== undefined && type === 'string') {
-    return { [first]: result.text };
-  }
-  const fence = extractJsonFence(result.text);
-  if (fence.ok) {
-    return assignAgentOutputs(host, node, { raw: fence.value });
-  }
-  if (first !== undefined) {
-    return assignAgentOutputs(host, node, { text: result.text });
-  }
-  return {};
-}
-
-// ---------------------------------------------------------------------------
 // Agent / orchestrator node execution
 // ---------------------------------------------------------------------------
-
-function deriveChildSeedVersions(
-  host: NodeRuntimeHost,
-  node: NodeSpec,
-  state: WorkflowState,
-): SeededVersionSpec[] {
-  const seeds: SeededVersionSpec[] = [];
-  const addSeed = (name: string | undefined): void => {
-    if (name === undefined || seeds.some((seed) => seed.targetName === name)) return;
-    try {
-      if (host.versions.readVersion(name) === undefined) return;
-    } catch {
-      // Corrupt/missing sources surface when the child actually reads them.
-      return;
-    }
-    seeds.push({ sourceRunDir: host.runDir, sourceVersion: name, targetName: name });
-  };
-  addSeed('code_base');
-  if (isRecord(state.code_ref) && typeof state.code_ref.ref === 'string') {
-    addSeed(state.code_ref.ref);
-  }
-  for (const inputKey of 'inputs' in node && node.inputs !== undefined ? node.inputs : []) {
-    addSeed(readVersionRef(state[inputKey]));
-  }
-  return seeds;
-}
-
-/** Derives plan-child input keys that are safe to inherit from the parent state. */
-function buildPlanChildInput(
-  host: NodeRuntimeHost,
-  state: WorkflowState,
-  childSpec: WorkflowSpec,
-): Record<string, unknown> {
-  const declarations = resolveStateDeclarations(childSpec);
-  const input: Record<string, unknown> = {};
-  if (declarations.has('code_ref') && isRecord(state.code_ref)) {
-    input.code_ref = state.code_ref;
-  }
-  if (declarations.has('input_kind') && typeof state.input_kind === 'string') {
-    const hasBaseVersion =
-      host.versions.latestVersion() !== undefined ||
-      (isRecord(state.code_ref) && typeof state.code_ref.ref === 'string');
-    if (state.input_kind !== 'requirement' || hasBaseVersion) {
-      input.input_kind = state.input_kind;
-    }
-  }
-  if (declarations.has('requirement')) {
-    const explicit = childSpec.state?.requirement?.initial;
-    if (
-      (typeof explicit !== 'string' || explicit.trim().length === 0) &&
-      typeof state.requirement === 'string' &&
-      state.requirement.trim().length > 0
-    ) {
-      input.requirement = state.requirement;
-    }
-  }
-  if (
-    declarations.has('maxIterations') &&
-    childSpec.state?.maxIterations === undefined &&
-    typeof state.maxIterations === 'number'
-  ) {
-    input.maxIterations = state.maxIterations;
-  }
-  if (
-    declarations.has('roundsMode') &&
-    childSpec.state?.roundsMode === undefined &&
-    typeof state.roundsMode === 'string'
-  ) {
-    input.roundsMode = state.roundsMode;
-  }
-  if (
-    declarations.has('severeOnly') &&
-    childSpec.state?.severeOnly === undefined &&
-    typeof state.severeOnly === 'boolean'
-  ) {
-    input.severeOnly = state.severeOnly;
-  }
-  return input;
-}
-
-function buildPlanHostForOrchestrator(
-  host: NodeRuntimeHost,
-  node: Extract<NodeSpec, { type: 'orchestrator' }>,
-  ctx: NodeAttemptContext,
-  state: WorkflowState,
-): PlanExecutionHost {
-  const seedVersions = deriveChildSeedVersions(host, node, state);
-  return {
-    owner: host.owner,
-    runId: host.runId,
-    nodeId: node.id,
-    runsRoot: host.runsRoot,
-    parentSpec: host.spec,
-    parentSpecHash: host.specHash,
-    depth: host.depth,
-    executionNo: ctx.executionNo,
-    attemptNo: ctx.attemptNo,
-    budget: host.budget,
-    approvalPolicy: host.planApprovalPolicy,
-    ...(host.autoApprovePlans !== undefined ? { autoApprovePlans: host.autoApprovePlans } : {}),
-    interactionMode: host.interactionMode,
-    approvals: host.approvals,
-    approvalProvider: async (request) => {
-      const provided = await host.approvalProvider({
-        kind: 'plan',
-        ...(request.approvalId !== undefined ? { approvalId: request.approvalId } : {}),
-        runId: request.runId,
-        nodeId: request.nodeId,
-        prompt: request.prompt,
-        payload: request,
-      });
-      return {
-        decision: provided.decision,
-        ...(provided.reason !== undefined ? { reason: provided.reason } : {}),
-        ...(provided.actor !== undefined ? { actor: provided.actor } : {}),
-      };
-    },
-    ...(node.config?.maxPlanSteps !== undefined ? { maxPlanSteps: node.config.maxPlanSteps } : {}),
-    resolveTemplate: host.resolveTemplate,
-    ...(host.knownTemplates !== undefined ? { knownTemplates: host.knownTemplates } : {}),
-    emitEvent: (type, data) => {
-      host.emitEvent(type as WorkflowEventType, data);
-    },
-    ...(seedVersions.length > 0 ? { seedVersions } : {}),
-    childInput: buildPlanChildInput(host, state, host.spec),
-    executeChildRun: async (request) =>
-      host.executeChildRun({
-        ...(request.runId !== undefined ? { runId: request.runId } : {}),
-        kind: 'plan',
-        spec: request.spec,
-        input: buildPlanChildInput(host, state, request.spec),
-        parentRunId: request.parentRunId,
-        depth: request.depth,
-        budget: request.budget,
-        provenance: request.provenance,
-        ...(request.seedVersions !== undefined && request.seedVersions.length > 0
-          ? { seedVersions: request.seedVersions }
-          : seedVersions.length > 0
-            ? { seedVersions }
-            : {}),
-        signal: host.signal,
-      }),
-  };
-}
-
-async function executePlanForOrchestrator(
-  host: NodeRuntimeHost,
-  node: Extract<NodeSpec, { type: 'orchestrator' }>,
-  ctx: NodeAttemptContext,
-  state: WorkflowState,
-  planInput: unknown,
-): Promise<PlanExecutionResult> {
-  const planHost = buildPlanHostForOrchestrator(host, node, ctx, state);
-  const planResult = await executePlan(planHost, planInput);
-  if (planResult.childResult !== undefined && planResult.childResult.status !== 'completed') {
-    const child = planResult.childResult;
-    if (child.status === 'budget_exhausted') {
-      const budgetError = new BudgetExhaustedError(
-        `计划子 run ${child.runId} 预算耗尽：${child.error?.message ?? ''}`,
-      );
-      host.onBudgetExhausted(budgetError);
-      throw budgetError;
-    }
-    if (child.status === 'cancelled') {
-      throw new CancelledError(`计划子 run ${child.runId} 已取消`);
-    }
-    throw new NodeExecutionError(
-      'fatal',
-      child.error?.code ?? 'plan_child_failed',
-      child.error?.message ?? `计划子 run ${child.runId} 失败（${child.status}）`,
-    );
-  }
-  ctx.decisions.push({
-    kind: 'plan',
-    detail: `kind=${planResult.planKind} planRecordId=${planResult.planRecordId}${
-      planResult.specHash !== undefined ? ` specHash=${planResult.specHash}` : ''
-    }`,
-    outcome: planResult.status,
-    ...(planResult.reason !== undefined ? { reason: planResult.reason } : {}),
-  });
-  if (planResult.mermaid !== undefined) {
-    ctx.decisions.push({ kind: 'plan.mermaid', detail: planResult.mermaid });
-  }
-  return planResult;
-}
-
-function planOutputValues(planResult: PlanExecutionResult): Record<string, unknown> {
-  return {
-    kind: planResult.planKind,
-    status: planResult.status,
-    planRecordId: planResult.planRecordId,
-    ...(planResult.specHash !== undefined ? { specHash: planResult.specHash } : {}),
-    ...(planResult.childRunId !== undefined ? { childRunId: planResult.childRunId } : {}),
-    ...(planResult.reply !== undefined ? { reply: planResult.reply } : {}),
-    ...(planResult.reason !== undefined ? { reason: planResult.reason } : {}),
-    ...(planResult.childResult !== undefined ? { childState: planResult.childResult.state } : {}),
-  };
-}
-
-function applyPlanChildUsage(delta: Record<string, unknown>, planResult: PlanExecutionResult): void {
-  if (planResult.childResult === undefined) return;
-  const childUsage = planResult.childResult.state.usage;
-  if (isRecord(childUsage) && typeof childUsage.calls === 'number') {
-    delta.usage = childUsage;
-  }
-}
-
-const ORCHESTRATOR_AUX_OUTPUTS = new Set(['round_resolution', 'input_kind']);
-
-function orchestratorRouteDelta(
-  host: NodeRuntimeHost,
-  node: NodeSpec,
-  outputRoute: Record<string, unknown>,
-  extraDelta: Record<string, unknown>,
-): Record<string, unknown> {
-  const outputs = 'outputs' in node && node.outputs !== undefined ? node.outputs : [];
-  const declarations = resolveStateDeclarations(host.spec);
-  const delta: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(extraDelta)) {
-    if (!declarations.has(key)) continue;
-    if ((key === 'round_resolution' || key === 'input_kind') && !outputs.includes(key)) continue;
-    delta[key] = value;
-  }
-  const primary =
-    outputs.find((output) => output === 'orchestrator_route') ??
-    outputs.find((output) => !ORCHESTRATOR_AUX_OUTPUTS.has(output));
-  if (primary !== undefined) {
-    const type = stateTypeOf(host, primary);
-    if (type === 'string') {
-      delta[primary] = typeof outputRoute.reply === 'string' ? outputRoute.reply : JSON.stringify(outputRoute);
-    } else {
-      delta[primary] = outputRoute;
-    }
-  }
-  return delta;
-}
-
-interface OrchestratorRoundDecision {
-  readonly kind: string;
-  readonly detail: string;
-  readonly outcome?: string;
-  readonly reason?: string;
-}
-
-function resolveOrchestratorRounds(
-  state: WorkflowState,
-  intent: OrchestratorRoute['intent'],
-  messageRound?: number,
-  messageRoundsMode?: RoundsMode,
-): { readonly delta: Record<string, unknown>; readonly decision?: OrchestratorRoundDecision } {
-  if (!isRecord(state.round_context)) return { delta: {} };
-  const context = state.round_context;
-  const readNumber = (key: string): number | undefined =>
-    typeof context[key] === 'number' ? (context[key] as number) : undefined;
-  const readMode = (key: string): RoundsMode | undefined =>
-    context[key] === 'up-to' || context[key] === 'exact' ? (context[key] as RoundsMode) : undefined;
-  const configRaw = context.config;
-  try {
-    const resolution = resolveRoundSettings({
-      ...(readNumber('cliRound') !== undefined ? { cliRound: readNumber('cliRound')! } : {}),
-      ...(readMode('cliRoundsMode') !== undefined
-        ? { cliRoundsMode: readMode('cliRoundsMode')! }
-        : {}),
-      ...(messageRound !== undefined ? { messageRound } : {}),
-      ...(messageRoundsMode !== undefined ? { messageRoundsMode } : {}),
-      ...(readNumber('sessionRound') !== undefined
-        ? { sessionRound: readNumber('sessionRound')! }
-        : {}),
-      ...(readMode('sessionRoundsMode') !== undefined
-        ? { sessionRoundsMode: readMode('sessionRoundsMode')! }
-        : {}),
-      ...(configRaw !== undefined && configRaw !== null
-        ? { config: configRaw as unknown as RoundsConfig }
-        : {}),
-      intent,
-    });
-    const serialized = JSON.parse(JSON.stringify(resolution)) as Record<string, unknown>;
-    return {
-      delta: {
-        maxIterations: resolution.rounds,
-        roundsMode: resolution.roundsMode,
-        round_resolution: serialized,
-      },
-      decision: {
-        kind: 'orchestrator.rounds',
-        detail: `rounds=${resolution.rounds} source=${resolution.roundsSource} mode=${resolution.roundsMode} modeSource=${resolution.roundsModeSource}`,
-        outcome: 'resolved',
-        ...(resolution.notes.length > 0 ? { reason: resolution.notes.join('; ') } : {}),
-      },
-    };
-  } catch (error) {
-    if (error instanceof RoundsValidationError) {
-      throw new NodeExecutionError('fatal', 'rounds_invalid', error.message);
-    }
-    throw error;
-  }
-}
-
-function degradeOrchestratorOutput(
-  host: NodeRuntimeHost,
-  node: Extract<NodeSpec, { type: 'orchestrator' }>,
-  ctx: NodeAttemptContext,
-  state: WorkflowState,
-  mode: 'route' | 'plan',
-  reason: string,
-): { readonly delta: Record<string, unknown> } {
-  const reply = `编排器输出非法，已降级为直接回复（第 ${ctx.attemptNo} 次尝试）：${reason}`;
-  ctx.decisions.push({
-    kind: 'orchestrator.degraded',
-    detail: `attempts=${ctx.attemptNo} mode=${mode}`,
-    outcome: 'ask',
-    reason,
-  });
-  if (mode === 'route') {
-    const resolution = resolveOrchestratorRounds(state, 'ask', undefined, undefined);
-    if (resolution.decision !== undefined) ctx.decisions.push(resolution.decision);
-    const degradedRoute: Record<string, unknown> = {
-      intent: 'ask',
-      reply,
-      degraded: true,
-      degradation_reason: reason,
-      attempts: ctx.attemptNo,
-    };
-    return { delta: orchestratorRouteDelta(host, node, degradedRoute, resolution.delta) };
-  }
-  const outputValue: Record<string, unknown> = {
-    kind: 'ask',
-    status: 'executed',
-    reply,
-    degraded: true,
-    reason,
-    attempts: ctx.attemptNo,
-  };
-  return { delta: assignAgentOutputs(host, node, { raw: outputValue, text: reply }) };
-}
 
 async function executeAgentNode(
   host: NodeRuntimeHost,
@@ -3824,14 +2468,18 @@ async function executeAgentNode(
         permission: permissionEngine,
         context: host.core.context,
       });
+      const nodeLimits = node.type === 'agent' ? node.limits : undefined;
+      const nodeBudget = node.type === 'agent' ? node.budget : undefined;
+      const configMaxToolRounds =
+        node.type === 'agent' && node.config?.maxToolRounds !== undefined
+          ? node.config.maxToolRounds
+          : undefined;
       const limits = resolveEffectiveLimits({
-        node: {
-          ...(node.type === 'agent' && node.limits !== undefined ? node.limits : {}),
-          ...(node.type === 'agent' && node.budget !== undefined ? node.budget : {}),
-          ...(node.type === 'agent' && node.config?.maxToolRounds !== undefined
-            ? { maxToolRounds: node.config.maxToolRounds }
-            : {}),
-        },
+        ...(nodeLimits !== undefined ? { nodeLimits } : {}),
+        ...(nodeBudget !== undefined ? { nodeBudget } : {}),
+        ...(configMaxToolRounds !== undefined
+          ? { node: { maxToolRounds: configMaxToolRounds } }
+          : {}),
         spec: host.spec.limits,
       });
       const maxRounds = limits.maxToolRounds ?? 10;
@@ -3861,7 +2509,9 @@ async function executeAgentNode(
         if (result.error?.retryable === true) throw new RetryableNodeError(code, message);
         throw new NodeExecutionError('fatal', code, message);
       }
-      if (result.finishReason === 'max_rounds') {
+      if (result.finishReason === 'max_rounds' && result.text.trim().length === 0) {
+        // Real core does one finalize call after maxRounds and may return a
+        // valid final answer; only an empty finalize output is a hard failure.
         throw new NodeExecutionError(
           'fatal',
           'max_tool_rounds_reached',
@@ -4365,25 +3015,6 @@ function executeMergeNode(
   );
 }
 
-function normalizeApprovalResumeValue(value: unknown): {
-  readonly decision: 'approve' | 'deny';
-  readonly reason?: string;
-} {
-  if (value === 'approve' || value === 'deny') return { decision: value };
-  if (isRecord(value)) {
-    const decision = value.decision;
-    if (decision === 'approve' || decision === 'deny') {
-      return {
-        decision,
-        ...(typeof value.reason === 'string' ? { reason: value.reason } : {}),
-      };
-    }
-  }
-  throw new ContractError(
-    `human_approval 恢复值无效：期望 "approve" | "deny" 或 { decision }，收到 ${JSON.stringify(value)}`,
-  );
-}
-
 async function executeHumanApprovalNode(
   host: NodeRuntimeHost,
   node: Extract<NodeSpec, { type: 'human_approval' }>,
@@ -4542,9 +3173,9 @@ async function executeSubworkflowNode(
         if (state[inputKey] !== undefined) childInput[inputKey] = state[inputKey];
       }
       const seedVersions = deriveChildSeedVersions(host, node, state);
-      const child = await host.executeChildRun({
+      const childRequest = {
         runId: subworkflowChildRunId(host, node.id, ctx.executionNo, ctx.attemptNo),
-        kind: 'subworkflow',
+        kind: 'subworkflow' as const,
         spec: childSpec,
         input: childInput,
         parentRunId: host.runId,
@@ -4552,7 +3183,23 @@ async function executeSubworkflowNode(
         budget: childBudget,
         ...(seedVersions.length > 0 ? { seedVersions } : {}),
         signal: host.signal,
-      });
+      };
+      let child = await host.executeChildRun(childRequest);
+      if (child.status === 'interrupted') {
+        const interruptState = createChildInterruptState(host, node.id, ctx, 'subworkflow', child.runId);
+        while (child.status === 'interrupted') {
+          const decision = await handleChildInterrupt(
+            host,
+            node.id,
+            ctx,
+            'subworkflow',
+            child,
+            `子工作流 ${node.specRef} 等待人工审批`,
+            interruptState,
+          );
+          child = await host.executeChildRun({ ...childRequest, runId: child.runId, resume: decision });
+        }
+      }
       if (child.status === 'budget_exhausted') {
         const budgetError = new BudgetExhaustedError(
           `子工作流 ${child.runId} 预算耗尽：${child.error?.message ?? ''}`,

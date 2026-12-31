@@ -18,8 +18,10 @@ import {
   migrateSqliteSchema,
   parseWorkflowSpec,
   resolveEffectiveLimits,
+  serializeError,
   stepIdempotencyKey,
   validateRuntimeDelta,
+  type BudgetPort,
   type SqliteConnectionOwner,
   type WorkflowState,
 } from '../src/index.js';
@@ -299,6 +301,39 @@ describe('M2 persistence: self-review regressions', () => {
     expect(child.snapshot().exhausted).toBe(true);
   });
 
+  it('keeps restored capped budget accounting idempotent for replayed settled reservations', () => {
+    const { owner, now } = setup();
+    const parent = new SharedBudgetLedger(owner, 'r-20260101-ffff', { maxNodeExecutions: 10 }, now);
+    const key = 'node:r-20260101-ffff:step-a@1@1';
+    const settled = parent.reserve({ kind: 'node_executions', amount: 1, idempotencyKey: key });
+    parent.settle(settled.id, 1);
+
+    // Crash recovery restored the completed worklog (nodeExecutions=1): replaying
+    // the same attempt key must not count it twice and must leave room for step-b.
+    const restored = new CappedBudget(parent, { maxNodeExecutions: 2 });
+    restored.restoreConsumed({ nodeExecutions: 1, idempotencyKeys: [key] });
+    const replay = restored.reserve({ kind: 'node_executions', amount: 1, idempotencyKey: key });
+    expect(replay.status).toBe('settled');
+    restored.settle(replay.id, 1);
+    expect(restored.snapshot()).toMatchObject({ nodeExecutions: 1, exhausted: false });
+    const next = restored.reserve({ kind: 'node_executions', amount: 1 });
+    expect(next.status).toBe('held');
+    restored.settle(next.id, 1);
+    expect(restored.snapshot()).toMatchObject({ nodeExecutions: 2, exhausted: false });
+    expect(parent.snapshot().nodeExecutions).toBe(2);
+
+    // Settled-before-worklog crash window: nothing was restored, so the replay
+    // must still charge the local cap once.
+    const replayOnly = new CappedBudget(parent, { maxNodeExecutions: 2 });
+    const charged = replayOnly.reserve({
+      kind: 'node_executions',
+      amount: 1,
+      idempotencyKey: key,
+    });
+    expect(charged.status).toBe('settled');
+    expect(replayOnly.snapshot().nodeExecutions).toBe(1);
+  });
+
   it('uses node.budget.maxTokens in limit priority', () => {
     const limits = resolveEffectiveLimits({
       node: { maxTokens: 500, maxToolRounds: 3 },
@@ -407,5 +442,303 @@ describe('M2 persistence: locks & runtime reducer validation', () => {
         'n',
       ),
     ).not.toThrow();
+  });
+});
+
+
+describe('M2 persistence: residual hardening fixes', () => {
+  it('masks secrets, truncates and classifies errors in serializeError', () => {
+    const long = `boom sk-1234567890 ${'x'.repeat(5000)}`;
+    const serialized = serializeError(new Error(long));
+    expect(serialized.message).not.toContain('sk-1234567890');
+    expect(serialized.message).toContain('sk-***');
+    expect(serialized.message.length).toBeLessThanOrEqual(2000 + 10);
+    expect(serialized.category).toBe('fatal');
+    expect(serialized.retryable).toBe(false);
+    expect(serialized.code).toBe('node_error');
+
+    const retryable = serializeError(Object.assign(new Error('rate limited'), { status: 429 }));
+    expect(retryable.category).toBe('retryable');
+    expect(retryable.retryable).toBe(true);
+    const secretError = serializeError(
+      Object.assign(new Error('bad key sk-abcdef123456'), { category: 'denied', code: 'auth_failed' }),
+    );
+    expect(secretError).toMatchObject({ category: 'denied', code: 'auth_failed', retryable: false });
+    expect(secretError.message).toContain('sk-***');
+  });
+
+  it('rejects approval kind/payload drift, invalid decisions and pending consumption', () => {
+    const { owner, now } = setup();
+    const approvals = new ApprovalService(owner, now);
+    const request = {
+      runId: 'r-20260101-jjjj',
+      nodeId: 'review',
+      executionNo: 1,
+      attemptNo: 1,
+      toolCallId: 'call-1',
+      kind: 'tool',
+      payload: { a: 1, b: { c: 2, d: 3 } },
+    };
+    const created = approvals.getOrCreate(request);
+    expect(approvals.getOrCreate({ ...request, payload: { b: { d: 3, c: 2 }, a: 1 } }).id).toBe(created.id);
+    expect(() => approvals.getOrCreate({ ...request, kind: 'other' })).toThrow(/kind\/payload/);
+    expect(() => approvals.getOrCreate({ ...request, payload: { a: 2 } })).toThrow(/kind\/payload/);
+    expect(() =>
+      approvals.decide(created.id, { decision: 'maybe' as unknown as 'approve' }),
+    ).toThrow(/非法审批决定/);
+    expect(approvals.getById(created.id)?.status).toBe('pending');
+    expect(() => approvals.markConsumed(created.id)).toThrow(/pending/);
+    expect(approvals.getById(created.id)?.consumedAt).toBeUndefined();
+    expect(() => approvals.markConsumed('missing')).toThrow(/不存在/);
+    approvals.decide(created.id, { decision: 'approve' });
+    expect(approvals.markConsumed(created.id).consumedAt).toBeTruthy();
+  });
+
+  it('reuses deletion proposals only for matching content and attempt ownership', () => {
+    const { owner, now } = setup();
+    const deletions = new DeletionApprovalService(owner, now);
+    const base = {
+      runId: 'r-20260101-kkkk',
+      nodeId: 'fix',
+      path: 'old.ts',
+      reason: 'r',
+    };
+    const first = deletions.propose({
+      ...base,
+      sha256: 'sha256:one',
+      size: 10,
+      executionKey: 'fix@1',
+      attemptKey: 'fix@1@1',
+    });
+    const same = deletions.propose({
+      ...base,
+      sha256: 'sha256:one',
+      size: 10,
+      executionKey: 'fix@1',
+      attemptKey: 'fix@1@1',
+    });
+    expect(same.id).toBe(first.id);
+    const newContent = deletions.propose({
+      ...base,
+      sha256: 'sha256:two',
+      size: 20,
+      executionKey: 'fix@1',
+      attemptKey: 'fix@1@1',
+    });
+    expect(newContent.id).not.toBe(first.id);
+    expect(newContent.sha256).toBe('sha256:two');
+    const otherAttempt = deletions.propose({
+      ...base,
+      sha256: 'sha256:one',
+      size: 10,
+      executionKey: 'fix@1',
+      attemptKey: 'fix@1@2',
+    });
+    expect(otherAttempt.id).not.toBe(first.id);
+    expect(() =>
+      deletions.decide(first.id, { decision: 'bogus' as unknown as 'approve' }),
+    ).toThrow(/非法审批决定/);
+  });
+
+
+  it('validates budget reservation idempotency, caps, settled replay and persisted exhaustion', () => {
+    const { owner, now } = setup();
+    const ledger = new SharedBudgetLedger(owner, 'r-20260101-llll', { maxTokens: 100 }, now);
+    ledger.reserve({ kind: 'tokens', amount: 10, idempotencyKey: 'same' });
+    expect(() =>
+      ledger.reserve({ kind: 'tokens', amount: 20, idempotencyKey: 'same' }),
+    ).toThrow(/冲突/);
+    expect(() =>
+      ledger.reserve({ kind: 'tool_rounds', amount: 10, idempotencyKey: 'same' }),
+    ).toThrow(/冲突/);
+    expect(ledger.snapshot().reservedTokens).toBe(10);
+
+    const over = new SharedBudgetLedger(owner, 'r-20260101-mmmm', { maxTokens: 100 }, now);
+    const reservation = over.reserve({ kind: 'tokens', amount: 50 });
+    expect(() => over.settle(reservation.id, 120)).toThrow(BudgetExhaustedError);
+    expect(over.snapshot().exhausted).toBe(true);
+    const reader = new SharedBudgetLedger(owner, 'r-20260101-mmmm', { maxTokens: 100 }, now);
+    expect(reader.snapshot()).toMatchObject({ spentTokens: 120, exhausted: true });
+    expect(() => reader.settle(reservation.id, 120)).toThrow(BudgetExhaustedError);
+
+    const parent = new SharedBudgetLedger(owner, 'r-20260101-nnnn', { maxTokens: 100 }, now);
+    for (const caps of [
+      { maxTokens: Number.NaN },
+      { maxTokens: Number.POSITIVE_INFINITY },
+      { maxTokens: -1 },
+    ]) {
+      expect(() => new CappedBudget(parent, caps)).toThrow();
+    }
+    const capped = new CappedBudget(parent, { maxTokens: 50 });
+    const held = capped.reserve({ kind: 'tokens', amount: 10, idempotencyKey: 'ck' });
+    expect(() =>
+      capped.reserve({ kind: 'tokens', amount: 20, idempotencyKey: 'ck' }),
+    ).toThrow(/冲突/);
+    expect(capped.snapshot().reservedTokens).toBe(10);
+    capped.release(held.id);
+  });
+
+  it('keeps CappedBudget local state untouched when parent settle/release fails', () => {
+    let counter = 0;
+    let failSettle = true;
+    let failRelease = true;
+    const parent: BudgetPort = {
+      reserve: (input) => ({
+        id: `inner-${++counter}`,
+        kind: input.kind,
+        amount: input.amount,
+        status: 'held',
+      }),
+      settle: () => {
+        if (failSettle) throw new Error('parent settle failed');
+      },
+      release: () => {
+        if (failRelease) throw new Error('parent release failed');
+      },
+      snapshot: () => ({
+        reservedTokens: 0,
+        spentTokens: 0,
+        toolRounds: 0,
+        nodeExecutions: 0,
+        exhausted: false,
+      }),
+      checkHeadroom: () => {},
+    };
+    const child = new CappedBudget(parent, { maxTokens: 100 });
+    const reservation = child.reserve({ kind: 'tokens', amount: 10 });
+    expect(child.snapshot()).toMatchObject({ reservedTokens: 10, spentTokens: 0 });
+    expect(() => child.settle(reservation.id, 10)).toThrow('parent settle failed');
+    expect(child.snapshot()).toMatchObject({ reservedTokens: 10, spentTokens: 0 });
+    failSettle = false;
+    child.settle(reservation.id, 10);
+    expect(child.snapshot()).toMatchObject({ reservedTokens: 0, spentTokens: 10 });
+
+    const second = child.reserve({ kind: 'tokens', amount: 5 });
+    expect(() => child.release(second.id)).toThrow('parent release failed');
+    expect(child.snapshot()).toMatchObject({ reservedTokens: 5 });
+    failRelease = false;
+    child.release(second.id);
+    expect(child.snapshot()).toMatchObject({ reservedTokens: 0 });
+  });
+
+
+  it('compares replay payloads canonically and merges unflattened node limits', () => {
+    const { owner, now } = setup();
+    const attempts = new AttemptService(owner, now);
+    const input = {
+      runId: 'r-20260101-oooo',
+      contextKey: 'r-20260101-oooo:review',
+      executionKey: 'review@1',
+      attemptKey: 'review@1@1',
+      executionNo: 1,
+      attemptNo: 1,
+      nodeId: 'review',
+      nodeType: 'agent',
+      specHash: 'sha256:x',
+    };
+    attempts.beginAttempt(input);
+    attempts.completeAttempt(input.runId, input.attemptKey, { a: 1, b: { c: 2, d: 3 } });
+    expect(() =>
+      attempts.completeAttempt(input.runId, input.attemptKey, { b: { d: 3, c: 2 }, a: 1 }),
+    ).not.toThrow();
+    expect(() =>
+      attempts.completeAttempt(input.runId, input.attemptKey, { a: 2, b: { c: 2, d: 3 } }),
+    ).toThrow(/结果不同/);
+
+    const journal = new StepJournalService(owner, now);
+    const stepIdentity = {
+      runId: 'r-20260101-oooo',
+      contextKey: 'r-20260101-oooo:review',
+      executionKey: 'review@1',
+      attemptKey: 'review@1@1',
+      stepKind: 'llm',
+      stepSeq: 1,
+      callId: 'llm:1',
+    };
+    const key = stepIdempotencyKey(stepIdentity);
+    journal.recordIntent(stepIdentity, 'fp');
+    journal.completeStep(key, { a: 1, b: { c: 2, d: 3 } });
+    expect(() => journal.completeStep(key, { b: { d: 3, c: 2 }, a: 1 })).not.toThrow();
+    expect(() => journal.completeStep(key, { a: 2 })).toThrow(StepReplayDriftError);
+
+    const limits = resolveEffectiveLimits({
+      nodeLimits: { maxToolRounds: 2, timeoutMs: 1000 },
+      nodeBudget: { maxToolRounds: 10, maxTokens: 500, timeoutMs: 5000 },
+      spec: { maxToolRounds: 20, maxTotalTokens: 2000, timeoutMs: 3000 },
+    });
+    expect(limits).toEqual({ maxToolRounds: 2, maxTotalTokens: 500, timeoutMs: 1000 });
+  });
+
+  it('validates lock ttl, cross-process owner reuse and renew expiry/ownership', () => {
+    const { owner, now } = setup();
+    const locks = new RunLockService(owner, now);
+    for (const ttl of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => locks.acquire('r-20260101-pppp', 'owner-1', ttl)).toThrow(RangeError);
+    }
+    locks.acquire('r-20260101-pppp', 'owner-1', 5000);
+    owner
+      .prepare('UPDATE run_locks SET owner_host = ? WHERE run_id = ?')
+      .run('other-host', 'r-20260101-pppp');
+    expect(() => locks.acquire('r-20260101-pppp', 'owner-1', 5000)).toThrow(RunLockConflictError);
+    expect(() => locks.renew('r-20260101-pppp', 'owner-1')).toThrow(/其他进程/);
+    owner
+      .prepare('UPDATE run_locks SET owner_host = ? WHERE run_id = ?')
+      .run(os.hostname(), 'r-20260101-pppp');
+    const later = new Date(Date.parse(now().toISOString()) + 10_000);
+    const lateLocks = new RunLockService(owner, () => later);
+    expect(() => lateLocks.renew('r-20260101-pppp', 'owner-1', 5000)).toThrow(/过期/);
+  });
+
+  it('redacts secrets in persisted and legacy approval payloads', () => {
+    const { owner } = setup();
+    const service = new ApprovalService(owner);
+    const row = service.getOrCreate({
+      runId: 'r-20260101-qqqq',
+      nodeId: 'n',
+      executionNo: 1,
+      attemptNo: 1,
+      toolCallId: 'c1',
+      kind: 'tool',
+      payload: {
+        tool: 'run_command',
+        args: {
+          command: 'curl -H "Authorization: Bearer fake-token-abcdef123456"',
+          apiKey: 'sk-fake1234567890',
+          nested: { password: 'placeholder-pass' },
+        },
+      },
+    });
+    const serialized = JSON.stringify(row.payload);
+    expect(serialized).not.toContain('fake-token-abcdef123456');
+    expect(serialized).not.toContain('sk-fake1234567890');
+    expect(serialized).not.toContain('placeholder-pass');
+    expect(serialized).toContain('[REDACTED]');
+
+    // Legacy rows written before redaction existed are masked on read.
+    const rawPayload = JSON.stringify({
+      args: { token: 'Bearer secret-token-123456', nested: { secret: 'plain-secret-value' } },
+    });
+    owner
+      .prepare(
+        `INSERT INTO approvals
+          (id, run_id, node_id, execution_no, attempt_no, tool_call_id, kind, payload_json, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      )
+      .run(
+        'ap_legacy',
+        'r-20260101-qqqq',
+        'n',
+        1,
+        1,
+        'legacy',
+        'tool',
+        rawPayload,
+        new Date().toISOString(),
+      );
+    const legacy = service.getById('ap_legacy')!;
+    const legacyText = JSON.stringify(legacy.payload);
+    expect(legacyText).not.toContain('secret-token-123456');
+    expect(legacyText).not.toContain('plain-secret-value');
+    expect(legacyText).toContain('[REDACTED]');
   });
 });

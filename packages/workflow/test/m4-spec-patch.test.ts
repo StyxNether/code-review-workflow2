@@ -1,14 +1,16 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ScriptedChatModel,
   SpecPatchError,
   SpecPatchService,
   applyJsonPatch,
+  CURRENT_SCHEMA_VERSION,
   closeAllSqliteOwners,
   computeNormalizedJsonDiff,
+  computeSpecHash,
   createFakeCoreRuntime,
   decideSpecPatch,
   getLatestApprovedSpecRevision,
@@ -392,25 +394,55 @@ describe('M4 spec patches: revision lifecycle and approval policy', () => {
       revisionId: pending.revisionId,
     });
 
-    const failed = await proposeSpecPatch(
+    const retryPatch = [{ op: 'replace', path: '/description', value: '审批器异常' }];
+    let failure: unknown;
+    try {
+      await proposeSpecPatch(
+        owner,
+        {
+          workflowId: baseSpec.id,
+          baseRevisionId: approved.revisionId!,
+          patch: retryPatch,
+          rationale: '审批器抛错',
+          actor: 'agent',
+        },
+        {
+          interactionMode: 'interactive',
+          approvalProvider: () => {
+            throw new Error('provider unavailable');
+          },
+        },
+      );
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(SpecPatchError);
+    expect((failure as SpecPatchError).code).toBe('approval_provider_error');
+    const pendingAfterFailure = listSpecRevisions(owner, baseSpec.id).find(
+      (revision) => revision.rationale === '审批器抛错',
+    );
+    expect(pendingAfterFailure?.status).toBe('proposed');
+    // The deterministic revisionId was retained, so retrying the same patch can
+    // still be presented and approved instead of being permanently rejected.
+    const retried = await proposeSpecPatch(
       owner,
       {
         workflowId: baseSpec.id,
         baseRevisionId: approved.revisionId!,
-        patch: [{ op: 'replace', path: '/description', value: '审批器异常' }],
+        patch: retryPatch,
         rationale: '审批器抛错',
         actor: 'agent',
       },
       {
         interactionMode: 'interactive',
-        approvalProvider: () => {
-          throw new Error('provider unavailable');
-        },
+        approvalProvider: () => ({ decision: 'approve', reason: '重试批准', actor: 'user' }),
       },
     );
-    expect(failed).toMatchObject({ ok: false, status: 'rejected', actor: 'system' });
-    expect(failed.reason).toContain('approval_provider_error');
-    expect(getSpecRevision(owner, failed.revisionId)?.status).toBe('rejected');
+    expect(retried).toMatchObject({
+      ok: true,
+      status: 'approved',
+      revisionId: pendingAfterFailure?.id,
+    });
   });
 
   it('never lets caller limits override safety guards and only allows tightening', async () => {
@@ -626,7 +658,7 @@ describe('M4 spec patches: revision lifecycle and approval policy', () => {
         baseSpec.id,
         base.id,
         JSON.stringify(broken),
-        'sha256:broken',
+        computeSpecHash(broken as unknown as WorkflowSpec),
         JSON.stringify([{ op: 'replace', path: '/entry', value: 'missing' }]),
         '[]',
         'agent',
@@ -745,11 +777,31 @@ describe('M4 sqlite migration v4/v5', () => {
         decided_at TEXT,
         decided_by TEXT
       );
+      CREATE TABLE role_memory_events (
+        role TEXT NOT NULL,
+        event_id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        entry_id TEXT,
+        target_id TEXT,
+        actor TEXT NOT NULL,
+        batch_id TEXT,
+        ts TEXT NOT NULL,
+        line_no INTEGER NOT NULL,
+        event_json TEXT NOT NULL,
+        UNIQUE (role, idempotency_key)
+      );
     `);
     const insertMigration = owner.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)');
     for (const version of [1, 2, 3]) insertMigration.run(version, '2026-01-01T00:00:00.000Z');
     const result = migrateSqliteSchema(owner);
-    expect(result).toMatchObject({ fromVersion: 3, toVersion: 5, applied: [4, 5] });
+    expect(result).toMatchObject({
+      fromVersion: 3,
+      toVersion: CURRENT_SCHEMA_VERSION,
+      applied: [4, 5, 6],
+    });
     const revisionColumns = (
       owner.prepare('PRAGMA table_info(spec_revisions)').all() as Array<{ name: string }>
     ).map((column) => column.name);
@@ -914,5 +966,132 @@ describe('M4 spec patches: propose_spec_patch tool integration', () => {
     expect(badResult.status).toBe('completed');
     const badOutput = badResult.state.patch_result as { ok: boolean; status: string; code: string };
     expect(badOutput).toMatchObject({ ok: false, status: 'error', code: 'invalid_patch' });
+  });
+});
+
+describe('M4 spec patches: strict JSON values and decision races', () => {
+  it('rejects non-JSON patch values including NaN, Infinity, undefined, functions and class instances', () => {
+    const limits = {
+      maxOperations: 10,
+      maxPatchBytes: 4096,
+      maxPathLength: 256,
+      maxPathDepth: 8,
+    };
+    const invalidValues: unknown[] = [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      undefined,
+      () => 1,
+      Symbol('s'),
+      BigInt(1),
+      { nested: undefined },
+      { nested: Number.NaN },
+      [1, undefined],
+      new Date(),
+    ];
+    for (const value of invalidValues) {
+      expect(
+        () => validateJsonPatchOperations([{ op: 'add', path: '/x', value }], limits),
+        JSON.stringify(String(value)),
+      ).toThrowError(JsonPatchError);
+    }
+    expect(
+      validateJsonPatchOperations([{ op: 'add', path: '/x', value: { ok: [1, true, null, 's'] } }], limits),
+    ).toHaveLength(1);
+  });
+
+  it('rejects approval when stored specHash no longer matches and handles concurrent decision races', async () => {
+    const { owner } = setupEnv();
+    const baseSpec = singleReview();
+    const base = registerSpecRevision(owner, { workflowId: baseSpec.id, spec: baseSpec });
+
+    const pending = await proposeSpecPatch(
+      owner,
+      {
+        workflowId: baseSpec.id,
+        baseRevisionId: base.id,
+        patch: [{ op: 'replace', path: '/name', value: '哈希校验' }],
+        rationale: '校验哈希',
+        actor: 'agent',
+      },
+      { interactionMode: 'interactive' },
+    );
+    expect(pending.status).toBe('proposed');
+    owner
+      .prepare('UPDATE spec_revisions SET spec_hash = ? WHERE id = ?')
+      .run('sha256:not-matching', pending.revisionId);
+    const rejected = decideSpecPatch(owner, pending.revisionId, {
+      decision: 'approve',
+      actor: 'user',
+    });
+    expect(rejected).toMatchObject({ ok: false, status: 'rejected' });
+    expect(rejected.reason).toContain('specHash 不一致');
+    expect(getLatestApprovedSpecRevision(owner, baseSpec.id)?.id).toBe(base.id);
+
+    // Simulate another decider winning between read and conditional UPDATE.
+    const racyPending = await proposeSpecPatch(
+      owner,
+      {
+        workflowId: baseSpec.id,
+        baseRevisionId: base.id,
+        patch: [{ op: 'replace', path: '/name', value: '并发决定' }],
+        rationale: '并发决定',
+        actor: 'agent',
+      },
+      { interactionMode: 'interactive' },
+    );
+    expect(racyPending.status).toBe('proposed');
+    const events: Array<{ type: string }> = [];
+    const originalPrepare = owner.prepare.bind(owner);
+    const prototype = Object.getPrototypeOf(owner) as { prepare: (sql: string) => unknown };
+    let raced = false;
+    const spy = vi.spyOn(prototype, 'prepare').mockImplementation(function (
+      this: unknown,
+      sql: string,
+    ) {
+      const statement = originalPrepare(sql) as {
+        run: (...args: unknown[]) => { changes: number };
+      };
+      if (
+        !raced &&
+        sql.includes('UPDATE spec_revisions') &&
+        sql.includes("WHERE id = ? AND status = 'proposed'")
+      ) {
+        return {
+          ...statement,
+          run: (...args: unknown[]) => {
+            raced = true;
+            originalPrepare(
+              "UPDATE spec_revisions SET status = 'approved', decided_by = ?, decided_at = ? WHERE id = ?",
+            ).run('other-decider', new Date().toISOString(), args[4]);
+            return statement.run(...args);
+          },
+        };
+      }
+      return statement;
+    });
+    let result;
+    try {
+      result = decideSpecPatch(
+        owner,
+        racyPending.revisionId,
+        { decision: 'approve', actor: 'user' },
+        {
+          emitEvent: (type) => {
+            events.push({ type });
+          },
+        },
+      );
+    } finally {
+      spy.mockRestore();
+    }
+    expect(result).toMatchObject({
+      ok: true,
+      status: 'approved',
+      alreadyDecided: true,
+      actor: 'other-decider',
+    });
+    expect(events).toHaveLength(0);
   });
 });

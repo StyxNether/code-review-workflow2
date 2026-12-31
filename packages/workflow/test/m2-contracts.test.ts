@@ -17,7 +17,9 @@ import {
   shouldRetryAttempt,
   validateCodeResult,
   validateFixResult,
+  validateJsonSchemaValue,
   validateReviewResult,
+  validateWorkflowSpec,
   type Finding,
 } from '../src/index.js';
 
@@ -182,5 +184,164 @@ describe('M2 contracts: error classification & retry policy', () => {
     const fatal = classifyError(new Error('boom'));
     expect(fatal.category).toBe('fatal');
     expect(fatal.retryable).toBe(false);
+  });
+});
+
+
+describe('M2 contracts: residual hardening fixes', () => {
+  it('extracts line-based json fences even when string values contain triple backticks', () => {
+    const payload = {
+      findings: [
+        {
+          severity: '建议',
+          location: 'a.ts:1',
+          issue: '样式',
+          suggestion: '用 ```js\nconst a = 1;\n``` 包裹示例',
+        },
+      ],
+      summary: '检查完毕',
+    };
+    const fenced = `说明\n\`\`\`json\n${JSON.stringify(payload)}\n\`\`\`\n结束`;
+    expect(extractJsonFence(fenced)).toEqual({ ok: true, value: payload });
+
+    const unclosed = extractJsonFence('```json\n{"a":1}\n');
+    expect(unclosed.ok).toBe(false);
+    expect(unclosed.error).toContain('未闭合');
+
+    const inlineOpening = extractJsonFence('前缀 ```json\n{"a":1}\n```');
+    expect(inlineOpening.ok).toBe(false);
+    const badClosing = extractJsonFence('```json\n{"a":1}\n``` trailing');
+    expect(badClosing.ok).toBe(false);
+    expect(badClosing.error).toContain('未闭合');
+    expect(extractJsonFence('```json\n{"a":1}\n```   ').ok).toBe(true);
+  });
+
+  it('validates JSON schema numbers, enums and types strictly', () => {
+    expect(validateJsonSchemaValue({ minimum: 0 }, Number.NaN).ok).toBe(false);
+    expect(validateJsonSchemaValue({ maximum: 10 }, Number.POSITIVE_INFINITY).ok).toBe(false);
+    expect(validateJsonSchemaValue({ minimum: -5 }, Number.NEGATIVE_INFINITY).ok).toBe(false);
+    expect(validateJsonSchemaValue({ minimum: 0 }, 3).ok).toBe(true);
+
+    expect(validateJsonSchemaValue({ enum: [{ a: 1, b: 2 }] }, { b: 2, a: 1 }).ok).toBe(true);
+    expect(validateJsonSchemaValue({ enum: [null] }, Number.NaN).ok).toBe(false);
+    expect(validateJsonSchemaValue({ enum: [Number.NaN] }, null).ok).toBe(false);
+    expect(validateJsonSchemaValue({ enum: [1] }, Number.POSITIVE_INFINITY).ok).toBe(false);
+
+    expect(validateJsonSchemaValue({ type: 'strng' }, 'x').ok).toBe(false);
+    expect(validateJsonSchemaValue({ type: ['string', 'weird'] }, 'x').ok).toBe(false);
+    expect(validateJsonSchemaValue({ type: 'string', pattern: '^a' }, 'abc').ok).toBe(false);
+  });
+
+  it('rejects unsupported JSON Schema keywords during Spec validation', () => {
+    const base = {
+      specVersion: 1,
+      id: 'schema-test',
+      name: 'schema',
+      roles: [{ id: 'reviewer', prompt: '审查', tools: [], permissions: 'auto' }],
+      state: { out: { reducer: { kind: 'replace' }, type: 'json', initial: null } },
+      nodes: [
+        {
+          id: 'n',
+          type: 'agent',
+          role: 'reviewer',
+          task: '输出',
+          outputs: ['out'],
+          contract: 'c',
+        },
+      ],
+      edges: [],
+      entry: 'n',
+      limits: {},
+      contracts: { c: { type: 'object', required: ['ok'] } },
+    };
+    expect(validateWorkflowSpec(base).valid).toBe(true);
+    const unsupported: Array<[string, unknown]> = [
+      ['pattern', '^a'],
+      ['const', 1],
+      ['anyOf', [{ type: 'string' }]],
+      ['oneOf', [{ type: 'string' }]],
+      ['allOf', [{ type: 'string' }]],
+      ['format', 'email'],
+      ['minProperties', 1],
+      ['uniqueItems', true],
+    ];
+    for (const [keyword, value] of unsupported) {
+      const spec = {
+        ...base,
+        contracts: { c: { type: 'object', [keyword]: value } },
+      };
+      const result = validateWorkflowSpec(spec);
+      expect(result.valid, keyword).toBe(false);
+      expect(result.errors.join(' '), keyword).toContain(`不支持的 JSON Schema 关键字 "${keyword}"`);
+    }
+  });
+
+  it('classifies only explicit abort/cancel errors as cancelled and defaults retryable by category', () => {
+    const networkAborted = Object.assign(new Error('socket hang up: request aborted'), {
+      code: 'ECONNRESET',
+    });
+    expect(classifyError(networkAborted).category).toBe('fatal');
+    const cancelledMessage = new Error('request cancelled by upstream');
+    expect(classifyError(cancelledMessage).category).toBe('fatal');
+    const transient = Object.assign(new Error('service temporarily aborted'), { status: 503 });
+    expect(classifyError(transient).category).toBe('retryable');
+
+    const abortError = Object.assign(new Error('stopped'), { name: 'AbortError' });
+    expect(classifyError(abortError)).toBeInstanceOf(CancelledError);
+    const abortCode = Object.assign(new Error('stopped'), { code: 'ABORT_ERR' });
+    expect(classifyError(abortCode).category).toBe('cancelled');
+    const cancelCode = Object.assign(new Error('stopped'), { code: 'cancelled' });
+    expect(classifyError(cancelCode).category).toBe('cancelled');
+    const flagged = Object.assign(new Error('stopped'), { cancelled: true });
+    expect(classifyError(flagged).category).toBe('cancelled');
+
+    const retryableCategory = Object.assign(new Error('again'), { category: 'retryable' });
+    const classified = classifyError(retryableCategory);
+    expect(classified.category).toBe('retryable');
+    expect(classified.retryable).toBe(true);
+    const explicitNonRetryable = Object.assign(new Error('again'), {
+      category: 'retryable',
+      retryable: false,
+    });
+    expect(classifyError(explicitNonRetryable).retryable).toBe(false);
+  });
+
+  it('validates fix summary, trims deletion paths and checks deletion finding ids', () => {
+    expect(validateFixResult({ fixes: [], summary: '   ' }).ok).toBe(false);
+    expect(validateFixResult({ fixes: [], summary: 123 }).ok).toBe(false);
+    expect(validateFixResult({ fixes: [], summary: '完成' }).ok).toBe(true);
+
+    expect(validateFixResult({ fixes: [], deleted: [{ path: '   ' }] }).ok).toBe(false);
+    const trimmed = validateFixResult({
+      fixes: [],
+      deleted: [{ path: '  old.ts  ', reason: 'x' }, '  next.ts  '],
+    });
+    expect(trimmed.ok).toBe(true);
+    expect(trimmed.value?.deleted.map((item) => item.path)).toEqual(['old.ts', 'next.ts']);
+
+    const unknownDeletionId = validateFixResult(
+      {
+        fixes: [{ finding_id: 'f-1', status: 'fixed', note: 'done' }],
+        deleted: [{ path: 'old.ts', finding_id: 'f-9' }],
+      },
+      { requiredFindingIds: ['f-1'], allowedFindingIds: ['f-1'] },
+    );
+    expect(unknownDeletionId.ok).toBe(false);
+    expect(unknownDeletionId.errors.join(' ')).toContain('未知 finding_id "f-9"');
+    expect(
+      validateFixResult(
+        {
+          fixes: [{ finding_id: 'f-1', status: 'fixed', note: 'done' }],
+          deleted: [{ path: 'old.ts', finding_id: 'f-1' }],
+        },
+        { requiredFindingIds: ['f-1'] },
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateFixResult({
+        fixes: [],
+        deleted: [{ path: 'old.ts', finding_id: '   ' }],
+      }).ok,
+    ).toBe(false);
   });
 });

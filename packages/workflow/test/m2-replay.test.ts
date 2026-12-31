@@ -6,8 +6,10 @@ import {
   CrashSignalError,
   NodeExecutionError,
   ScriptedChatModel,
+  SqliteNodeContextStore,
   StepJournalService,
   closeAllSqliteOwners,
+  computePromptState,
   computeSpecHash,
   createFakeCoreRuntime,
   createInitialState,
@@ -16,6 +18,7 @@ import {
   getSqliteOwner,
   migrateSqliteSchema,
   parseWorkflowSpec,
+  type CoreRuntimePort,
 } from '../src/index.js';
 
 const tempDirs: string[] = [];
@@ -267,5 +270,435 @@ describe('M2 persistent execution replay', () => {
     expect(workLog.outcome).toBe('failed');
     expect(workLog.error?.code).toBe('tool_interrupted');
     expect(NodeExecutionError).toBeDefined();
+  });
+});
+
+function editingSpec() {
+  return parseWorkflowSpec({
+    specVersion: 1,
+    id: 'replay-edit-demo',
+    name: '写工具重放',
+    roles: [
+      {
+        id: 'encoder',
+        prompt: '编码',
+        tools: ['write_file', 'edit_file', 'apply_patch'],
+        permissions: 'auto',
+      },
+    ],
+    state: {
+      code_v1: { reducer: { kind: 'replace' }, type: 'ref', initial: null },
+    },
+    nodes: [
+      {
+        id: 'encode',
+        type: 'agent',
+        role: 'encoder',
+        task: '修改文件',
+        outputs: ['code_v1'],
+        contract: 'code_result',
+      },
+    ],
+    edges: [],
+    entry: 'encode',
+    limits: { maxNodeExecutions: 5, maxSteps: 20, maxToolRounds: 8, maxTotalTokens: 100_000 },
+  });
+}
+
+function resetToolStepToIntent(
+  owner: ReturnType<typeof setupEnv>['owner'],
+  runId: string,
+  attemptKey: string,
+  ordinal: number,
+): void {
+  const rows = owner
+    .prepare(
+      "SELECT idempotency_key FROM step_journal WHERE run_id = ? AND attempt_key = ? AND step_kind = 'tool' ORDER BY step_seq ASC",
+    )
+    .all(runId, attemptKey) as Array<{ idempotency_key: string }>;
+  const target = rows[ordinal];
+  expect(target).toBeDefined();
+  owner
+    .prepare(
+      "UPDATE step_journal SET status = 'intent', result_json = NULL, result_ref = NULL, committed_at = NULL WHERE idempotency_key = ?",
+    )
+    .run(target!.idempotency_key);
+}
+
+function toolEventStatuses(runDir: string, attemptKey: string): string[] {
+  const raw = fs.readFileSync(path.join(runDir, 'worklogs', 'encode@1', `${attemptKey}.jsonl`), 'utf8');
+  const record = JSON.parse(raw.trim().split('\n').pop()!) as {
+    toolEvents?: Array<{ status: string }>;
+  };
+  return (record.toolEvents ?? []).map((event) => event.status);
+}
+
+describe('M2 crash replay of staging write tools', () => {
+  it('replays edit_file idempotently even when newText still contains oldText', async () => {
+    const { dir, owner, runId, runsRoot, runDir } = setupEnv();
+    const spec = editingSpec();
+    const specHash = computeSpecHash(spec);
+    const node = spec.nodes[0]!;
+    const state = createInitialState(spec, {});
+    // Two sequential model rounds: first write, second edit.
+    const perCallModel = new ScriptedChatModel((callIndex) => {
+      if (callIndex === 0) {
+        return {
+          toolCalls: [{ id: 'w1', name: 'write_file', arguments: { path: 'src/a.ts', content: 'X' } }],
+        };
+      }
+      if (callIndex === 1) {
+        return {
+          toolCalls: [
+            { id: 'e1', name: 'edit_file', arguments: { path: 'src/a.ts', oldText: 'X', newText: 'XX' } },
+          ],
+        };
+      }
+      return { content: fence({ files: [{ path: 'src/a.ts' }], summary: 'done' }) };
+    });
+    const core = createFakeCoreRuntime({ llm: perCallModel, appHome: dir });
+    let toolSteps = 0;
+    const bundle1 = createWorkflowHost({
+      owner,
+      core,
+      runId,
+      runDir,
+      runsRoot,
+      spec,
+      specHash,
+      testHooks: {
+        afterStep: (kind) => {
+          if (kind === 'tool') {
+            toolSteps += 1;
+            if (toolSteps === 2) throw new CrashSignalError('crash after edit write');
+          }
+        },
+      },
+    });
+    const exec1 = createNodeExecutors(bundle1.host)[node.id]!;
+    await expect(exec1({ node, spec, state })).rejects.toBeInstanceOf(CrashSignalError);
+    expect(perCallModel.callCount).toBe(2);
+    expect(
+      fs.readFileSync(path.join(runDir, '.staging/encode@1/encode@1@1/src/a.ts'), 'utf8'),
+    ).toBe('XX');
+    // Simulate a crash between the staging write and the step commit.
+    resetToolStepToIntent(owner, runId, 'encode@1@1', 1);
+
+    const bundle2 = createWorkflowHost({
+      owner,
+      core,
+      runId,
+      runDir,
+      runsRoot,
+      spec,
+      specHash,
+    });
+    const delta = await createNodeExecutors(bundle2.host)[node.id]!({ node, spec, state });
+    expect(delta.code_v1).toMatchObject({ kind: 'version', ref: 'code_v1' });
+    expect(
+      fs.readFileSync(path.join(runDir, 'workspace/code_v1/src/a.ts'), 'utf8'),
+    ).toBe('XX');
+    expect(toolEventStatuses(runDir, 'encode@1@1')).toEqual(['ok', 'ok']);
+    expect(perCallModel.callCount).toBe(3);
+  });
+
+  it('replays multi-file apply_patch idempotently and keeps failed patches atomic', async () => {
+    const { dir, owner, runId, runsRoot, runDir } = setupEnv();
+    const spec = editingSpec();
+    const specHash = computeSpecHash(spec);
+    const node = spec.nodes[0]!;
+    const state = createInitialState(spec, {});
+    const patch = [
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1,2 +1,2 @@',
+      '-alpha',
+      '+ALPHA',
+      ' beta',
+      '--- a/src/b.ts',
+      '+++ b/src/b.ts',
+      '@@ -1,2 +1,2 @@',
+      '-one',
+      '+ONE',
+      ' two',
+      '',
+    ].join('\n');
+    const perCallModel = new ScriptedChatModel((callIndex) => {
+      if (callIndex === 0) {
+        return {
+          toolCalls: [{ id: 'w1', name: 'write_file', arguments: { path: 'src/a.ts', content: 'alpha\nbeta\n' } }],
+        };
+      }
+      if (callIndex === 1) {
+        return {
+          toolCalls: [{ id: 'w2', name: 'write_file', arguments: { path: 'src/b.ts', content: 'one\ntwo\n' } }],
+        };
+      }
+      if (callIndex === 2) {
+        return { toolCalls: [{ id: 'p1', name: 'apply_patch', arguments: { patch } }] };
+      }
+      return {
+        content: fence({
+          files: [{ path: 'src/a.ts' }, { path: 'src/b.ts' }],
+          summary: 'patched',
+        }),
+      };
+    });
+    const core = createFakeCoreRuntime({ llm: perCallModel, appHome: dir });
+    let toolSteps = 0;
+    const bundle1 = createWorkflowHost({
+      owner,
+      core,
+      runId,
+      runDir,
+      runsRoot,
+      spec,
+      specHash,
+      testHooks: {
+        afterStep: (kind) => {
+          if (kind === 'tool') {
+            toolSteps += 1;
+            if (toolSteps === 3) throw new CrashSignalError('crash after patch write');
+          }
+        },
+      },
+    });
+    const exec1 = createNodeExecutors(bundle1.host)[node.id]!;
+    await expect(exec1({ node, spec, state })).rejects.toBeInstanceOf(CrashSignalError);
+    expect(perCallModel.callCount).toBe(3);
+    resetToolStepToIntent(owner, runId, 'encode@1@1', 2);
+
+    const bundle2 = createWorkflowHost({
+      owner,
+      core,
+      runId,
+      runDir,
+      runsRoot,
+      spec,
+      specHash,
+    });
+    const delta = await createNodeExecutors(bundle2.host)[node.id]!({ node, spec, state });
+    expect(delta.code_v1).toMatchObject({ kind: 'version', ref: 'code_v1' });
+    expect(
+      fs.readFileSync(path.join(runDir, 'workspace/code_v1/src/a.ts'), 'utf8'),
+    ).toBe('ALPHA\nbeta\n');
+    expect(
+      fs.readFileSync(path.join(runDir, 'workspace/code_v1/src/b.ts'), 'utf8'),
+    ).toBe('ONE\ntwo\n');
+    expect(toolEventStatuses(runDir, 'encode@1@1')).toEqual(['ok', 'ok', 'ok']);
+  });
+});
+
+describe('M3/M4 replay safety after compaction and external side effects', () => {
+  function longTaskSpec(roleTools: string[], contract?: string) {
+    return parseWorkflowSpec({
+      specVersion: 1,
+      id: 'compaction-replay',
+      name: '压缩重放',
+      roles: [
+        {
+          id: 'worker',
+          prompt: '工作',
+          tools: roleTools,
+          permissions: 'auto',
+        },
+      ],
+      state: {
+        out: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+        code_v1: { reducer: { kind: 'replace' }, type: 'ref', initial: null },
+      },
+      nodes: [
+        {
+          id: 'encode',
+          type: 'agent',
+          role: 'worker',
+          task: `任务：${'请检查并修改这个很长的文件内容。'.repeat(12)}`,
+          inputs: [],
+          outputs: contract === 'code_result' ? ['code_v1'] : ['out'],
+          ...(contract !== undefined ? { contract } : {}),
+        },
+      ],
+      edges: [],
+      entry: 'encode',
+      limits: { maxNodeExecutions: 5, maxSteps: 20, maxToolRounds: 8, maxTotalTokens: 200_000 },
+    });
+  }
+
+  it('keeps the persisted task/status tail in the current epoch after compaction crash replay', async () => {
+    const { dir, owner, runId, runsRoot, runDir } = setupEnv();
+    const spec = longTaskSpec(['write_file']);
+    const specHash = computeSpecHash(spec);
+    const node = spec.nodes[0]!;
+    const state = createInitialState(spec, {});
+    const model1 = new ScriptedChatModel([
+      {
+        toolCalls: [
+          { id: 'w1', name: 'write_file', arguments: { path: 'src/a.ts', content: 'x' } },
+        ],
+      },
+      { content: 'never' },
+    ]);
+    const core1 = createFakeCoreRuntime({ llm: model1, appHome: dir });
+    const bundle1 = createWorkflowHost({
+      owner,
+      core: core1,
+      runId,
+      runDir,
+      runsRoot,
+      spec,
+      specHash,
+      contextTokenBudget: 60,
+      testHooks: {
+        afterStep: (kind) => {
+          if (kind === 'tool') throw new CrashSignalError('crash after compaction tool');
+        },
+      },
+    });
+    await expect(
+      createNodeExecutors(bundle1.host)[node.id]!({ node, spec, state }),
+    ).rejects.toBeInstanceOf(CrashSignalError);
+    const store = new SqliteNodeContextStore(owner);
+    const contextKey = `${runId}:encode`;
+    const epochs = store.listEpochs(contextKey);
+    expect(epochs.length).toBeGreaterThanOrEqual(2);
+    const currentEpoch = epochs[epochs.length - 1]!.epochNo;
+
+    const model2 = new ScriptedChatModel([{ content: '恢复完成' }]);
+    const core2 = createFakeCoreRuntime({ llm: model2, appHome: dir });
+    const bundle2 = createWorkflowHost({
+      owner,
+      core: core2,
+      runId,
+      runDir,
+      runsRoot,
+      spec,
+      specHash,
+      contextTokenBudget: 60,
+    });
+    const delta = await createNodeExecutors(bundle2.host)[node.id]!({ node, spec, state });
+    expect(delta.out).toBe('恢复完成');
+    const resumedRequest = model2.requests[0]!.map((message) => message.content).join('\n');
+    expect(resumedRequest).toContain('<agent_status>');
+    expect(resumedRequest).toContain('任务：');
+    const currentUserRows = store
+      .listMessages(contextKey, currentEpoch, { attemptKey: 'encode@1@1' })
+      .filter((row) => row.status === 'committed' && row.role === 'user');
+    expect(currentUserRows.some((row) => row.contentRef.includes('agent_status'))).toBe(true);
+  });
+
+  it('detects journal request drift when the prompt summary changes on replay', async () => {
+    const { dir, owner, runId, runsRoot, runDir } = setupEnv();
+    const spec = longTaskSpec(['write_file']);
+    const specHash = computeSpecHash(spec);
+    const node = spec.nodes[0]!;
+    const state = createInitialState(spec, {});
+    const model1 = new ScriptedChatModel([
+      {
+        toolCalls: [
+          { id: 'w1', name: 'write_file', arguments: { path: 'src/a.ts', content: 'x' } },
+        ],
+      },
+      { content: 'never' },
+    ]);
+    const core1 = createFakeCoreRuntime({ llm: model1, appHome: dir });
+    const bundle1 = createWorkflowHost({
+      owner,
+      core: core1,
+      runId,
+      runDir,
+      runsRoot,
+      spec,
+      specHash,
+      contextTokenBudget: 60,
+      testHooks: {
+        afterStep: (kind) => {
+          if (kind === 'tool') throw new CrashSignalError('crash after compaction tool');
+        },
+      },
+    });
+    await expect(
+      createNodeExecutors(bundle1.host)[node.id]!({ node, spec, state }),
+    ).rejects.toBeInstanceOf(CrashSignalError);
+    const store = new SqliteNodeContextStore(owner);
+    const contextKey = `${runId}:encode`;
+    const epochs = store.listEpochs(contextKey);
+    const current = epochs[epochs.length - 1]!;
+    const summaryRow = store
+      .listMessages(contextKey, current.epochNo)
+      .find((row) => row.role === 'system');
+    expect(summaryRow).toBeDefined();
+    // Mutate the summary content and refresh the epoch fingerprint so only the
+    // journal request fingerprint can catch the drift on replay.
+    owner
+      .prepare('UPDATE node_messages SET content_ref = ? WHERE id = ?')
+      .run('summary:篡改后的摘要内容', summaryRow!.id);
+    const updated = computePromptState(store, {
+      contextKey,
+      epochNo: current.epochNo,
+      rolePrefixFingerprint: current.newRolePrefixFp ?? 'sha256:role',
+      estimateTokens: (text) => core1.context.estimateTokens(text),
+    });
+    owner
+      .prepare('UPDATE node_context_epochs SET new_request_prefix_fp = ? WHERE context_key = ? AND epoch_no = ?')
+      .run(updated.requestPrefixFingerprint, contextKey, current.epochNo);
+
+    const model2 = new ScriptedChatModel([{ content: '不应到达' }]);
+    const core2 = createFakeCoreRuntime({ llm: model2, appHome: dir });
+    const bundle2 = createWorkflowHost({
+      owner,
+      core: core2,
+      runId,
+      runDir,
+      runsRoot,
+      spec,
+      specHash,
+      contextTokenBudget: 60,
+    });
+    await expect(
+      createNodeExecutors(bundle2.host)[node.id]!({ node, spec, state }),
+    ).rejects.toMatchObject({ code: 'replay_prefix_drift' });
+    expect(model2.callCount).toBe(0);
+  });
+
+  it('does not auto-retry a node after an external side-effect tool executed', async () => {
+    const { dir, owner, runId, runsRoot, runDir } = setupEnv();
+    const spec = longTaskSpec(['run_command'], 'code_result');
+    const specHash = computeSpecHash(spec);
+    const node = spec.nodes[0]!;
+    const state = createInitialState(spec, {});
+    let commandRuns = 0;
+    const model = new ScriptedChatModel([
+      { toolCalls: [{ id: 'c1', name: 'run_command', arguments: { command: 'node -e "process.exit(0)"' } }] },
+      { content: 'invalid-contract' },
+      { toolCalls: [{ id: 'c2', name: 'run_command', arguments: { command: 'node -e "process.exit(0)"' } }] },
+      { content: fence({ files: [{ path: 'src/a.ts' }], summary: 'should not run' }) },
+    ]);
+    const core: CoreRuntimePort = createFakeCoreRuntime({ llm: model, appHome: dir });
+    const bundle = createWorkflowHost({
+      owner,
+      core,
+      runId,
+      runDir,
+      runsRoot,
+      spec,
+      specHash,
+      toolOverrides: {
+        run_command: async () => {
+          commandRuns += 1;
+          return { ok: true, content: 'ran' };
+        },
+      },
+    });
+    await expect(
+      createNodeExecutors(bundle.host)[node.id]!({ node, spec, state }),
+    ).rejects.toMatchObject({ category: 'contract' });
+    expect(commandRuns).toBe(1);
+    expect(model.callCount).toBe(2);
+    expect(bundle.attempts.listAttempts(runId, 'encode')).toHaveLength(1);
+    const log = fs.readFileSync(
+      path.join(runDir, 'worklogs/encode@1/encode@1@1.jsonl'),
+      'utf8',
+    );
+    expect(log).toContain('retry.blocked');
   });
 });

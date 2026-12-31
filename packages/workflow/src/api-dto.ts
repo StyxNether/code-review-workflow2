@@ -334,6 +334,10 @@ export interface RunDetailDto {
 export interface RunEventsResponseDto {
   events: EventEnvelopeV1[];
   lastSeq: number;
+  /** True when more events exist after `lastSeq` (bounded pagination). */
+  hasMore?: boolean;
+  /** Effective page size used for this response. */
+  limit?: number;
 }
 
 export interface RunSpecResponseDto {
@@ -344,6 +348,8 @@ export interface RunSpecResponseDto {
   spec: WorkflowSpec;
   mermaid: string;
   source: 'snapshot';
+  /** Present when the persisted snapshot could not be validated and was degraded. */
+  specSnapshotWarning?: string;
 }
 
 export interface RunDiffFileDto {
@@ -558,6 +564,9 @@ export interface ReviewSummaryDto {
 
 export interface ReviewsResponseDto {
   reviews: ReviewSummaryDto[];
+  total?: number;
+  limit?: number;
+  offset?: number;
 }
 
 export interface UsageRunSummaryDto {

@@ -1,6 +1,10 @@
 import { z } from 'zod';
 import { SEVERITIES, type Finding, type FindingsState, type FixItem } from './state.js';
 import type { ErrorCategory, RetryPolicy } from './spec.js';
+import {
+  SUPPORTED_JSON_SCHEMA_TYPES,
+  validateJsonSchemaDefinition,
+} from './spec-schema.js';
 
 /**
  * Structured node contracts (Design §6): ReviewResult / FixResult / CodeResult,
@@ -82,15 +86,32 @@ export function classifyError(error: unknown): NodeExecutionError {
   if (error instanceof Error) {
     const name = error.name;
     const message = error.message;
-    if (name === 'AbortError' || /aborted|abort/i.test(name) || /cancelled|已取消/i.test(message)) {
-      return new CancelledError(message);
-    }
     const maybe = error as Error & {
       category?: unknown;
       code?: unknown;
       retryable?: unknown;
       status?: unknown;
+      cancelled?: unknown;
+      signal?: { readonly aborted?: unknown };
     };
+    const code = typeof maybe.code === 'string' ? maybe.code : '';
+    // Only explicit abort/cancel errors are cancellations; ordinary network
+    // errors whose message mentions "aborted"/"cancelled" stay fatal/retryable.
+    const explicitAbort =
+      name === 'AbortError' ||
+      name === 'APIUserAbortError' ||
+      name === 'CancelledError' ||
+      name === 'CanceledError' ||
+      code === 'ABORT_ERR' ||
+      code === 'aborted' ||
+      code === 'cancelled' ||
+      code === 'ERR_ABORTED' ||
+      code === 'ERR_CANCELED' ||
+      maybe.cancelled === true ||
+      maybe.signal?.aborted === true;
+    if (explicitAbort) {
+      return new CancelledError(message);
+    }
     if (
       maybe.category === 'retryable' ||
       maybe.category === 'contract' ||
@@ -101,9 +122,13 @@ export function classifyError(error: unknown): NodeExecutionError {
     ) {
       return new NodeExecutionError(
         maybe.category,
-        typeof maybe.code === 'string' && maybe.code.length > 0 ? maybe.code : 'node_error',
+        code.length > 0 ? code : 'node_error',
         message,
-        { retryable: maybe.retryable === true },
+        typeof maybe.retryable === 'boolean'
+          ? { retryable: maybe.retryable }
+          : maybe.category === 'retryable'
+            ? {}
+            : { retryable: false },
       );
     }
     const status = typeof maybe.status === 'number' ? maybe.status : undefined;
@@ -111,12 +136,9 @@ export function classifyError(error: unknown): NodeExecutionError {
       maybe.retryable === true ||
       (status !== undefined && (status === 408 || status === 429 || status >= 500));
     if (transient) {
-      return new RetryableNodeError(
-        typeof maybe.code === 'string' && maybe.code.length > 0 ? maybe.code : 'retryable_error',
-        message,
-      );
+      return new RetryableNodeError(code.length > 0 ? code : 'retryable_error', message);
     }
-    return new NodeExecutionError('fatal', typeof maybe.code === 'string' ? maybe.code : 'node_error', message, {
+    return new NodeExecutionError('fatal', code.length > 0 ? code : 'node_error', message, {
       retryable: false,
     });
   }
@@ -173,14 +195,31 @@ export interface JsonFenceResult {
 
 /**
  * Extracts the unique ```json fenced block from a final answer and parses it.
- * Zero/multiple fences, non-json fences or invalid JSON are contract errors.
+ * Fences are line-based: an opening fence must start a line, and a closing
+ * fence must be a line containing only three backticks, so backticks inside JSON
+ * string values (e.g. markdown in a suggestion) never terminate the block.
+ * Zero/multiple fences, unclosed/non-json fences or invalid JSON are contract errors.
  */
 export function extractJsonFence(text: string): JsonFenceResult {
-  const fencePattern = /```([^\r\n`]*)\r?\n([\s\S]*?)```/g;
+  const lines = text.split(/\r?\n/);
   const fences: Array<{ info: string; body: string }> = [];
-  let match: RegExpExecArray | null;
-  while ((match = fencePattern.exec(text)) !== null) {
-    fences.push({ info: (match[1] ?? '').trim().toLowerCase(), body: match[2] ?? '' });
+  let open: { info: string; body: string[] } | undefined;
+  for (const line of lines) {
+    if (open === undefined) {
+      if (line.startsWith('```')) {
+        open = { info: line.slice(3).trim().toLowerCase(), body: [] };
+      }
+      continue;
+    }
+    if (line.trim() === '```') {
+      fences.push({ info: open.info, body: open.body.join('\n') });
+      open = undefined;
+      continue;
+    }
+    open.body.push(line);
+  }
+  if (open !== undefined) {
+    return { ok: false, error: '最终回答的代码围栏未闭合（缺少独占一行的结束 ```）' };
   }
   if (fences.length === 0) {
     return { ok: false, error: '最终回答缺少 ```json 代码围栏' };
@@ -460,6 +499,17 @@ export function validateFixResult(
   }
   const errors: string[] = [];
   warnings.push(...unknownKeyWarnings(raw, FIX_ALLOWED_TOP_KEYS, 'fix_result'));
+  if (record.summary !== undefined) {
+    if (typeof record.summary !== 'string' || record.summary.trim().length === 0) {
+      errors.push('fix_result.summary 必须是非空字符串');
+    }
+  }
+  const hasFindingOptions =
+    options.requiredFindingIds !== undefined || options.allowedFindingIds !== undefined;
+  const allowed = hasFindingOptions
+    ? new Set(options.allowedFindingIds ?? options.requiredFindingIds ?? [])
+    : undefined;
+  const required = new Set(options.requiredFindingIds ?? []);
   const fixes: FixItem[] = [];
   record.fixes.forEach((item, index) => {
     const parsed = FixItemInputSchema.safeParse(item);
@@ -488,10 +538,11 @@ export function validateFixResult(
     } else {
       record.deleted.forEach((entry, index) => {
         if (typeof entry === 'string') {
-          if (entry.trim().length === 0) {
+          const trimmed = entry.trim();
+          if (trimmed.length === 0) {
             errors.push(`fix_result.deleted[${index}]: 路径不能为空`);
           } else {
-            deleted.push({ path: entry, reason: '' });
+            deleted.push({ path: trimmed, reason: '' });
           }
           return;
         }
@@ -500,10 +551,29 @@ export function validateFixResult(
           errors.push(`fix_result.deleted[${index}]: 必须是路径字符串或 { path, reason?, finding_id? }`);
           return;
         }
+        const trimmedPath = parsed.data.path.trim();
+        if (trimmedPath.length === 0) {
+          errors.push(`fix_result.deleted[${index}]: 路径不能为空`);
+          return;
+        }
+        let findingId: string | undefined;
+        if (parsed.data.finding_id !== undefined) {
+          findingId = parsed.data.finding_id.trim();
+          if (findingId.length === 0) {
+            errors.push(`fix_result.deleted[${index}].finding_id 不能为空`);
+            return;
+          }
+          if (allowed !== undefined && !allowed.has(findingId)) {
+            errors.push(
+              `fix_result.deleted[${index}] 引用了未知 finding_id "${findingId}"`,
+            );
+            return;
+          }
+        }
         deleted.push({
-          path: parsed.data.path,
+          path: trimmedPath,
           reason: parsed.data.reason ?? '',
-          ...(parsed.data.finding_id !== undefined ? { findingId: parsed.data.finding_id } : {}),
+          ...(findingId !== undefined ? { findingId } : {}),
         });
       });
     }
@@ -511,9 +581,7 @@ export function validateFixResult(
 
   if (errors.length > 0) return { ok: false, errors, warnings };
 
-  if (options.requiredFindingIds !== undefined || options.allowedFindingIds !== undefined) {
-    const allowed = new Set(options.allowedFindingIds ?? options.requiredFindingIds ?? []);
-    const required = new Set(options.requiredFindingIds ?? []);
+  if (hasFindingOptions && allowed !== undefined) {
     const seen = new Map<string, number>();
     for (const fix of fixes) {
       seen.set(fix.finding_id, (seen.get(fix.finding_id) ?? 0) + 1);
@@ -650,10 +718,33 @@ export function checkCodeResultAgainstFiles(
   return undefined;
 }
 
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (typeof a === 'number' && typeof b === 'number') {
+    return Number.isFinite(a) && Number.isFinite(b) && a === b;
+  }
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, index) => jsonValuesEqual(item, b[index]));
+  }
+  if (typeof a === 'object' && typeof b === 'object' && !Array.isArray(a) && !Array.isArray(b)) {
+    const aRecord = a as Record<string, unknown>;
+    const bRecord = b as Record<string, unknown>;
+    const aKeys = Object.keys(aRecord);
+    const bKeys = Object.keys(bRecord);
+    if (aKeys.length !== bKeys.length) return false;
+    return aKeys.every(
+      (key) => Object.hasOwn(bRecord, key) && jsonValuesEqual(aRecord[key], bRecord[key]),
+    );
+  }
+  return false;
+}
+
 /**
  * Validates a value against a JSON-Schema-like contract object (supported
  * subset: type, enum, required, properties, additionalProperties, items,
- * minLength/maxLength, minimum/maximum, minItems/maxItems).
+ * minLength/maxLength, minimum/maximum, minItems/maxItems). Unsupported
+ * keywords are rejected instead of silently ignored.
  */
 export function validateJsonSchemaValue(
   schema: unknown,
@@ -661,6 +752,20 @@ export function validateJsonSchemaValue(
 ): ContractValidationResult<unknown> {
   const errors: string[] = [];
   const warnings: string[] = [];
+  if (schema === undefined || schema === null || schema === true) {
+    return { ok: true, value: raw, errors, warnings };
+  }
+  if (schema === false) {
+    return { ok: false, errors: ['结果: 不允许任何值'], warnings };
+  }
+  const definitionIssues = validateJsonSchemaDefinition(schema, '结果');
+  if (definitionIssues.length > 0) {
+    return {
+      ok: false,
+      errors: definitionIssues.map((issue) => `${issue.path}: ${issue.message}`),
+      warnings,
+    };
+  }
   const check = (node: unknown, value: unknown, path: string): void => {
     if (node === true || node === undefined || node === null) return;
     if (node === false) {
@@ -669,19 +774,21 @@ export function validateJsonSchemaValue(
     }
     if (typeof node !== 'object' || Array.isArray(node)) return;
     const s = node as Record<string, unknown>;
-    if (
-      Array.isArray(s.enum) &&
-      !s.enum.some((candidate) => JSON.stringify(candidate) === JSON.stringify(value))
-    ) {
+    if (Array.isArray(s.enum) && !s.enum.some((candidate) => jsonValuesEqual(candidate, value))) {
       errors.push(`${path}: 必须是枚举值之一 ${JSON.stringify(s.enum)}`);
     }
     const type = s.type;
-    const types = Array.isArray(type)
-      ? type.filter((entry): entry is string => typeof entry === 'string')
-      : typeof type === 'string'
-        ? [type]
-        : [];
-    if (types.length > 0) {
+    if (type !== undefined) {
+      const types = Array.isArray(type)
+        ? type.filter((entry): entry is string => typeof entry === 'string')
+        : typeof type === 'string'
+          ? [type]
+          : [];
+      const unknownTypes = types.filter((entry) => !SUPPORTED_JSON_SCHEMA_TYPES.has(entry));
+      if (unknownTypes.length > 0) {
+        errors.push(`${path}: 不支持的 JSON Schema type ${unknownTypes.join(', ')}`);
+        return;
+      }
       const matches = types.some((entry) => {
         switch (entry) {
           case 'object':
@@ -699,7 +806,7 @@ export function validateJsonSchemaValue(
           case 'null':
             return value === null;
           default:
-            return true;
+            return false;
         }
       });
       if (!matches) {
@@ -747,11 +854,15 @@ export function validateJsonSchemaValue(
       }
     }
     if (typeof value === 'number') {
-      if (typeof s.minimum === 'number' && value < s.minimum) {
-        errors.push(`${path}: 小于最小值 ${s.minimum}`);
-      }
-      if (typeof s.maximum === 'number' && value > s.maximum) {
-        errors.push(`${path}: 大于最大值 ${s.maximum}`);
+      if (!Number.isFinite(value)) {
+        errors.push(`${path}: 数字必须有限（不允许 NaN/Infinity）`);
+      } else {
+        if (typeof s.minimum === 'number' && value < s.minimum) {
+          errors.push(`${path}: 小于最小值 ${s.minimum}`);
+        }
+        if (typeof s.maximum === 'number' && value > s.maximum) {
+          errors.push(`${path}: 大于最大值 ${s.maximum}`);
+        }
       }
     }
     if (Array.isArray(value)) {

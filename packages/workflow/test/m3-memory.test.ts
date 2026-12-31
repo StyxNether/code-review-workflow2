@@ -27,20 +27,60 @@ afterEach(() => {
   }
 });
 
+type MemoryOwner = ReturnType<typeof getSqliteOwner>;
+
+function wrapOwner(
+  owner: MemoryOwner,
+  hooks: {
+    readonly blockPrepare?: (sql: string) => boolean;
+    readonly afterTransaction?: (callIndex: number) => void;
+  },
+): MemoryOwner {
+  const originalPrepare = owner.prepare.bind(owner);
+  const originalTransaction = owner.transaction.bind(owner);
+  let transactionCount = 0;
+  return new Proxy(owner, {
+    get(target, prop, receiver) {
+      if (prop === 'prepare') {
+        return (sql: string) => {
+          if (hooks.blockPrepare?.(sql) === true) {
+            throw new Error(`injected prepare failure: ${sql.slice(0, 60)}`);
+          }
+          return originalPrepare(sql);
+        };
+      }
+      if (prop === 'transaction') {
+        return <T>(fn: () => T, options?: Parameters<MemoryOwner['transaction']>[1]): T => {
+          const result = originalTransaction(fn, options);
+          transactionCount += 1;
+          hooks.afterTransaction?.(transactionCount);
+          return result;
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
 function setupMemory(options: {
   readonly limits?: Partial<Record<keyof typeof ROLE_MEMORY_LIMITS, number>>;
   readonly clock?: { current: string };
+  readonly lockStaleMs?: number;
+  readonly wrapOwner?: (owner: MemoryOwner) => MemoryOwner;
 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crw2-m3-memory-'));
   tempDirs.push(dir);
   const owner = getSqliteOwner(path.join(dir, 'db.sqlite'));
   migrateSqliteSchema(owner);
   const clock = options.clock ?? { current: '2026-03-01T00:00:00.000Z' };
+  const serviceOwner = options.wrapOwner?.(owner) ?? owner;
   const service = new RoleMemoryService({
     rootDir: dir,
-    owner,
+    owner: serviceOwner,
     now: () => new Date(clock.current),
     ...(options.limits !== undefined ? { limits: options.limits } : {}),
+    ...(options.lockStaleMs !== undefined ? { lockStaleMs: options.lockStaleMs } : {}),
   });
   return { dir, owner, service, clock };
 }
@@ -271,6 +311,26 @@ describe('M3 RoleMemoryService: canonical events, projection, write pipeline', (
     expect(stored[0]!.content).not.toContain('sk-abcdef1234567890');
     expect(fs.readFileSync(service.eventsPath('reviewer'), 'utf8')).not.toContain('sk-abcdef1234567890');
     expect(service.readMemoryMarkdown('reviewer')).not.toContain('sk-abcdef1234567890');
+
+    // Legacy keyword patterns (passwd / access_token) are masked before persistence.
+    const legacyKeys = remember(
+      service,
+      'legacy-keywords',
+      '数据库 passwd: hunter2，接口 access_token=abcdef123456 不要泄漏',
+      { idempotencyKey: 'legacy-1' },
+    );
+    expect(legacyKeys.accepted).toBe(true);
+    const legacyEntry = service.getEntry('reviewer', legacyKeys.id!)!;
+    expect(legacyEntry.content).not.toContain('hunter2');
+    expect(legacyEntry.content).not.toContain('abcdef123456');
+    expect(legacyEntry.content).toContain('[REDACTED]');
+    for (const persisted of [
+      fs.readFileSync(service.eventsPath('reviewer'), 'utf8'),
+      service.readMemoryMarkdown('reviewer'),
+    ]) {
+      expect(persisted).not.toContain('hunter2');
+      expect(persisted).not.toContain('abcdef123456');
+    }
 
     const fenced = remember(service, 'code-1', '```ts\nconst a = 1;\n```', { idempotencyKey: 'code-1' });
     expect(fenced).toMatchObject({ accepted: false, reason: 'contains_code' });
@@ -853,6 +913,105 @@ describe('M3 RoleMemoryService: projection rebuild, concurrency and compaction/r
     }
   });
 
+  it('detects and rebuilds missing FTS rows, tampered or stale MEMORY.md', () => {
+    const { owner, service } = setupMemory();
+    remember(service, 'rule-a', '类型安全优先使用严格模式', { idempotencyKey: 'proj-a' });
+    remember(service, 'rule-b', '边界检查覆盖空输入', { idempotencyKey: 'proj-b' });
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+
+    // FTS projection wipe: verify fails and sync rebuilds before search runs.
+    owner.prepare('DELETE FROM role_memory_fts WHERE role = ?').run('reviewer');
+    expect(service.verifyProjection('reviewer').ok).toBe(false);
+    const ftsSync = service.syncProjection('reviewer');
+    expect(ftsSync.rebuilt).toBe(true);
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+    expect(
+      service.search({ role: 'reviewer', scope: 'project', projectId: 'proj-1', query: '边界' }),
+    ).toHaveLength(1);
+
+    // Tampered MEMORY.md: verify fails and sync rewrites it from projected entries.
+    fs.writeFileSync(service.memoryMarkdownPath('reviewer'), '# tampered\n', 'utf8');
+    expect(service.verifyProjection('reviewer').ok).toBe(false);
+    expect(service.syncProjection('reviewer').rebuilt).toBe(true);
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+    const rewritten = service.readMemoryMarkdown('reviewer') ?? '';
+    expect(rewritten).not.toContain('tampered');
+    expect(rewritten).toContain('严格模式');
+
+    // Crash window between DB commit and MEMORY.md write leaves stale markdown.
+    const staleMarkdown = fs.readFileSync(service.memoryMarkdownPath('reviewer'), 'utf8');
+    remember(service, 'rule-c', '新条目必须反映在 MEMORY.md 投影', { idempotencyKey: 'proj-c' });
+    fs.writeFileSync(service.memoryMarkdownPath('reviewer'), staleMarkdown, 'utf8');
+    expect(service.verifyProjection('reviewer').ok).toBe(false);
+    expect(service.syncProjection('reviewer').rebuilt).toBe(true);
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+    expect(service.readMemoryMarkdown('reviewer')).toContain('新条目必须反映在 MEMORY.md 投影');
+  });
+
+  it('compacts episodic entries when the representative key holder is not the lowest id', () => {
+    const { service } = setupMemory();
+    const addEpisodic = (id: string, key: string, ref: string) => {
+      service.appendEvent({
+        type: 'add',
+        role: 'reviewer',
+        scope: 'project',
+        projectId: 'proj-1',
+        actor: 'system',
+        idempotencyKey: `seed-${id}`,
+        entry: directEntry({
+          id,
+          key,
+          content: '排查类型错误时先运行 pnpm typecheck',
+          kind: 'episodic',
+          importance: 0.5,
+          evidence: evidence(ref),
+        }),
+      });
+    };
+    addEpisodic('rm_ep0001', 'b-topic', 'r-20260301-0101');
+    addEpisodic('rm_ep0002', 'c-topic', 'r-20260301-0102');
+    addEpisodic('rm_ep0003', 'a-topic', 'r-20260301-0103');
+
+    const result = service.compact({
+      role: 'reviewer',
+      scope: 'project',
+      projectId: 'proj-1',
+      batchId: 'cmp_repro_1',
+      reason: 'manual_test',
+    });
+    expect(result.procedural).toHaveLength(1);
+    expect(result.procedural[0]!.key).toBe('a-topic');
+    expect([...result.procedural[0]!.fromIds].sort()).toEqual([
+      'rm_ep0001',
+      'rm_ep0002',
+      'rm_ep0003',
+    ]);
+    const all = new Map(
+      service.listEntries({ role: 'reviewer', includeInactive: true }).map((entry) => [entry.id, entry]),
+    );
+    for (const id of ['rm_ep0001', 'rm_ep0002', 'rm_ep0003']) {
+      expect(all.get(id)?.status).toBe('superseded');
+    }
+    const rep = all.get(result.procedural[0]!.representativeId)!;
+    expect(rep).toMatchObject({ status: 'active', kind: 'procedural', key: 'a-topic' });
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+
+    const rollback = service.rollbackBatch({
+      role: 'reviewer',
+      batchId: 'cmp_repro_1',
+      actor: 'user',
+      idempotencyKey: 'rollback-repro-1',
+    });
+    expect(rollback.rolledBack).toBe(true);
+    const after = new Map(
+      service.listEntries({ role: 'reviewer', includeInactive: true }).map((entry) => [entry.id, entry]),
+    );
+    for (const id of ['rm_ep0001', 'rm_ep0002', 'rm_ep0003']) {
+      expect(after.get(id)?.status).toBe('active');
+    }
+    expect(after.get(rep.id)?.status).toBe('superseded');
+  });
+
   it('serializes parallel same-scope writes through the single-writer lock', async () => {
     const { owner, service } = setupMemory();
     const topics = [
@@ -1175,5 +1334,461 @@ describe('M3 RoleMemoryService: projection rebuild, concurrency and compaction/r
     const remaining = quota.listEntries({ role: 'reviewer' });
     expect(remaining).toHaveLength(3);
     expect(remaining.map((entry) => entry.id).sort()).toEqual(['rm_nod0002', 'rm_nod0003', 'rm_nod0004']);
+  });
+});
+
+describe('M3 RoleMemoryService residual hardening', () => {
+  it('steals dead-owner file locks but never preempts a live same-host owner', () => {
+    const { service } = setupMemory({ lockStaleMs: 60 });
+    const lockPath = `${service.eventsPath('reviewer')}.lock`;
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    fs.writeFileSync(
+      lockPath,
+      `${JSON.stringify({ owner: 'dead-owner', pid: 999999, host: os.hostname(), ts: Date.now() })}\n`,
+      'utf8',
+    );
+    const afterDeadLock = remember(service, 'lock-dead', '死进程遗留的锁可被接管', {
+      idempotencyKey: 'lock-dead-1',
+    });
+    expect(afterDeadLock.accepted).toBe(true);
+    expect(fs.existsSync(lockPath)).toBe(false);
+
+    const old = new Date(Date.now() - 3_600_000);
+    fs.writeFileSync(
+      lockPath,
+      `${JSON.stringify({ owner: 'live-owner', pid: process.pid, host: os.hostname(), ts: old.getTime() })}\n`,
+      'utf8',
+    );
+    fs.utimesSync(lockPath, old, old);
+    try {
+      remember(service, 'lock-live', '活进程持有的锁不能被抢占', { idempotencyKey: 'lock-live-1' });
+      expect.unreachable('should time out while live lock is held');
+    } catch (error) {
+      expect(error).toBeInstanceOf(RoleMemoryError);
+      expect((error as RoleMemoryError).code).toBe('lock_timeout');
+    }
+    expect(fs.readFileSync(lockPath, 'utf8')).toContain('live-owner');
+    fs.unlinkSync(lockPath);
+    const afterRelease = remember(service, 'lock-live', '活进程持有锁释放后可写', {
+      idempotencyKey: 'lock-live-1',
+    });
+    expect(afterRelease.accepted).toBe(true);
+  });
+
+  it('releases only its own lock content and leaves a replaced lock intact', () => {
+    const refs: { service?: RoleMemoryService } = {};
+    let replaced = false;
+    let transactionCalls = 0;
+    const { service } = setupMemory({
+      wrapOwner: (base) =>
+        wrapOwner(base, {
+          afterTransaction: () => {
+            transactionCalls += 1;
+            if (transactionCalls === 1 && refs.service !== undefined) {
+              const lockPath = `${refs.service.eventsPath('reviewer')}.lock`;
+              fs.writeFileSync(
+                lockPath,
+                `${JSON.stringify({ owner: 'other-owner', pid: process.pid, host: os.hostname(), ts: Date.now() })}\n`,
+                'utf8',
+              );
+              replaced = true;
+            }
+          },
+        }),
+    });
+    refs.service = service;
+    const added = remember(service, 'lock-replaced', '锁被替换后原持有者不应删除新锁', {
+      idempotencyKey: 'lock-replaced-1',
+    });
+    expect(added.accepted).toBe(true);
+    expect(replaced).toBe(true);
+    const lockPath = `${service.eventsPath('reviewer')}.lock`;
+    expect(fs.existsSync(lockPath)).toBe(true);
+    expect(fs.readFileSync(lockPath, 'utf8')).toContain('other-owner');
+    fs.unlinkSync(lockPath);
+  });
+
+  it('recovers a torn trailing events.jsonl line after the committed watermark', () => {
+    const { service } = setupMemory();
+    const first = remember(service, 'rule-half', '半行恢复前已提交的规则', { idempotencyKey: 'half-1' });
+    expect(first.accepted).toBe(true);
+    const eventsPath = service.eventsPath('reviewer');
+    const committed = fs.readFileSync(eventsPath);
+    fs.appendFileSync(eventsPath, '{"eventId":"me_tornline01","type":"add"');
+    expect(fs.readFileSync(eventsPath, 'utf8').endsWith('\n')).toBe(false);
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+    expect(fs.readFileSync(eventsPath).equals(committed)).toBe(true);
+    expect(service.getEntry('reviewer', first.id!)?.content).toContain('半行恢复');
+
+    const externalEvent = {
+      eventId: 'me_halfext01',
+      type: 'add',
+      role: 'reviewer',
+      scope: 'project',
+      projectId: 'proj-1',
+      actor: 'user',
+      ts: '2026-03-01T01:00:00.000Z',
+      idempotencyKey: 'half-external-1',
+      entry: directEntry({ id: 'rm_halfext01', key: 'half-ext', content: '外部完整行保留' }),
+    };
+    fs.appendFileSync(eventsPath, `${JSON.stringify(externalEvent)}\n{"eventId":`);
+    const sync = service.syncProjection('reviewer');
+    expect(sync.rebuilt).toBe(true);
+    expect(service.getEntry('reviewer', 'rm_halfext01')?.content).toBe('外部完整行保留');
+    const repaired = fs.readFileSync(eventsPath, 'utf8');
+    expect(repaired.endsWith('\n')).toBe(true);
+    expect(repaired.trim().split('\n')).toHaveLength(2);
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+    const next = remember(service, 'rule-after', '半行修复后仍可继续追加', { idempotencyKey: 'half-2' });
+    expect(next.accepted).toBe(true);
+    expect(fs.readFileSync(eventsPath, 'utf8').trim().split('\n')).toHaveLength(3);
+  });
+
+  it('truncates events.jsonl when the append DB transaction fails so failed writes never take effect', () => {
+    let failed = false;
+    const { service } = setupMemory({
+      wrapOwner: (base) =>
+        wrapOwner(base, {
+          blockPrepare: (sql) => {
+            if (!failed && sql.includes('INSERT INTO role_memory_events')) {
+              failed = true;
+              return true;
+            }
+            return false;
+          },
+        }),
+    });
+    const eventsPath = service.eventsPath('reviewer');
+    const before = fs.existsSync(eventsPath) ? fs.readFileSync(eventsPath) : Buffer.alloc(0);
+    expect(() =>
+      remember(service, 'fail-append', '事务失败不应生效', { idempotencyKey: 'fail-append-1' }),
+    ).toThrow(/injected prepare failure/);
+    expect(failed).toBe(true);
+    const after = fs.existsSync(eventsPath) ? fs.readFileSync(eventsPath) : Buffer.alloc(0);
+    expect(after.equals(before)).toBe(true);
+    expect(service.listEntries({ role: 'reviewer' })).toEqual([]);
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+    const retried = remember(service, 'fail-append', '事务失败不应生效', { idempotencyKey: 'fail-append-1' });
+    expect(retried.accepted).toBe(true);
+    expect(service.listEntries({ role: 'reviewer' })).toHaveLength(1);
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+  });
+
+  it('rolls back compaction events and batch row when the extraDb insert fails', () => {
+    let failed = false;
+    const { owner, service } = setupMemory({
+      wrapOwner: (base) =>
+        wrapOwner(base, {
+          blockPrepare: (sql) => {
+            if (!failed && sql.includes('INSERT INTO role_memory_compactions')) {
+              failed = true;
+              return true;
+            }
+            return false;
+          },
+        }),
+    });
+    service.appendEvent({
+      type: 'add',
+      role: 'reviewer',
+      scope: 'project',
+      projectId: 'proj-1',
+      actor: 'system',
+      idempotencyKey: 'cmp-fail-seed-1',
+      entry: directEntry({ id: 'rm_cmpfail1', key: 'cmp-a', content: '边界检查要覆盖空输入' }),
+    });
+    service.appendEvent({
+      type: 'add',
+      role: 'reviewer',
+      scope: 'project',
+      projectId: 'proj-1',
+      actor: 'system',
+      idempotencyKey: 'cmp-fail-seed-2',
+      entry: directEntry({ id: 'rm_cmpfail2', key: 'cmp-b', content: '边界检查要覆盖空输入' }),
+    });
+    const eventsBefore = fs.readFileSync(service.eventsPath('reviewer'), 'utf8');
+    expect(() =>
+      service.compact({
+        role: 'reviewer',
+        scope: 'project',
+        projectId: 'proj-1',
+        batchId: 'cmp_fail_1',
+      }),
+    ).toThrow(/injected prepare failure/);
+    expect(fs.readFileSync(service.eventsPath('reviewer'), 'utf8')).toBe(eventsBefore);
+    expect(service.listEntries({ role: 'reviewer' }).map((entry) => entry.id).sort()).toEqual([
+      'rm_cmpfail1',
+      'rm_cmpfail2',
+    ]);
+    expect(
+      owner.prepare('SELECT COUNT(*) AS count FROM role_memory_compactions WHERE batch_id = ?').get('cmp_fail_1'),
+    ).toEqual({ count: 0 });
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+    expect(() => service.rollbackBatch({ role: 'reviewer', batchId: 'cmp_fail_1' })).toThrow(
+      /找不到整理批次/,
+    );
+    const result = service.compact({
+      role: 'reviewer',
+      scope: 'project',
+      projectId: 'proj-1',
+      batchId: 'cmp_fail_1',
+    });
+    expect(result.merged).toHaveLength(1);
+    const rollback = service.rollbackBatch({ role: 'reviewer', batchId: 'cmp_fail_1' });
+    expect(rollback.rolledBack).toBe(true);
+    expect(service.listEntries({ role: 'reviewer' }).map((entry) => entry.id).sort()).toEqual([
+      'rm_cmpfail1',
+      'rm_cmpfail2',
+    ]);
+  });
+
+  it('redacts secrets and caps free text in event reasons and idempotency keys', () => {
+    const { service } = setupMemory();
+    const secret = 'sk-abcdef1234567890';
+    const result = service.rememberCandidate({
+      role: 'reviewer',
+      scope: 'project',
+      projectId: 'proj-1',
+      actor: 'node',
+      idempotencyKey: 'reason-secret-1',
+      reason: `调用 ${secret} 失败`,
+      candidate: { key: 'reason-rule', content: '记录接口调用规则', evidence: evidence('r-1') },
+    });
+    expect(result.accepted).toBe(true);
+    const corrected = service.correctEntry({
+      role: 'reviewer',
+      scope: 'project',
+      projectId: 'proj-1',
+      targetId: result.id!,
+      content: '更新后的接口规则',
+      idempotencyKey: 'reason-secret-2',
+      reason: `纠正 ${secret}`,
+    });
+    expect(corrected.entry?.content).toBe('更新后的接口规则');
+    service.appendEvent({
+      type: 'add',
+      role: 'reviewer',
+      scope: 'project',
+      projectId: 'proj-1',
+      actor: 'system',
+      idempotencyKey: `key-${secret}`,
+      reason: `${secret} ${'长'.repeat(1200)}`,
+      entry: directEntry({ id: 'rm_reason01', key: 'reason-2', content: '原因脱敏规则' }),
+    });
+    const events = service.listEvents('reviewer');
+    for (const event of events) {
+      expect(event.reason ?? '').not.toContain(secret);
+      expect(event.idempotencyKey).not.toContain(secret);
+    }
+    expect(events.filter((event) => (event.reason ?? '').includes('[REDACTED]')).length).toBeGreaterThanOrEqual(2);
+    const appended = events.find((event) => event.entry?.id === 'rm_reason01')!;
+    expect(appended.reason!.length).toBeLessThanOrEqual(1000);
+    expect(appended.reason).toContain('[REDACTED]');
+    expect(fs.readFileSync(service.eventsPath('reviewer'), 'utf8')).not.toContain(secret);
+  });
+
+  it('namespaces idempotency keys by role, scope and scopeId', () => {
+    const { owner, service } = setupMemory();
+    const first = remember(service, 'shared-key', '项目一共享幂等键规则', {
+      projectId: 'proj-1',
+      idempotencyKey: 'shared-key',
+    });
+    const second = remember(service, 'shared-key', '会话共享幂等键规则', {
+      scope: 'session',
+      sessionId: 's-20260301-0001',
+      idempotencyKey: 'shared-key',
+    });
+    const third = remember(service, 'shared-key', '项目二共享幂等键规则', {
+      projectId: 'proj-2',
+      idempotencyKey: 'shared-key',
+    });
+    expect(first).toMatchObject({ accepted: true, action: 'added' });
+    expect(second).toMatchObject({ accepted: true, action: 'added' });
+    expect(third).toMatchObject({ accepted: true, action: 'added' });
+    expect(new Set([first.id!, second.id!, third.id!]).size).toBe(3);
+    expect(service.getEntry('reviewer', first.id!)?.content).toContain('项目一');
+    expect(service.getEntry('reviewer', second.id!)?.content).toContain('会话');
+    expect(service.getEntry('reviewer', third.id!)?.content).toContain('项目二');
+    const duplicate = remember(service, 'shared-key', '项目一共享幂等键规则', {
+      projectId: 'proj-1',
+      idempotencyKey: 'shared-key',
+    });
+    expect(duplicate).toMatchObject({
+      accepted: true,
+      action: 'duplicate',
+      duplicate: true,
+      id: first.id,
+    });
+    const events = service.listEvents('reviewer');
+    expect(events).toHaveLength(3);
+    expect(events.filter((event) => event.idempotencyKey === 'shared-key')).toHaveLength(3);
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+    const dbCount = owner
+      .prepare(
+        "SELECT COUNT(*) AS count FROM role_memory_events WHERE role = 'reviewer' AND idempotency_key = 'shared-key'",
+      )
+      .get() as { count: number };
+    expect(dbCount.count).toBe(3);
+  });
+
+  it('serializes reader projection sync/rebuild paths with the writer role lock', () => {
+    let attempted = false;
+    let contenderError: unknown;
+    const refs: { reader?: RoleMemoryService } = {};
+    const { service } = setupMemory({
+      lockStaleMs: 80,
+      wrapOwner: (base) =>
+        wrapOwner(base, {
+          afterTransaction: () => {
+            if (attempted || refs.reader === undefined) return;
+            attempted = true;
+            try {
+              refs.reader.listEntries({ role: 'reviewer' });
+            } catch (error) {
+              contenderError = error;
+            }
+          },
+        }),
+    });
+    refs.reader = new RoleMemoryService({
+      rootDir: service.rootDir,
+      owner: service.owner,
+      lockStaleMs: 80,
+    });
+    const readerService = refs.reader;
+    const result = remember(service, 'concurrent-rule', '并发读者必须等待写者锁释放', {
+      idempotencyKey: 'concurrent-1',
+    });
+    expect(result.accepted).toBe(true);
+    expect(attempted).toBe(true);
+    expect(contenderError).toBeInstanceOf(RoleMemoryError);
+    expect((contenderError as RoleMemoryError).code).toBe('lock_timeout');
+    expect(readerService.listEntries({ role: 'reviewer' }).map((entry) => entry.id)).toEqual([
+      result.id,
+    ]);
+    expect(
+      readerService
+        .search({ role: 'reviewer', scope: 'project', projectId: 'proj-1', query: '并发读者' })
+        .map((hit) => hit.id),
+    ).toEqual([result.id]);
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+    expect(fs.existsSync(`${service.eventsPath('reviewer')}.lock`)).toBe(false);
+  });
+
+  it('verifies entry content/source_event_id consistency and keeps append/rebuild projections equivalent', () => {
+    const { owner, service } = setupMemory();
+    const added = remember(service, 'source-rule', '来源事件应保持为创建事件', {
+      idempotencyKey: 'src-1',
+    });
+    remember(service, 'source-rule', '来源事件应保持为创建事件', { idempotencyKey: 'src-use-1' });
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+    const readRows = () =>
+      owner
+        .prepare('SELECT * FROM role_memory_entries WHERE role = ? ORDER BY entry_id ASC')
+        .all('reviewer') as Array<Record<string, unknown>>;
+    const sourceBefore = owner
+      .prepare('SELECT source_event_id FROM role_memory_entries WHERE entry_id = ?')
+      .get(added.id!) as { source_event_id: string | null };
+    const addEvent = service.listEvents('reviewer').find((event) => event.type === 'add')!;
+    expect(sourceBefore.source_event_id).toBe(addEvent.eventId);
+    const beforeRows = readRows();
+    service.rebuildProjection('reviewer');
+    expect(readRows()).toEqual(beforeRows);
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+
+    owner
+      .prepare(`UPDATE role_memory_entries SET content = 'tampered', source_event_id = NULL WHERE entry_id = ?`)
+      .run(added.id!);
+    expect(service.verifyProjection('reviewer').ok).toBe(false);
+    expect(service.syncProjection('reviewer').rebuilt).toBe(true);
+    expect(service.getEntry('reviewer', added.id!)?.content).toContain('来源事件应保持');
+    expect(
+      owner
+        .prepare('SELECT source_event_id FROM role_memory_entries WHERE entry_id = ?')
+        .get(added.id!),
+    ).toEqual(sourceBefore);
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+
+    service.appendEvent({
+      type: 'add',
+      role: 'reviewer',
+      scope: 'project',
+      projectId: 'proj-1',
+      actor: 'system',
+      idempotencyKey: 'src-cmp-a',
+      entry: directEntry({ id: 'rm_srca001', key: 'src-cmp-a', content: '合并来源检查规则' }),
+    });
+    service.appendEvent({
+      type: 'add',
+      role: 'reviewer',
+      scope: 'project',
+      projectId: 'proj-1',
+      actor: 'system',
+      idempotencyKey: 'src-cmp-b',
+      entry: directEntry({ id: 'rm_srcb001', key: 'src-cmp-b', content: '合并来源检查规则' }),
+    });
+    expect(
+      service.compact({
+        role: 'reviewer',
+        scope: 'project',
+        projectId: 'proj-1',
+        batchId: 'cmp_source_1',
+      }).merged,
+    ).toHaveLength(1);
+    expect(service.rollbackBatch({ role: 'reviewer', batchId: 'cmp_source_1' }).rolledBack).toBe(true);
+    const rolledBackRows = readRows();
+    service.rebuildProjection('reviewer');
+    expect(readRows()).toEqual(rolledBackRows);
+    expect(service.verifyProjection('reviewer').ok).toBe(true);
+  });
+
+  it('rejects raw rollback events and cross-scope rollback batches', () => {
+    const { service } = setupMemory();
+    expect(() =>
+      service.appendEvent({
+        type: 'rollback',
+        role: 'reviewer',
+        scope: 'project',
+        projectId: 'proj-1',
+        actor: 'system',
+        batchId: 'cmp_raw_1',
+        targetId: 'cmp_raw_1',
+        idempotencyKey: 'raw-rollback-1',
+      }),
+    ).toThrow(/rollbackBatch/);
+    expect(service.listEvents('reviewer')).toEqual([]);
+
+    const addEvent = {
+      eventId: 'me_batchadd001',
+      type: 'add',
+      role: 'reviewer',
+      scope: 'project',
+      projectId: 'proj-1',
+      actor: 'system',
+      ts: '2026-03-01T00:00:00.000Z',
+      idempotencyKey: 'batch-add-1',
+      batchId: 'cmp_cross_1',
+      entry: directEntry({ id: 'rm_cross001', key: 'cross', content: '跨作用域批次条目' }),
+    };
+    const rollbackEvent = {
+      eventId: 'me_crossrb001',
+      type: 'rollback',
+      role: 'reviewer',
+      scope: 'session',
+      sessionId: 's-20260301-0001',
+      actor: 'user',
+      ts: '2026-03-01T00:01:00.000Z',
+      idempotencyKey: 'cross-rb-1',
+      batchId: 'cmp_cross_1',
+      targetId: 'cmp_cross_1',
+    };
+    const eventsPath = service.eventsPath('reviewer');
+    fs.mkdirSync(path.dirname(eventsPath), { recursive: true });
+    fs.writeFileSync(
+      eventsPath,
+      `${JSON.stringify(addEvent)}\n${JSON.stringify(rollbackEvent)}\n`,
+      'utf8',
+    );
+    expect(() => service.rebuildProjection('reviewer')).toThrow(/作用域|scope_mismatch/);
   });
 });

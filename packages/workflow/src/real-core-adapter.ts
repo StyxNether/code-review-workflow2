@@ -319,6 +319,12 @@ function h1ToH2RuntimeMessage(message: H1RuntimeMessage): ChatMessage {
  */
 class BridgePermissionEngine implements PermissionEngine, H1PermissionEngine {
   private readonly approvals = new Map<string, H1Approval>();
+  private resolutionListener:
+    | ((approvalId: string, resolution: {
+        readonly reason?: string;
+        readonly decidedBy: 'user' | 'timeout' | 'cancel';
+      }) => void)
+    | undefined;
 
   constructor(
     private readonly policy: {
@@ -327,7 +333,19 @@ class BridgePermissionEngine implements PermissionEngine, H1PermissionEngine {
       readonly deny?: readonly string[];
       readonly rules?: readonly PermissionRule[];
     },
+    private readonly approvalTimeoutMs = 600_000,
   ) {}
+
+  setResolutionListener(
+    listener:
+      | ((approvalId: string, resolution: {
+          readonly reason?: string;
+          readonly decidedBy: 'user' | 'timeout' | 'cancel';
+        }) => void)
+      | undefined,
+  ): void {
+    this.resolutionListener = listener;
+  }
 
   check(request: PermissionCheckRequest): PermissionCheckResult {
     return checkPortPermission(this.policy, request);
@@ -385,7 +403,7 @@ class BridgePermissionEngine implements PermissionEngine, H1PermissionEngine {
       },
       status: 'pending',
       createdAt: new Date().toISOString(),
-      timeoutMs: 600_000,
+      timeoutMs: this.approvalTimeoutMs,
     };
     this.approvals.set(approval.id, approval);
     return approval;
@@ -412,6 +430,10 @@ class BridgePermissionEngine implements PermissionEngine, H1PermissionEngine {
       resolvedAt: new Date().toISOString(),
     };
     this.approvals.set(id, updated);
+    this.resolutionListener?.(id, {
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      decidedBy,
+    });
     return updated;
   }
 
@@ -581,28 +603,36 @@ function bridgeApprovalHandler(
   h2Handler: TaskRunInput['approvals'],
   recordResponse: (toolCallId: string, response: Awaited<ReturnType<TaskRunInput['approvals']>>) => void,
   toolDescriptions: ReadonlyMap<string, string>,
+  pendingControllers: Map<string, AbortController>,
 ): H1ApprovalHandler {
   return async (context) => {
     const request = context.request;
     const toolCallId = request.toolCallId ?? context.approval.toolCallId;
     const purpose = request.purpose ?? toolDescriptions.get(request.tool);
-    const response = await h2Handler({
-      toolCallId,
-      tool: request.tool,
-      args: isRecord(request.args) ? request.args : {},
-      ...(request.kind !== undefined ? { kind: request.kind } : {}),
-      ...(purpose !== undefined ? { purpose } : {}),
-      risk: {
-        level: context.decision.risk.level === 'forbidden' ? 'high' : context.decision.risk.level,
-        reasons: [...context.decision.risk.reasons],
-      },
-    });
-    recordResponse(toolCallId, response);
-    return {
-      allow: response.allow,
-      scope: 'once',
-      ...(response.reason !== undefined ? { reason: response.reason } : {}),
-    };
+    const controller = new AbortController();
+    pendingControllers.set(context.approval.id, controller);
+    try {
+      const response = await h2Handler({
+        toolCallId,
+        tool: request.tool,
+        args: isRecord(request.args) ? request.args : {},
+        ...(request.kind !== undefined ? { kind: request.kind } : {}),
+        ...(purpose !== undefined ? { purpose } : {}),
+        risk: {
+          level: context.decision.risk.level === 'forbidden' ? 'high' : context.decision.risk.level,
+          reasons: [...context.decision.risk.reasons],
+        },
+        signal: controller.signal,
+      });
+      recordResponse(toolCallId, response);
+      return {
+        allow: response.allow,
+        scope: 'once',
+        ...(response.reason !== undefined ? { reason: response.reason } : {}),
+      };
+    } finally {
+      pendingControllers.delete(context.approval.id);
+    }
   };
 }
 
@@ -709,7 +739,10 @@ export function createRealCoreRuntimePort(options: CoreOptions): CoreRuntimePort
       readonly deny?: readonly string[];
       readonly rules?: readonly PermissionRule[];
     }): PermissionEngine {
-      return new BridgePermissionEngine(policyOptions);
+      return new BridgePermissionEngine(
+        policyOptions,
+        options.approvalTimeoutMs ?? 600_000,
+      );
     },
   };
 
@@ -751,6 +784,21 @@ export function createRealCoreRuntimePort(options: CoreOptions): CoreRuntimePort
             string,
             Awaited<ReturnType<TaskRunInput['approvals']>>
           >();
+          const pendingApprovalControllers = new Map<string, AbortController>();
+          if (h1Permission instanceof BridgePermissionEngine) {
+            h1Permission.setResolutionListener((approvalId, resolution) => {
+              const pending = pendingApprovalControllers.get(approvalId);
+              if (pending !== undefined) {
+                pendingApprovalControllers.delete(approvalId);
+                pending.abort({
+                  decision: 'deny',
+                  reason: resolution.reason ?? 'approval_timeout',
+                  actor: 'system',
+                  decidedBy: resolution.decidedBy,
+                });
+              }
+            });
+          }
           const toolResults = new Map<string, ToolResult>();
           const toolDescriptions = new Map(tools.map((tool) => [tool.name, tool.description] as const));
           const controller = new AbortController();
@@ -802,6 +850,7 @@ export function createRealCoreRuntimePort(options: CoreOptions): CoreRuntimePort
                 approvalResponses.set(toolCallId, response);
               },
               toolDescriptions,
+              pendingApprovalControllers,
             ),
             budget: {
               maxRounds: input.budget.maxRounds,
@@ -828,6 +877,9 @@ export function createRealCoreRuntimePort(options: CoreOptions): CoreRuntimePort
             );
           } finally {
             input.signal.removeEventListener('abort', onParentAbort);
+            if (h1Permission instanceof BridgePermissionEngine) {
+              h1Permission.setResolutionListener(undefined);
+            }
           }
         },
       };

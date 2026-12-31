@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  ApprovalService,
   ScriptedChatModel,
   closeAllSqliteOwners,
   createCoreRuntimePort,
@@ -10,6 +11,7 @@ import {
   getBuiltinTemplate,
   getSqliteOwner,
   migrateSqliteSchema,
+  parseWorkflowSpec,
   probeRealCore,
   runWorkflow,
   type CoreRuntimePort,
@@ -464,5 +466,162 @@ describe('M6 real vendored core adapter', () => {
       'read_file:ok',
     ]);
     await core.close();
+  });
+
+  it('accepts a valid max_rounds finalize answer and fails only on an empty finalize output', async () => {
+    const fence = (value: unknown): string => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``;
+    const makeSpec = () =>
+      parseWorkflowSpec({
+        specVersion: 1,
+        id: 'finalize-demo',
+        name: 'max rounds finalize',
+        roles: [{ id: 'encoder', prompt: '编码', tools: ['write_file'], permissions: 'auto' }],
+        state: { code_v1: { reducer: { kind: 'replace' }, type: 'ref', initial: null } },
+        nodes: [
+          {
+            id: 'encode',
+            type: 'agent',
+            role: 'encoder',
+            task: '写文件',
+            outputs: ['code_v1'],
+            contract: 'code_result',
+            config: { maxToolRounds: 1 },
+          },
+        ],
+        edges: [],
+        entry: 'encode',
+        limits: { maxNodeExecutions: 3, maxToolRounds: 5, maxTotalTokens: 100_000 },
+      });
+    const wrapCore = (realCore: CoreRuntimePort, scripted: ScriptedChatModel): CoreRuntimePort => ({
+      ...realCore,
+      llm: {
+        ...realCore.llm,
+        createModel: () => ({
+          modelRef: scripted.modelRef,
+          model: scripted.model,
+          invoke: (messages, options) => scripted.invoke(messages, options),
+          stream: (messages, options) => scripted.stream(messages, options),
+        }),
+      },
+    });
+
+    const dir = tempDir();
+    const owner = getSqliteOwner(path.join(dir, 'db.sqlite'));
+    migrateSqliteSchema(owner);
+    const realCore = await createCoreRuntimePort({ appHome: dir, envPrefix: 'CRW2', env: {} });
+    try {
+      const validScripted = new ScriptedChatModel([
+        {
+          toolCalls: [
+            { id: 'w1', name: 'write_file', arguments: { path: 'src/a.ts', content: 'export const a = 1;\n' } },
+          ],
+        },
+        { content: fence({ files: [{ path: 'src/a.ts' }], summary: 'finalize answer' }) },
+      ]);
+      const valid = await runWorkflow({
+        spec: makeSpec(),
+        owner,
+        core: wrapCore(realCore, validScripted),
+        runsRoot: path.join(dir, 'runs'),
+        runId: 'r-20260101-f010',
+      });
+      expect(valid.status).toBe('completed');
+      expect(valid.versions.map((version) => version.versionName)).toContain('code_v1');
+      expect(validScripted.callCount).toBe(2);
+
+      const emptyScripted = new ScriptedChatModel([
+        {
+          toolCalls: [
+            { id: 'w1', name: 'write_file', arguments: { path: 'src/a.ts', content: 'x' } },
+          ],
+        },
+        { content: '   ' },
+      ]);
+      const empty = await runWorkflow({
+        spec: makeSpec(),
+        owner,
+        core: wrapCore(realCore, emptyScripted),
+        runsRoot: path.join(dir, 'runs'),
+        runId: 'r-20260101-f011',
+      });
+      expect(empty.status).toBe('failed');
+      expect(empty.error?.code).toBe('max_tool_rounds_reached');
+      expect(emptyScripted.callCount).toBe(2);
+    } finally {
+      await realCore.close();
+    }
+  });
+
+  it('syncs a real-core approval timeout to the persisted H2 approval row', async () => {
+    const dir = tempDir();
+    const owner = getSqliteOwner(path.join(dir, 'db.sqlite'));
+    migrateSqliteSchema(owner);
+    const realCore = await createCoreRuntimePort({
+      appHome: dir,
+      envPrefix: 'CRW2',
+      env: {},
+      approvalTimeoutMs: 30,
+    });
+    const scripted = new ScriptedChatModel([
+      {
+        toolCalls: [
+          { id: 'w1', name: 'write_file', arguments: { path: 'a.txt', content: 'x' } },
+        ],
+      },
+      { content: 'done' },
+    ]);
+    const core: CoreRuntimePort = {
+      ...realCore,
+      llm: {
+        ...realCore.llm,
+        createModel: () => ({
+          modelRef: scripted.modelRef,
+          model: scripted.model,
+          invoke: (messages, options) => scripted.invoke(messages, options),
+          stream: (messages, options) => scripted.stream(messages, options),
+        }),
+      },
+    };
+    const spec = parseWorkflowSpec({
+      specVersion: 1,
+      id: 'approval-timeout-demo',
+      name: '审批超时',
+      roles: [
+        { id: 'worker', prompt: '工作', tools: ['write_file'], permissions: 'ask' },
+      ],
+      state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+      nodes: [
+        { id: 'work', type: 'agent', role: 'worker', task: '写文件', outputs: ['out'] },
+      ],
+      edges: [],
+      entry: 'work',
+      limits: { maxNodeExecutions: 3, maxTotalTokens: 100_000 },
+    });
+    const runId = 'r-20260101-f012';
+    const result = await runWorkflow({
+      spec,
+      owner,
+      core,
+      runsRoot: path.join(dir, 'runs'),
+      runId,
+      interactionMode: 'interactive',
+      approvalProvider: () => new Promise(() => {}),
+    });
+    expect(result.status).toBe('completed');
+    const approvals = new ApprovalService(owner);
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if (approvals.listByRun(runId)[0]?.status !== 'pending') break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const rows = approvals.listByRun(runId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'denied' });
+    expect(rows[0]?.decision?.reason).toContain('超时');
+    const resolvedEvents = owner
+      .prepare("SELECT data_json FROM run_events WHERE run_id = ? AND type = 'approval.resolved'")
+      .all(runId) as Array<{ data_json: string }>;
+    expect(resolvedEvents.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.parse(resolvedEvents[0]!.data_json)).toMatchObject({ decision: 'deny' });
+    await realCore.close();
   });
 });

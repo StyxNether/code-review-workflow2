@@ -14,6 +14,14 @@ import {
   type JsonPatchOperation,
 } from './json-patch.js';
 import {
+  parseDiffOperations,
+  rowToRevision,
+  serializeDiffOperations,
+  type SpecRevision,
+  type SpecRevisionDbRow,
+  type SpecRevisionStatus,
+} from './spec-patch-helpers.js';
+import {
   validateWorkflowSpec,
   type WorkflowSpec,
 } from './spec.js';
@@ -53,25 +61,8 @@ export const SPEC_PATCH_LIMITS: JsonPatchLimits = {
   forbiddenKeys: ['__proto__', 'prototype', 'constructor'],
 };
 
-export type SpecRevisionStatus = 'proposed' | 'approved' | 'rejected';
+export type { SpecRevision, SpecRevisionStatus };
 export type SpecPatchApprovalPolicy = 'explicit' | 'policy_allowed';
-
-export interface SpecRevision {
-  readonly id: string;
-  readonly workflowId: string;
-  readonly parentRevisionId?: string;
-  readonly spec: WorkflowSpec;
-  readonly specHash: string;
-  readonly patch?: readonly JsonPatchOperation[];
-  readonly diff?: string;
-  readonly actor: string;
-  readonly rationale: string;
-  readonly status: SpecRevisionStatus;
-  readonly createdAt: string;
-  readonly decidedAt?: string;
-  readonly decidedBy?: string;
-  readonly reason?: string;
-}
 
 export type SpecPatchErrorCode =
   | 'invalid_input'
@@ -81,7 +72,8 @@ export type SpecPatchErrorCode =
   | 'base_revision_not_head'
   | 'workflow_mismatch'
   | 'revision_not_found'
-  | 'revision_conflict';
+  | 'revision_conflict'
+  | 'approval_provider_error';
 
 /** Caller overrides may only tighten numeric safety limits, never relax guards. */
 function resolveSpecPatchLimits(overrides?: Partial<JsonPatchLimits>): JsonPatchLimits {
@@ -107,44 +99,6 @@ export class SpecPatchError extends Error {
     this.name = 'SpecPatchError';
     this.code = code;
   }
-}
-
-interface SpecRevisionDbRow {
-  id: string;
-  workflow_id: string;
-  parent_revision_id: string | null;
-  spec_json: string;
-  spec_hash: string;
-  patch_json: string | null;
-  diff: string | null;
-  actor: string;
-  rationale: string;
-  status: SpecRevisionStatus;
-  created_at: string;
-  decided_at: string | null;
-  decided_by: string | null;
-  reason: string | null;
-}
-
-function rowToRevision(row: SpecRevisionDbRow): SpecRevision {
-  return {
-    id: row.id,
-    workflowId: row.workflow_id,
-    ...(row.parent_revision_id !== null ? { parentRevisionId: row.parent_revision_id } : {}),
-    spec: JSON.parse(row.spec_json) as WorkflowSpec,
-    specHash: row.spec_hash,
-    ...(row.patch_json !== null
-      ? { patch: JSON.parse(row.patch_json) as JsonPatchOperation[] }
-      : {}),
-    ...(row.diff !== null ? { diff: row.diff } : {}),
-    actor: row.actor,
-    rationale: row.rationale,
-    status: row.status,
-    createdAt: row.created_at,
-    ...(row.decided_at !== null ? { decidedAt: row.decided_at } : {}),
-    ...(row.decided_by !== null ? { decidedBy: row.decided_by } : {}),
-    ...(row.reason !== null ? { reason: row.reason } : {}),
-  };
 }
 
 function sha256Hex(value: string): string {
@@ -252,15 +206,36 @@ function decideRevisionRow(
     readonly reason?: string;
     readonly decidedAt: string;
   },
-): SpecRevision {
-  owner
+): { readonly row: SpecRevision; readonly changed: boolean } {
+  const result = owner
     .prepare(
       `UPDATE spec_revisions
        SET status = ?, decided_at = ?, decided_by = ?, reason = ?
        WHERE id = ? AND status = 'proposed'`,
     )
     .run(input.status, input.decidedAt, input.decidedBy, input.reason ?? null, revisionId);
-  return getSpecRevision(owner, revisionId)!;
+  return { row: getSpecRevision(owner, revisionId)!, changed: Number(result.changes) > 0 };
+}
+
+function alreadyDecidedResult(
+  revision: SpecRevision,
+  options: { readonly diffOperations?: readonly JsonPatchOperation[]; readonly diff?: string } = {},
+): SpecPatchDecisionResult {
+  return {
+    ok: revision.status === 'approved',
+    status: revision.status,
+    revisionId: revision.id,
+    revision,
+    ...(revision.diff !== undefined
+      ? { diff: revision.diff }
+      : options.diff !== undefined
+        ? { diff: options.diff }
+        : {}),
+    ...(options.diffOperations !== undefined ? { diffOperations: options.diffOperations } : {}),
+    ...(revision.reason !== undefined ? { reason: revision.reason } : {}),
+    ...(revision.decidedBy !== undefined ? { actor: revision.decidedBy } : {}),
+    alreadyDecided: true,
+  };
 }
 
 /**
@@ -385,6 +360,11 @@ export interface SpecPatchApprovalAnswer {
   readonly decision: 'approve' | 'deny';
   readonly reason?: string;
   readonly actor?: string;
+  /**
+   * Settle only this waiting run without mutating the shared pending revision
+   * (used when another run still waits on the same proposal).
+   */
+  readonly preserveRevision?: boolean;
 }
 
 export type SpecPatchApprovalProvider = (
@@ -559,11 +539,7 @@ export async function proposeSpecPatch(
     specHash = existing.specHash;
     diff = existing.diff ?? '';
     if (diff.length > 0) {
-      try {
-        diffOperations = JSON.parse(diff) as JsonPatchOperation[];
-      } catch {
-        diffOperations = [];
-      }
+      diffOperations = parseDiffOperations(diff);
     }
   } else {
     // Apply on a deep copy; the base revision row is immutable.
@@ -627,7 +603,7 @@ export async function proposeSpecPatch(
     // is a rejection rather than an approval with an unreviewable empty diff.
     try {
       diffOperations = computeNormalizedJsonDiff(baseRevision.spec, patchedRaw);
-      diff = JSON.stringify(diffOperations, null, 2);
+      diff = serializeDiffOperations(diffOperations);
     } catch (error) {
       return rejectWithRecord({
         specForRow: patchedRaw,
@@ -696,12 +672,16 @@ export async function proposeSpecPatch(
     decidedBy: string,
     reason: string | undefined,
   ): SpecPatchDecisionResult => {
-    const approved = decideRevisionRow(owner, revisionId, {
+    const decided = decideRevisionRow(owner, revisionId, {
       status: 'approved',
       decidedBy,
       ...(reason !== undefined ? { reason } : {}),
       decidedAt: now().toISOString(),
     });
+    if (!decided.changed && decided.row.status !== 'approved') {
+      return alreadyDecidedResult(decided.row, { diffOperations, diff });
+    }
+    const approved = decided.row;
     emitSafely(options.emitEvent, 'spec.patch_approved', {
       revisionId: approved.id,
       workflowId: input.workflowId,
@@ -731,12 +711,16 @@ export async function proposeSpecPatch(
     decidedBy: string,
     reason: string,
   ): SpecPatchDecisionResult => {
-    const rejected = decideRevisionRow(owner, revisionId, {
+    const decided = decideRevisionRow(owner, revisionId, {
       status: 'rejected',
       decidedBy,
       reason,
       decidedAt: now().toISOString(),
     });
+    if (!decided.changed && decided.row.status !== 'rejected') {
+      return alreadyDecidedResult(decided.row, { diffOperations, diff });
+    }
+    const rejected = decided.row;
     emitSafely(options.emitEvent, 'spec.patch_rejected', {
       revisionId: rejected.id,
       workflowId: input.workflowId,
@@ -781,14 +765,32 @@ export async function proposeSpecPatch(
         prompt: `批准 Spec 补丁 ${revisionId}（${input.workflowId}）？`,
       });
     } catch (error) {
-      return rejectNow(
-        'system',
-        `approval_provider_error: ${error instanceof Error ? error.message : String(error)}`,
+      // Transient provider failures must not permanently reject the
+      // deterministic revisionId: keep the proposal pending so a retry can
+      // re-present the same patch for approval.
+      throw new SpecPatchError(
+        'approval_provider_error',
+        `审批提供器异常：${error instanceof Error ? error.message : String(error)}`,
       );
     }
     const decidedBy = answer.actor ?? 'user';
     if (answer.decision === 'approve') {
       return approveNow(decidedBy, answer.reason);
+    }
+    if (answer.preserveRevision === true) {
+      const current = getSpecRevision(owner, revisionId);
+      return {
+        ok: false,
+        status: 'rejected',
+        revisionId,
+        ...(current !== undefined ? { revision: current } : {}),
+        diff,
+        diffOperations,
+        diffText: renderJsonDiffText(diffOperations),
+        errors: [answer.reason ?? 'denied'],
+        reason: answer.reason ?? 'denied',
+        actor: decidedBy,
+      };
     }
     return rejectNow(decidedBy, answer.reason ?? 'denied');
   }
@@ -846,6 +848,51 @@ export function decideSpecPatch(
     };
   }
   if (input.decision === 'approve') {
+    const rejectPolicy = (
+      decidedBy: string,
+      reason: string,
+    ): SpecPatchDecisionResult => {
+      const decided = decideRevisionRow(owner, revisionId, {
+        status: 'rejected',
+        decidedBy,
+        reason,
+        decidedAt: now().toISOString(),
+      });
+      if (!decided.changed) return alreadyDecidedResult(decided.row);
+      emitSafely(options.emitEvent, 'spec.patch_rejected', {
+        revisionId,
+        workflowId: existing.workflowId,
+        specHash: existing.specHash,
+        reason,
+        decidedBy,
+        ...(options.runId !== undefined ? { runId: options.runId } : {}),
+      });
+      return {
+        ok: false,
+        status: 'rejected',
+        revisionId,
+        revision: decided.row,
+        ...(existing.diff !== undefined ? { diff: existing.diff } : {}),
+        errors: [reason],
+        reason,
+        actor: decidedBy,
+      };
+    };
+    let recomputedHash: string;
+    try {
+      recomputedHash = computeSpecHash(existing.spec);
+    } catch (error) {
+      return rejectPolicy(
+        'policy',
+        `Spec 哈希重算失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (recomputedHash !== existing.specHash) {
+      return rejectPolicy(
+        'policy',
+        `specHash 不一致：记录 ${existing.specHash}，重算 ${recomputedHash}`,
+      );
+    }
     const currentHead = getLatestApprovedSpecRevision(owner, existing.workflowId);
     if (
       existing.parentRevisionId !== undefined &&
@@ -853,30 +900,7 @@ export function decideSpecPatch(
       currentHead.id !== existing.parentRevisionId
     ) {
       const reason = `stale_base: 基础修订 ${existing.parentRevisionId} 已不是最新 approved 修订（当前 ${currentHead.id}）`;
-      const rejected = decideRevisionRow(owner, revisionId, {
-        status: 'rejected',
-        decidedBy: 'policy',
-        reason,
-        decidedAt: now().toISOString(),
-      });
-      emitSafely(options.emitEvent, 'spec.patch_rejected', {
-        revisionId,
-        workflowId: existing.workflowId,
-        specHash: existing.specHash,
-        reason,
-        decidedBy: 'policy',
-        ...(options.runId !== undefined ? { runId: options.runId } : {}),
-      });
-      return {
-        ok: false,
-        status: 'rejected',
-        revisionId,
-        revision: rejected,
-        ...(existing.diff !== undefined ? { diff: existing.diff } : {}),
-        errors: [reason],
-        reason,
-        actor: 'policy',
-      };
+      return rejectPolicy('policy', reason);
     }
     try {
       compileWorkflow(existing.spec, {
@@ -884,37 +908,15 @@ export function decideSpecPatch(
       });
     } catch (error) {
       const reason = `Spec 编译失败：${error instanceof Error ? error.message : String(error)}`;
-      const rejected = decideRevisionRow(owner, revisionId, {
-        status: 'rejected',
-        decidedBy: 'compile',
-        reason,
-        decidedAt: now().toISOString(),
-      });
-      emitSafely(options.emitEvent, 'spec.patch_rejected', {
-        revisionId,
-        workflowId: existing.workflowId,
-        specHash: existing.specHash,
-        reason,
-        decidedBy: 'compile',
-        ...(options.runId !== undefined ? { runId: options.runId } : {}),
-      });
-      return {
-        ok: false,
-        status: 'rejected',
-        revisionId,
-        revision: rejected,
-        ...(existing.diff !== undefined ? { diff: existing.diff } : {}),
-        errors: [reason],
-        reason,
-        actor: 'compile',
-      };
+      return rejectPolicy('compile', reason);
     }
-    const approved = decideRevisionRow(owner, revisionId, {
+    const decided = decideRevisionRow(owner, revisionId, {
       status: 'approved',
       decidedBy: actor,
       ...(input.reason !== undefined ? { reason: input.reason } : {}),
       decidedAt: now().toISOString(),
     });
+    if (!decided.changed) return alreadyDecidedResult(decided.row);
     emitSafely(options.emitEvent, 'spec.patch_approved', {
       revisionId,
       workflowId: existing.workflowId,
@@ -929,19 +931,20 @@ export function decideSpecPatch(
       ok: true,
       status: 'approved',
       revisionId,
-      revision: approved,
+      revision: decided.row,
       ...(existing.diff !== undefined ? { diff: existing.diff } : {}),
       ...(input.reason !== undefined ? { reason: input.reason } : {}),
       actor,
     };
   }
   const reason = input.reason ?? 'denied';
-  const rejected = decideRevisionRow(owner, revisionId, {
+  const decided = decideRevisionRow(owner, revisionId, {
     status: 'rejected',
     decidedBy: actor,
     reason,
     decidedAt: now().toISOString(),
   });
+  if (!decided.changed) return alreadyDecidedResult(decided.row);
   emitSafely(options.emitEvent, 'spec.patch_rejected', {
     revisionId,
     workflowId: existing.workflowId,
@@ -954,7 +957,7 @@ export function decideSpecPatch(
     ok: false,
     status: 'rejected',
     revisionId,
-    revision: rejected,
+    revision: decided.row,
     ...(existing.diff !== undefined ? { diff: existing.diff } : {}),
     errors: [reason],
     reason,

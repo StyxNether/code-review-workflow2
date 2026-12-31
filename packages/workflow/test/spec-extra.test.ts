@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { validateWorkflowSpec } from '../src/index.js';
+import {
+  applySpecOverrides,
+  compileWorkflow,
+  parseWorkflowSpec,
+  validateWorkflowSpec,
+} from '../src/index.js';
 
 type JsonObject = Record<string, unknown>;
 
@@ -199,6 +204,28 @@ describe('Spec validation extra review cases', () => {
     expect(validateWorkflowSpec(errorBad).errors.join('\n')).toContain('code, message');
   });
 
+  it('rejects state initial values that runtime state validation would reject', () => {
+    const findingsMissingSummary = baseSpec();
+    Object.assign(state(findingsMissingSummary), {
+      review_state: { reducer: { kind: 'replace' }, type: 'findings', initial: { findings: [] } },
+    });
+    const fixInvalidItem = baseSpec();
+    Object.assign(state(fixInvalidItem), {
+      fixes: { reducer: { kind: 'replace' }, type: 'fixes', initial: { fixes: [{ finding_id: 'f-1' }] } },
+    });
+    const refInvalidKind = baseSpec();
+    Object.assign(state(refInvalidKind), {
+      code_ref: { reducer: { kind: 'replace' }, type: 'ref', initial: { kind: 'bogus', ref: '' } },
+    });
+    for (const spec of [findingsMissingSummary, fixInvalidItem, refInvalidKind]) {
+      const result = validateWorkflowSpec(spec);
+      expect(result.valid).toBe(false);
+      expect(result.issues.some((issue) => issue.path.endsWith('.initial'))).toBe(true);
+      expect(() => parseWorkflowSpec(spec)).toThrow();
+      expect(() => compileWorkflow(spec)).toThrow();
+    }
+  });
+
   it('rejects node/orchestration budgets that exceed workflow limits', () => {
     const budgetBad = baseSpec();
     budgetBad.limits = {
@@ -274,5 +301,149 @@ describe('Spec validation extra review cases', () => {
     expect(validateWorkflowSpec(approvalBad).errors.join('\n')).toContain(
       'onDeny 不能与无条件出边同时使用',
     );
+  });
+
+  it('detects concurrent writes from conditional targets of different parallel branches', () => {
+    const spec = {
+      specVersion: 1,
+      id: 'conditional-parallel',
+      name: '条件分支并行写冲突',
+      roles: [],
+      state: {
+        route: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+        a_out: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+        b_out: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+        out: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+      },
+      nodes: [
+        { id: 'fork', type: 'gate', condition: 'always' },
+        { id: 'a', type: 'tool', tool: 'fingerprint', outputs: ['a_out'], config: { params: { manifestRef: 'a' } } },
+        { id: 'b', type: 'tool', tool: 'fingerprint', outputs: ['b_out'], config: { params: { manifestRef: 'b' } } },
+        { id: 'c', type: 'tool', tool: 'fingerprint', outputs: ['out'], config: { params: { manifestRef: 'c' } } },
+        { id: 'd', type: 'tool', tool: 'fingerprint', outputs: ['out'], config: { params: { manifestRef: 'd' } } },
+      ],
+      edges: [
+        { from: 'fork', to: 'a' },
+        { from: 'fork', to: 'b' },
+        { from: 'a', to: 'c', when: "state.route === 'c'" },
+        { from: 'a', to: 'd', when: "state.route === 'd'" },
+        { from: 'b', to: 'c', when: "state.route !== 'c'" },
+        { from: 'b', to: 'd', when: "state.route !== 'd'" },
+      ],
+      entry: 'fork',
+      limits: { maxNodeExecutions: 20 },
+    };
+    const result = validateWorkflowSpec(spec);
+    expect(result.valid).toBe(false);
+    const errors = result.errors.join('\n');
+    expect(errors).toContain('并行分支');
+    expect(errors).toContain('"c" 与 "d"');
+    expect(errors).toContain('"out"');
+  });
+
+  it('treats allowedTemplates as the template whitelist for allowedNodes references', () => {
+    const spec = baseSpec();
+    Object.assign(spec, {
+      orchestration: {
+        allowedTemplates: ['single-review'],
+        allowedNodeTypes: ['merge'],
+        allowedNodes: [{ ref: 'parallel-review:merge_reviews', type: 'merge' }],
+        maxSteps: 8,
+        maxDepth: 2,
+        maxPlanBudget: {},
+      },
+    });
+    const rejected = validateWorkflowSpec(spec);
+    expect(rejected.valid).toBe(false);
+    expect(rejected.errors.join('\n')).toContain('不在 allowedTemplates 白名单');
+    spec.orchestration = {
+      ...(spec.orchestration as Record<string, unknown>),
+      allowedTemplates: ['single-review', 'parallel-review'],
+    };
+    const accepted = validateWorkflowSpec(spec);
+    expect(accepted.valid, accepted.errors.join('\n')).toBe(true);
+  });
+
+  it('preserves structured allow/deny permissions when overriding permission mode', () => {
+    const spec = parseWorkflowSpec({
+      specVersion: 1,
+      id: 'perm-override',
+      name: '权限覆盖',
+      roles: [
+        {
+          id: 'worker',
+          prompt: '工作',
+          tools: ['read_file', 'run_command'],
+          permissions: { mode: 'ask', allow: ['read_file'], deny: ['run_command'] },
+        },
+        { id: 'reader', prompt: '只读', permissions: 'ask' },
+      ],
+      nodes: [
+        { id: 'work', type: 'agent', role: 'worker', task: '工作', outputs: ['out'] },
+        { id: 'read', type: 'agent', role: 'reader', task: '读取', outputs: ['out2'] },
+      ],
+      state: {
+        out: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+        out2: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+      },
+      edges: [{ from: 'work', to: 'read' }],
+      entry: 'work',
+      limits: { maxNodeExecutions: 5 },
+    });
+    const overridden = applySpecOverrides(spec, { permissionMode: 'full', modelRef: 'm1' });
+    expect(overridden.roles.find((role) => role.id === 'worker')?.permissions).toEqual({
+      mode: 'full',
+      allow: ['read_file'],
+      deny: ['run_command'],
+    });
+    expect(overridden.roles.find((role) => role.id === 'reader')?.permissions).toBe('full');
+    expect(overridden.roles.find((role) => role.id === 'worker')?.model).toBe('m1');
+  });
+
+  it('keeps strict initial value checks aligned with validateStateValue', () => {
+    const cases: Array<{ key: string; declaration: Record<string, unknown> }> = [
+      {
+        key: 'bad_findings',
+        declaration: {
+          reducer: { kind: 'replace' },
+          type: 'findings',
+          initial: {
+            findings: [{ severity: 'bogus', location: 'a.ts:1', issue: 'x', extra: true }],
+            summary: 'ok',
+          },
+        },
+      },
+      {
+        key: 'bad_fixes',
+        declaration: {
+          reducer: { kind: 'replace' },
+          type: 'fixes',
+          initial: { fixes: [{ finding_id: 'f-1', note: 'missing status' }] },
+        },
+      },
+      {
+        key: 'bad_ref',
+        declaration: {
+          reducer: { kind: 'replace' },
+          type: 'ref',
+          initial: { kind: 'version', ref: 'x', sha256: '' },
+        },
+      },
+      {
+        key: 'bad_ref_extra',
+        declaration: {
+          reducer: { kind: 'replace' },
+          type: 'ref',
+          initial: { kind: 'version', ref: 'x', extra: 1 },
+        },
+      },
+    ];
+    for (const { key, declaration } of cases) {
+      const spec = baseSpec();
+      Object.assign(state(spec), { [key]: declaration });
+      const result = validateWorkflowSpec(spec);
+      expect(result.valid, key).toBe(false);
+      expect(result.issues.some((issue) => issue.path.endsWith('.initial')), key).toBe(true);
+    }
   });
 });

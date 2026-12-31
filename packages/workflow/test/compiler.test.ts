@@ -562,6 +562,46 @@ describe('compiler graph execution', () => {
     expect(repairRuns).toBe(2);
   });
 
+  it('enforces maxFixRounds for fix_result-contract nodes with custom roles', async () => {
+    const spec = parseWorkflowSpec({
+      specVersion: 1,
+      id: 'fix-contract-limit',
+      name: '契约定界修复轮次',
+      roles: [{ id: 'repairer', prompt: '修复', tools: [], permissions: 'auto' }],
+      state: {
+        fixes: { reducer: { kind: 'replace' }, type: 'fixes', initial: { fixes: [] } },
+      },
+      nodes: [
+        { id: 'gate', type: 'gate', condition: 'always' },
+        {
+          id: 'repair',
+          type: 'agent',
+          role: 'repairer',
+          task: '修复',
+          outputs: ['fixes'],
+          contract: 'fix_result',
+        },
+      ],
+      edges: [
+        { from: 'gate', to: 'repair', when: 'always' },
+        { from: 'repair', to: 'gate' },
+      ],
+      entry: 'gate',
+      limits: { maxFixRounds: 2, maxSteps: 50 },
+    });
+    let repairRuns = 0;
+    const compiled = compileWorkflow(spec, {
+      executors: {
+        repair: () => {
+          repairRuns += 1;
+          return { fixes: { fixes: [] } };
+        },
+      },
+    });
+    await expect(compiled.invoke({})).rejects.toThrow(/maxFixRounds=2/);
+    expect(repairRuns).toBe(2);
+  });
+
   it('rejects updates to declared state keys that are not in the node outputs (except engine control keys)', async () => {
     const compiled = compileWorkflow(branchingSpec(), {
       executors: {

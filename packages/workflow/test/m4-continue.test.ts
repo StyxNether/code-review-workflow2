@@ -739,6 +739,139 @@ describe('M4 restart-from-version: inheritance, seeding and revision selection',
     ).rejects.toMatchObject({ name: 'RunControlError', code: 'invalid_state' });
   });
 
+  it('applies explicit modelRef overrides to the restarted Spec while settings defaults leave it untouched', async () => {
+    const env = setupEnv();
+    const parentRunId = 'r-20260408-0031';
+    const baseSpec = encodeSpec();
+    const parentSpec = parseWorkflowSpec({
+      ...(JSON.parse(JSON.stringify(baseSpec)) as Record<string, unknown>),
+      roles: baseSpec.roles.map((role) => ({ ...role, model: 'old/model' })),
+    });
+    const parentModel = new ScriptedChatModel([
+      {
+        toolCalls: [
+          { id: 'w1', name: 'write_file', arguments: { path: 'src/a.ts', content: 'export const a = 1;\n' } },
+        ],
+      },
+      { content: fence({ files: [{ path: 'src/a.ts' }], summary: '实现 a' }) },
+    ]);
+    const parentCore = createFakeCoreRuntime({ llm: parentModel, appHome: env.dir });
+    const parent = await runWorkflow({
+      spec: parentSpec,
+      owner: env.owner,
+      core: parentCore,
+      runsRoot: env.runsRoot,
+      runId: parentRunId,
+      input: { requirement: '实现 a' },
+    });
+    expect(parent.status).toBe('completed');
+
+    const childModel = new ScriptedChatModel([
+      {
+        toolCalls: [
+          {
+            id: 'e1',
+            name: 'edit_file',
+            arguments: {
+              path: 'src/a.ts',
+              oldText: 'export const a = 1;',
+              newText: 'export const a = 2;',
+            },
+          },
+        ],
+      },
+      { content: fence({ files: [{ path: 'src/a.ts' }], summary: '更新 a' }) },
+    ]);
+    const childCore = createFakeCoreRuntime({ llm: childModel, appHome: env.dir });
+    const restarted = await restartFromVersion({
+      owner: env.owner,
+      core: childCore,
+      runsRoot: env.runsRoot,
+      parentRunId,
+      newRunId: 'r-20260408-0032',
+      modelRef: 'new/model',
+    });
+    expect(restarted.run.status).toBe('completed');
+    const childSpec = JSON.parse(
+      fs.readFileSync(path.join(restarted.run.runDir, 'spec.json'), 'utf8'),
+    ) as { roles: Array<{ model?: string }>; nodes: Array<{ config?: { model?: string } }> };
+    expect(childSpec.roles[0]?.model).toBe('new/model');
+    expect(childSpec.nodes[0]?.config?.model).toBe('new/model');
+    const childRecord = JSON.parse(
+      fs.readFileSync(path.join(restarted.run.runDir, 'run.json'), 'utf8'),
+    ) as { modelRef?: string };
+    expect(childRecord.modelRef).toBe('new/model');
+
+    // Settings-derived default modelRef only: Spec/revision untouched.
+    const settingsModel = new ScriptedChatModel([
+      {
+        toolCalls: [
+          {
+            id: 'e2',
+            name: 'edit_file',
+            arguments: {
+              path: 'src/a.ts',
+              oldText: 'export const a = 1;',
+              newText: 'export const a = 3;',
+            },
+          },
+        ],
+      },
+      { content: fence({ files: [{ path: 'src/a.ts' }], summary: '再次更新 a' }) },
+    ]);
+    const settingsCore = createFakeCoreRuntime({ llm: settingsModel, appHome: env.dir });
+    const defaultRestart = await restartFromVersion({
+      owner: env.owner,
+      core: settingsCore,
+      runsRoot: env.runsRoot,
+      parentRunId,
+      newRunId: 'r-20260408-0033',
+      defaultModelRef: 'settings/model',
+    });
+    expect(defaultRestart.run.status).toBe('completed');
+    const defaultSpec = JSON.parse(
+      fs.readFileSync(path.join(defaultRestart.run.runDir, 'spec.json'), 'utf8'),
+    ) as { roles: Array<{ model?: string }>; nodes: Array<{ config?: { model?: string } }> };
+    expect(defaultSpec.roles[0]?.model).toBe('old/model');
+    expect(defaultSpec.nodes[0]?.config?.model).toBeUndefined();
+    expect(defaultRestart.run.specHash).toBe(parent.specHash);
+    const defaultRecord = JSON.parse(
+      fs.readFileSync(path.join(defaultRestart.run.runDir, 'run.json'), 'utf8'),
+    ) as { modelRef?: string };
+    expect(defaultRecord.modelRef).toBe('settings/model');
+  });
+
+  it('rejects restart input control overrides, out-of-range values and undeclared keys', async () => {
+    const env = setupEnv();
+    const parentRunId = 'r-20260408-0034';
+    await createParent(env, { runId: parentRunId });
+    const core = createFakeCoreRuntime({ llm: new ScriptedChatModel([]), appHome: env.dir });
+    const cases: Array<{ readonly input: Record<string, unknown> }> = [
+      { input: { maxIterations: 999 } },
+      { input: { roundsMode: 'bogus' } },
+      { input: { severeOnly: 'yes' } },
+      { input: { _nodeExecutions: ['x'] } },
+      { input: { fixRounds: 10 } },
+      { input: { undeclared_key: true } },
+    ];
+    let offset = 0;
+    for (const item of cases) {
+      offset += 1;
+      const newRunId = `r-20260408-004${offset}`;
+      await expect(
+        restartFromVersion({
+          owner: env.owner,
+          core,
+          runsRoot: env.runsRoot,
+          parentRunId,
+          newRunId,
+          input: item.input,
+        }),
+      ).rejects.toMatchObject({ name: 'RunControlError', code: 'invalid_options' });
+      expect(fs.existsSync(path.join(env.runsRoot, newRunId))).toBe(false);
+    }
+  });
+
   it('fails restart with hash_mismatch when parent artifacts drifted', async () => {
     const env = setupEnv();
     const parentRunId = 'r-20260408-0019';
@@ -759,6 +892,70 @@ describe('M4 restart-from-version: inheritance, seeding and revision selection',
       }),
     ).rejects.toMatchObject({ name: 'RunControlError', code: 'hash_mismatch' });
     expect(fs.existsSync(path.join(env.runsRoot, 'r-20260408-0020'))).toBe(false);
+  });
+
+  it('rejects parallelReview conflicts with a non-parallel revision and reports the actual flavour', async () => {
+    const env = setupEnv();
+    const parentRunId = 'r-20260408-0041';
+    await createParent(env, { runId: parentRunId });
+    const parentSpecRaw = JSON.parse(
+      fs.readFileSync(path.join(env.runsRoot, parentRunId, 'spec.json'), 'utf8'),
+    ) as WorkflowSpec;
+    const base = registerSpecRevision(env.owner, {
+      workflowId: parentSpecRaw.id,
+      spec: parentSpecRaw,
+    });
+    const proposal = await proposeSpecPatch(
+      env.owner,
+      {
+        workflowId: parentSpecRaw.id,
+        baseRevisionId: base.id,
+        patch: [{ op: 'replace', path: '/name', value: '修订名称' }],
+        rationale: '修订',
+      },
+      { approvalPolicy: 'policy_allowed', autoApprove: true },
+    );
+    expect(proposal.status).toBe('approved');
+    const core = createFakeCoreRuntime({
+      llm: new ScriptedChatModel([{ content: 'ok' }]),
+      appHome: env.dir,
+    });
+    await expect(
+      restartFromVersion({
+        owner: env.owner,
+        core,
+        runsRoot: env.runsRoot,
+        parentRunId,
+        newRunId: 'r-20260408-0042',
+        revisionId: proposal.revisionId,
+        parallelReview: true,
+      }),
+    ).rejects.toMatchObject({ name: 'RunControlError', code: 'conflict' });
+    expect(fs.existsSync(path.join(env.runsRoot, 'r-20260408-0042'))).toBe(false);
+
+    const parallelRevisionSpec = parseWorkflowSpec({
+      ...parentSpecRaw,
+      roles: [],
+      state: {},
+      nodes: [{ id: 'g', type: 'gate', condition: 'always' }],
+      edges: [],
+      entry: 'g',
+      metadata: { templateOf: 'parallel-review' },
+    });
+    const parallelRevision = registerSpecRevision(env.owner, {
+      workflowId: parallelRevisionSpec.id,
+      spec: parallelRevisionSpec,
+    });
+    const restarted = await restartFromVersion({
+      owner: env.owner,
+      core,
+      runsRoot: env.runsRoot,
+      parentRunId,
+      newRunId: 'r-20260408-0043',
+      revisionId: parallelRevision.id,
+    });
+    expect(restarted.inherited.parallelReview).toBe(true);
+    expect(restarted.specRevision).toBe(parallelRevision.id);
   });
 });
 

@@ -19,6 +19,9 @@ export interface RegisteredToolDefinition {
 
 const PathSchema = z.string().min(1, 'path 不能为空');
 
+/** Hard upper bound for `run_command` timeouts (also caps model-provided values). */
+export const MAX_COMMAND_TIMEOUT_MS = 600_000;
+
 const TOOL_DEFINITIONS = [
   {
     name: 'read_file',
@@ -92,7 +95,7 @@ const TOOL_DEFINITIONS = [
     params: z.strictObject({
       command: z.string().min(1, 'command 不能为空'),
       cwd: z.string().min(1).optional(),
-      timeoutMs: z.number().int().min(1).optional(),
+      timeoutMs: z.number().int().min(1).max(MAX_COMMAND_TIMEOUT_MS).optional(),
     }),
   },
   {

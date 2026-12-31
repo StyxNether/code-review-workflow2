@@ -1,7 +1,7 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ALL_SQLITE_SCHEMA_TABLES,
   CURRENT_SCHEMA_VERSION,
@@ -32,6 +32,25 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
   }
 });
+
+function canCreateDirSymlink(): boolean {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'crw2-symlink-probe-'));
+  try {
+    mkdirSync(path.join(dir, 'target'));
+    symlinkSync(
+      path.join(dir, 'target'),
+      path.join(dir, 'link'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const DIR_SYMLINK_AVAILABLE = canCreateDirSymlink();
 
 function codedError(code: string): Error & { code: string } {
   return Object.assign(new Error(`${code}: simulated lock`), { code });
@@ -100,6 +119,53 @@ describe('SQLite single connection owner', () => {
     owner.close();
   });
 
+  it('re-checks the schema version inside each migration transaction for concurrent upgrades', () => {
+    const dbPath = path.join(makeTempDir(), 'concurrent.sqlite');
+    const setupOwner = new SqliteConnectionOwner(dbPath);
+    migrateSqliteSchema(setupOwner);
+    setupOwner.exec('ALTER TABLE run_locks DROP COLUMN owner_pid');
+    setupOwner.exec('ALTER TABLE run_locks DROP COLUMN owner_host');
+    setupOwner.prepare('DELETE FROM schema_migrations WHERE version >= ?').run(CURRENT_SCHEMA_VERSION - 1);
+    setupOwner.close();
+
+    const first = new SqliteConnectionOwner(dbPath);
+    const second = new SqliteConnectionOwner(dbPath);
+    let simulated = false;
+    const originalTransaction = first.transaction.bind(first);
+    const proxied = new Proxy(first, {
+      get(target, prop, receiver) {
+        if (prop === 'transaction') {
+          return <T>(fn: () => T): T => {
+            if (!simulated) {
+              simulated = true;
+              // Another process finishes the upgrade before this one takes the write lock.
+              migrateSqliteSchema(second);
+            }
+            return originalTransaction(fn);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const result = migrateSqliteSchema(proxied);
+    expect(simulated).toBe(true);
+    expect(result.fromVersion).toBe(CURRENT_SCHEMA_VERSION - 2);
+    expect(result.applied).toEqual([]);
+    expect(result.toVersion).toBe(CURRENT_SCHEMA_VERSION);
+    const columns = second.prepare('PRAGMA table_info(run_locks)').all() as Array<{ name: string }>;
+    expect(columns.map((column) => column.name)).toEqual(
+      expect.arrayContaining(['owner_pid', 'owner_host']),
+    );
+    const version = second
+      .prepare('SELECT MAX(version) AS v FROM schema_migrations')
+      .get() as { v: number };
+    expect(version.v).toBe(CURRENT_SCHEMA_VERSION);
+    expect(migrateSqliteSchema(first).applied).toEqual([]);
+    first.close();
+    second.close();
+  });
+
   it('rolls back transactions on error and commits successful transactions', () => {
     const owner = new SqliteConnectionOwner(':memory:');
     migrateSqliteSchema(owner);
@@ -117,6 +183,108 @@ describe('SQLite single connection owner', () => {
     expect(rows.map((row) => row.value)).toEqual(['a']);
     owner.close();
   });
+
+  it('upgrades v5 role_memory_events to scope-namespaced idempotency keys (migration v6)', () => {
+    const dbPath = path.join(makeTempDir(), 'migrate-v6.sqlite');
+    const owner = new SqliteConnectionOwner(dbPath);
+    migrateSqliteSchema(owner);
+    owner.exec('DROP TABLE role_memory_events');
+    owner.exec(`CREATE TABLE role_memory_events (
+      role TEXT NOT NULL,
+      event_id TEXT PRIMARY KEY,
+      idempotency_key TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      scope_id TEXT NOT NULL,
+      entry_id TEXT,
+      target_id TEXT,
+      actor TEXT NOT NULL,
+      batch_id TEXT,
+      ts TEXT NOT NULL,
+      line_no INTEGER NOT NULL,
+      event_json TEXT NOT NULL,
+      UNIQUE (role, idempotency_key)
+    )`);
+    const insert = owner.prepare(
+      `INSERT INTO role_memory_events
+        (role, event_id, idempotency_key, event_type, scope, scope_id, entry_id, target_id, actor, batch_id, ts, line_no, event_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insert.run(
+      'reviewer',
+      'me_v5event001',
+      'shared-key',
+      'add',
+      'project',
+      'proj-1',
+      null,
+      null,
+      'system',
+      null,
+      '2026-03-01T00:00:00.000Z',
+      1,
+      '{}',
+    );
+    owner.prepare('DELETE FROM schema_migrations WHERE version = ?').run(CURRENT_SCHEMA_VERSION);
+    const migrated = migrateSqliteSchema(owner);
+    expect(migrated.fromVersion).toBe(CURRENT_SCHEMA_VERSION - 1);
+    expect(migrated.applied).toEqual([CURRENT_SCHEMA_VERSION]);
+    expect(owner.prepare('SELECT COUNT(*) AS count FROM role_memory_events').get()).toEqual({ count: 1 });
+    insert.run(
+      'reviewer',
+      'me_v6event001',
+      'shared-key',
+      'add',
+      'project',
+      'proj-2',
+      null,
+      null,
+      'system',
+      null,
+      '2026-03-01T00:01:00.000Z',
+      2,
+      '{}',
+    );
+    expect(() =>
+      insert.run(
+        'reviewer',
+        'me_v6event002',
+        'shared-key',
+        'add',
+        'project',
+        'proj-2',
+        null,
+        null,
+        'system',
+        null,
+        '2026-03-01T00:02:00.000Z',
+        3,
+        '{}',
+      ),
+    ).toThrow(/UNIQUE/);
+    owner.close();
+  });
+
+  it.skipIf(!DIR_SYMLINK_AVAILABLE)(
+    'shares one owner across symlink/junction parent aliases before the db file exists',
+    () => {
+      const root = makeTempDir();
+      const realDir = path.join(root, 'real');
+      mkdirSync(realDir);
+      const linkDir = path.join(root, 'link');
+      symlinkSync(realDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+      const viaLink = getSqliteOwner(path.join(linkDir, 'alias.sqlite'));
+      const viaReal = getSqliteOwner(path.join(realDir, 'alias.sqlite'));
+      expect(viaLink).toBe(viaReal);
+      expect(openSqliteOwnerCount()).toBe(1);
+      closeAllSqliteOwners();
+      const viaRealFirst = getSqliteOwner(path.join(realDir, 'alias.sqlite'));
+      const viaLinkSecond = getSqliteOwner(path.join(linkDir, 'alias.sqlite'));
+      expect(viaRealFirst).toBe(viaLinkSecond);
+      expect(openSqliteOwnerCount()).toBe(1);
+      closeAllSqliteOwners();
+    },
+  );
 
   it('runs PASSIVE checkpoint and closes idempotently', () => {
     const dbPath = path.join(makeTempDir(), 'wal.sqlite');
@@ -221,5 +389,111 @@ describe('Windows EPERM/EBUSY and SQLITE_BUSY retry policy', () => {
     );
     expect(result).toBe(42);
     expect(delays).toEqual([20, 40]);
+  });
+});
+
+describe('SQLite transaction callback safety', () => {
+  it('retries BEGIN busy without running the callback twice', () => {
+    const dbPath = path.join(makeTempDir(), 'tx-begin.sqlite');
+    const setup = new SqliteConnectionOwner(dbPath);
+    setup.exec('CREATE TABLE t (v TEXT NOT NULL)');
+    setup.close();
+    const holder = new SqliteConnectionOwner(dbPath);
+    const contender = new SqliteConnectionOwner(dbPath, { busyTimeoutMs: 0 });
+    holder.exec('BEGIN IMMEDIATE');
+    let calls = 0;
+    let sleeps = 0;
+    try {
+      const result = contender.transaction(
+        () => {
+          calls += 1;
+          contender.prepare('INSERT INTO t (v) VALUES (?)').run('once');
+          return 'ok';
+        },
+        {
+          retryOptions: {
+            sleepSync: () => {
+              sleeps += 1;
+              if (sleeps === 1) holder.exec('COMMIT');
+            },
+          },
+        },
+      );
+      expect(result).toBe('ok');
+    } finally {
+      contender.close();
+      holder.close();
+    }
+    expect(calls).toBe(1);
+    expect(sleeps).toBe(1);
+  });
+
+  it('does not retry a callback that throws SQLITE_BUSY and supports retry:false', () => {
+    const dbPath = path.join(makeTempDir(), 'tx-callback.sqlite');
+    const owner = new SqliteConnectionOwner(dbPath, { busyTimeoutMs: 0 });
+    owner.exec('CREATE TABLE t (v TEXT NOT NULL)');
+    let calls = 0;
+    let sleeps = 0;
+    expect(() =>
+      owner.transaction(
+        () => {
+          calls += 1;
+          owner.prepare('INSERT INTO t (v) VALUES (?)').run('x');
+          throw codedError('SQLITE_BUSY');
+        },
+        { retryOptions: { sleepSync: () => (sleeps += 1) } },
+      ),
+    ).toThrow('SQLITE_BUSY');
+    expect(calls).toBe(1);
+    expect(sleeps).toBe(0);
+    expect(owner.prepare('SELECT COUNT(*) AS count FROM t').get()).toEqual({ count: 0 });
+    const holder = new SqliteConnectionOwner(dbPath, { busyTimeoutMs: 0 });
+    holder.exec('BEGIN IMMEDIATE');
+    let sleepsDisabled = 0;
+    try {
+      expect(() =>
+        owner.transaction(() => 'never', {
+          retry: false,
+          retryOptions: { sleepSync: () => (sleepsDisabled += 1) },
+        }),
+      ).toThrow(/SQLITE_BUSY|locked/);
+      expect(sleepsDisabled).toBe(0);
+    } finally {
+      holder.exec('ROLLBACK');
+      holder.close();
+      owner.close();
+    }
+  });
+
+  it('retries COMMIT busy without re-running the callback', () => {
+    const dbPath = path.join(makeTempDir(), 'tx-commit.sqlite');
+    const owner = new SqliteConnectionOwner(dbPath);
+    owner.exec('CREATE TABLE t (v TEXT NOT NULL)');
+    let calls = 0;
+    let commitAttempts = 0;
+    const originalPrepare = owner.prepare.bind(owner);
+    const spy = vi.spyOn(owner, 'prepare').mockImplementation((sql: string) => {
+      if (sql === 'COMMIT') {
+        commitAttempts += 1;
+        if (commitAttempts === 1) throw codedError('SQLITE_BUSY');
+      }
+      return originalPrepare(sql);
+    });
+    try {
+      const result = owner.transaction(
+        () => {
+          calls += 1;
+          owner.prepare('INSERT INTO t (v) VALUES (?)').run('once');
+          return 'ok';
+        },
+        { retryOptions: { sleepSync: () => {} } },
+      );
+      expect(result).toBe('ok');
+    } finally {
+      spy.mockRestore();
+      owner.close();
+    }
+    expect(calls).toBe(1);
+    expect(commitAttempts).toBe(2);
   });
 });

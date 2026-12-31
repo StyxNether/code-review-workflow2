@@ -7,6 +7,7 @@ import {
   AttemptWorkspace,
   DeletionApprovalService,
   ScriptedChatModel,
+  ScriptedModelError,
   VersionStore,
   closeAllSqliteOwners,
   createFakeCoreRuntime,
@@ -17,6 +18,9 @@ import {
   resumeWorkflow,
   runWorkflow,
   type ChatMessage,
+  type ChatModelInvokeOptions,
+  type ChatModelPort,
+  type ChatModelResponse,
   type CoreRuntimePort,
   type ScriptedModelStep,
   type UserApprovalRequest,
@@ -795,15 +799,59 @@ describe('M2 runtime: budget exhaustion', () => {
       entry: 'start',
       limits: { maxTotalTokens: 200, maxNodeExecutions: 10, maxSteps: 20 },
     });
-    const handler = async (_callIndex: number, messages: readonly ChatMessage[]): Promise<ScriptedModelStep> => {
-      const text = taskText(messages);
-      if (text.includes('A branch')) {
+    let bEnteredResolve!: () => void;
+    const bEntered = new Promise<void>((resolve) => {
+      bEnteredResolve = resolve;
+    });
+    const inner = new ScriptedChatModel(async (_callIndex, messages) => {
+      if (taskText(messages).includes('A branch')) {
+        // Ensure the sibling invocation is actually in flight before budget abort.
+        await Promise.race([
+          bEntered,
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 1000);
+          }),
+        ]);
         return { content: 'A done', usage: { inputTokens: 150, outputTokens: 100 } };
       }
-      await new Promise((resolve) => setTimeout(resolve, 60));
       return { content: 'B done', usage: { inputTokens: 5, outputTokens: 1 } };
+    });
+    const model: ChatModelPort = {
+      modelRef: inner.modelRef,
+      model: inner.model,
+      invoke(messages: readonly ChatMessage[], options: ChatModelInvokeOptions = {}) {
+        if (!taskText(messages).includes('B branch')) return inner.invoke(messages, options);
+        bEnteredResolve();
+        return new Promise<ChatModelResponse>((resolve, reject) => {
+          const signal = options.signal;
+          if (signal?.aborted === true) {
+            reject(new ScriptedModelError('cancelled', '模型调用已取消', false));
+            return;
+          }
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            void inner.invoke(messages, options).then(resolve, reject);
+          }, 5000);
+          function cleanup(): void {
+            signal?.removeEventListener('abort', onAbort);
+            clearTimeout(timer);
+          }
+          function onAbort(): void {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new ScriptedModelError('cancelled', '模型调用已取消', false));
+          }
+          signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      },
+      stream(messages, options) {
+        return inner.stream(messages, options);
+      },
     };
-    const model = new ScriptedChatModel(handler);
     const core = createFakeCoreRuntime({ llm: model, appHome: dir });
     const result = await runWorkflow({
       spec,
@@ -821,5 +869,147 @@ describe('M2 runtime: budget exhaustion', () => {
     );
     expect(branchLogs.length).toBeGreaterThanOrEqual(1);
     expect(branchLogs.every((log) => log.outcome !== 'completed')).toBe(true);
+  });
+});
+
+
+describe('M2 runtime: residual hardening fixes', () => {
+  it('redacts secrets and truncates errors across run record, events and attempts', async () => {
+    const { owner, runsRoot, dir } = setupEnv();
+    const runId = 'r-20260101-000c';
+    const spec = parseWorkflowSpec({
+      specVersion: 1,
+      id: 'secret-error',
+      name: '错误脱敏',
+      roles: [],
+      state: {
+        requirement: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+        review_result: {
+          reducer: { kind: 'replace' },
+          type: 'findings',
+          initial: { findings: [], summary: '' },
+        },
+      },
+      nodes: [
+        {
+          id: 'review',
+          type: 'agent',
+          role: 'reviewer',
+          task: '审查',
+          inputs: ['requirement'],
+          outputs: ['review_result'],
+          contract: 'review_result',
+        },
+      ],
+      edges: [],
+      entry: 'review',
+      limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 5, maxTotalTokens: 100_000 },
+    });
+    const model = new ScriptedChatModel([
+      {
+        error: {
+          code: 'auth_failed',
+          message: `bad key sk-1234567890 ${'z'.repeat(3000)}`,
+          retryable: false,
+        },
+      },
+    ]);
+    const core = createFakeCoreRuntime({ llm: model, appHome: dir });
+    const result = await runWorkflow({
+      spec,
+      input: { requirement: '检查' },
+      owner,
+      core,
+      runsRoot,
+      runId,
+    });
+    expect(result.status).toBe('failed');
+    expect(result.error?.message).not.toContain('sk-1234567890');
+    expect(result.error?.message).toContain('sk-***');
+    expect(result.error?.message.length).toBeLessThan(2100);
+    const runJson = fs.readFileSync(path.join(runsRoot, runId, 'run.json'), 'utf8');
+    expect(runJson).not.toContain('sk-1234567890');
+    expect(runJson).toContain('sk-***');
+    const logJson = fs.readFileSync(path.join(runsRoot, runId, 'log.jsonl'), 'utf8');
+    expect(logJson).not.toContain('sk-1234567890');
+    expect(logJson).toContain('sk-***');
+    const attempt = owner
+      .prepare('SELECT error_json FROM node_attempts WHERE run_id = ?')
+      .get(runId) as { error_json: string };
+    expect(attempt.error_json).not.toContain('sk-1234567890');
+    expect(attempt.error_json).toContain('sk-***');
+  });
+
+  it('rejects over-limit write_file before journaling and bounds read_file reads', async () => {
+    const { owner, runsRoot, dir } = setupEnv();
+    const runId = 'r-20260101-000d';
+    const stagingDir = path.join(runsRoot, runId, '.staging', 'encode@1', 'encode@1@1');
+    fs.mkdirSync(stagingDir, { recursive: true });
+    fs.writeFileSync(path.join(stagingDir, 'big-read.txt'), 'y'.repeat(100_000));
+    const spec = parseWorkflowSpec({
+      specVersion: 1,
+      id: 'staging-limits',
+      name: '暂存限额',
+      roles: [
+        {
+          id: 'encoder',
+          prompt: '编码',
+          tools: ['read_file', 'write_file'],
+          permissions: 'auto',
+        },
+      ],
+      state: {
+        code_v1: { reducer: { kind: 'replace' }, type: 'ref', initial: null },
+      },
+      nodes: [
+        {
+          id: 'encode',
+          type: 'agent',
+          role: 'encoder',
+          task: '读文件并写入',
+          outputs: ['code_v1'],
+          contract: 'code_result',
+        },
+      ],
+      edges: [],
+      entry: 'encode',
+      limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 10, maxTotalTokens: 100_000 },
+    });
+    const model = new ScriptedChatModel([
+      {
+        toolCalls: [
+          { id: 'r1', name: 'read_file', arguments: { path: 'big-read.txt' } },
+          { id: 'w1', name: 'write_file', arguments: { path: 'big.txt', content: 'x'.repeat(300_000) } },
+          { id: 'w2', name: 'write_file', arguments: { path: 'small.txt', content: 'ok' } },
+        ],
+      },
+      { content: fence({ files: [{ path: 'small.txt' }] }) },
+    ]);
+    const core = createFakeCoreRuntime({ llm: model, appHome: dir });
+    const result = await runWorkflow({
+      spec,
+      owner,
+      core,
+      runsRoot,
+      runId,
+    });
+    expect(result.status).toBe('completed');
+    expect(fs.existsSync(path.join(stagingDir, 'big.txt'))).toBe(false);
+    expect(fs.existsSync(path.join(stagingDir, 'small.txt'))).toBe(false);
+    const rows = owner
+      .prepare('SELECT intent_json, result_json FROM step_journal WHERE run_id = ? AND step_kind = ?')
+      .all(runId, 'tool') as Array<{ intent_json: string; result_json: string | null }>;
+    expect(rows).toHaveLength(2);
+    const intents = rows.map((row) => row.intent_json).join('\n');
+    expect(intents).toContain('read_file');
+    expect(intents).toContain('small.txt');
+    expect(intents).not.toContain('big.txt');
+    expect(intents).not.toContain('xxxxxxxxxx');
+    const readResult = rows
+      .map((row) => (row.result_json === null ? undefined : (JSON.parse(row.result_json) as { content?: string })))
+      .find((value) => value?.content?.startsWith('y'));
+    expect(readResult?.content).toBeDefined();
+    expect(readResult!.content).toContain('已截断');
+    expect(readResult!.content!.length).toBeLessThan(20_100);
   });
 });

@@ -71,16 +71,45 @@ function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
-function assertJsonValue(value: unknown, path: string): void {
-  if (value === undefined) {
-    throw new JsonPatchError('not_json', '补丁值不能是 undefined', path);
-  }
-  try {
-    const encoded = JSON.stringify(value);
-    if (encoded === undefined) throw new Error('无法序列化');
-    JSON.parse(encoded);
-  } catch {
-    throw new JsonPatchError('not_json', '补丁值必须是可序列化的 JSON 值', path);
+function assertJsonValue(value: unknown, path: string, seen: Set<object> = new Set()): void {
+  if (value === null) return;
+  switch (typeof value) {
+    case 'string':
+    case 'boolean':
+      return;
+    case 'number':
+      if (!Number.isFinite(value)) {
+        throw new JsonPatchError('not_json', `补丁值包含非有限数字：${String(value)}`, path);
+      }
+      return;
+    case 'object': {
+      if (seen.has(value)) {
+        throw new JsonPatchError('not_json', '补丁值存在循环引用', path);
+      }
+      seen.add(value);
+      try {
+        if (Array.isArray(value)) {
+          value.forEach((item, index) => assertJsonValue(item, `${path}[${index}]`, seen));
+          return;
+        }
+        const prototype = Object.getPrototypeOf(value);
+        if (prototype !== Object.prototype && prototype !== null) {
+          throw new JsonPatchError('not_json', '补丁值必须只包含纯 JSON 对象', path);
+        }
+        for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+          assertJsonValue(entry, `${path}.${key}`, seen);
+        }
+        return;
+      } finally {
+        seen.delete(value);
+      }
+    }
+    default:
+      throw new JsonPatchError(
+        'not_json',
+        `补丁值包含不可序列化的 ${typeof value} 类型`,
+        path,
+      );
   }
 }
 

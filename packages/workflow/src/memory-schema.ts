@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { IsoDateTimeSchema } from '@cra2/protocol';
+import { redactSecretsWithStyle } from './redaction.js';
 
 /**
  * Role memory contract (Design §7): canonical append-only event schema,
@@ -249,28 +250,9 @@ export const RoleMemoryCandidateSchema = z.strictObject({
 });
 export type RoleMemoryCandidate = z.infer<typeof RoleMemoryCandidateSchema>;
 
-const SECRET_PATTERNS: readonly RegExp[] = [
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-  /\b([a-z][a-z0-9+.-]*):\/\/[^/\s:@]+:[^/\s@]+@/gi,
-  /\bsk-[A-Za-z0-9_-]{6,}\b/g,
-  /\bBearer\s+[A-Za-z0-9._-]{6,}\b/gi,
-  /\b(?:api[_-]?key|access[_-]?token|secret|password|passwd|token)\s*[:=]\s*["']?[^\s"',;]{4,}/gi,
-  /\bgh[pousr]_[A-Za-z0-9]{10,}\b/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
-  /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
-  /\b1[3-9]\d{9}\b/g,
-];
-
 /** Masks secret-like substrings before role memory persistence (Design §7.2). */
 export function redactSecretsInText(text: string): { readonly text: string; readonly redacted: boolean } {
-  let result = text;
-  let redacted = false;
-  for (const pattern of SECRET_PATTERNS) {
-    const next = result.replace(pattern, '[REDACTED]');
-    if (next !== result) redacted = true;
-    result = next;
-  }
-  return { text: result, redacted };
+  return redactSecretsWithStyle(text, 'memory');
 }
 
 /** Heuristic guard preventing full source code from being stored as memory. */

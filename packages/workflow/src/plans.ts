@@ -1,13 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
-import { z } from 'zod';
+import { canonicalJson } from '@cra2/protocol';
+import { BUILTIN_TEMPLATES, getBuiltinTemplate } from './templates.js';
 import {
-  BUILTIN_TEMPLATES,
-  getBuiltinTemplate,
-} from './templates.js';
-import {
-  NODE_TYPES,
   parseWorkflowSpec,
+  validateWorkflowSpec,
   type NodeSpec,
   type RoleSpec,
   type StateKeySpec,
@@ -19,8 +16,37 @@ import { CappedBudget, type BudgetPort, type BudgetLimits } from './persistence.
 import type { SeededVersionSpec } from './staging.js';
 import type { SqliteConnectionOwner } from './sqlite.js';
 import type { ApprovalDecisionValue, ApprovalService } from './persistence.js';
-import { generateRunId, readStateSnapshotSafe } from './records.js';
-import { validateWorkflowSpec, IDENTIFIER_PATTERN } from './spec.js';
+import {
+  RunRecordSchema,
+  generateRunId,
+  readJsonFileSafe,
+  readStateSnapshotSafe,
+  type RunRecord,
+  type StateSnapshot,
+} from './records.js';
+import {
+  OrchestratorPlanSchema,
+  findTemplateForRef,
+  validateOrchestratorPlan,
+  type OrchestratorPlan,
+} from './plan-schema.js';
+
+export {
+  TemplateParamsSchema,
+  PlanBudgetSchema,
+  PlannedNodeRefSchema,
+  PlannedEdgeSchema,
+  OrchestratorPlanSchema,
+  OrchestratorRouteSchema,
+  validateOrchestratorPlan,
+  type TemplateParams,
+  type PlanBudget,
+  type PlannedNodeRef,
+  type PlannedEdge,
+  type OrchestratorPlan,
+  type OrchestratorRoute,
+  type PlanValidationResult,
+} from './plan-schema.js';
 
 /**
  * Restricted dynamic planning (Design §5.7): plans are Zod discriminated
@@ -29,270 +55,6 @@ import { validateWorkflowSpec, IDENTIFIER_PATTERN } from './spec.js';
  * specHash + parent provenance and executed as a bounded child run; the
  * running graph is never modified.
  */
-
-const RationaleSchema = z.string().min(1, 'rationale 不能为空').max(2000);
-
-export const TemplateParamsSchema = z.strictObject({
-  requirement: z.string().optional(),
-  /** Model-provided rounds follow the message-extraction clamp ceiling (10). */
-  maxIterations: z.number().int().min(0).max(10).optional(),
-  roundsMode: z.enum(['up-to', 'exact']).optional(),
-  severeOnly: z.boolean().optional(),
-});
-export type TemplateParams = z.infer<typeof TemplateParamsSchema>;
-
-export const PlanBudgetSchema = z.strictObject({
-  maxTokens: z.number().int().positive().optional(),
-  maxToolRounds: z.number().int().positive().optional(),
-  maxNodeExecutions: z.number().int().positive().optional(),
-});
-export type PlanBudget = z.infer<typeof PlanBudgetSchema>;
-
-export const PlannedNodeRefSchema = z.strictObject({
-  ref: z.string().min(1, 'PlannedNodeRef.ref 不能为空'),
-  id: z.string().regex(IDENTIFIER_PATTERN, '计划节点 id 格式无效').optional(),
-  type: z.enum(NODE_TYPES),
-  role: z.string().min(1).optional(),
-});
-export type PlannedNodeRef = z.infer<typeof PlannedNodeRefSchema>;
-
-export const PlannedEdgeSchema = z.strictObject({
-  from: z.string().min(1),
-  to: z.string().min(1),
-  when: z.string().min(1).optional(),
-});
-export type PlannedEdge = z.infer<typeof PlannedEdgeSchema>;
-
-export const OrchestratorPlanSchema = z.discriminatedUnion('kind', [
-  z.strictObject({
-    kind: z.literal('run_template'),
-    template: z.string().min(1),
-    params: TemplateParamsSchema.optional(),
-    rationale: RationaleSchema,
-  }),
-  z.strictObject({
-    kind: z.literal('run_nodes'),
-    nodes: z.array(PlannedNodeRefSchema).min(1),
-    edges: z.array(PlannedEdgeSchema),
-    budget: PlanBudgetSchema.optional(),
-    rationale: RationaleSchema,
-  }),
-  z.strictObject({ kind: z.literal('ask'), reply: z.string().min(1) }),
-  z.strictObject({ kind: z.literal('finish'), reply: z.string().min(1) }),
-]);
-export type OrchestratorPlan = z.infer<typeof OrchestratorPlanSchema>;
-
-export const OrchestratorRouteSchema = z
-  .strictObject({
-    intent: z.enum(['code', 'review', 'review_fix', 'ask']),
-    /** Message-extracted round count; clamped to 10 by the round resolver. */
-    round: z.number().int().min(0).optional(),
-    rounds_mode: z.enum(['up-to', 'exact']).optional(),
-    /** Legacy camelCase alias accepted for compatibility with route prompts. */
-    roundsMode: z.enum(['up-to', 'exact']).optional(),
-    reply: z.string(),
-    plan: OrchestratorPlanSchema.optional(),
-  })
-  .superRefine((route, ctx) => {
-    if (
-      route.rounds_mode !== undefined &&
-      route.roundsMode !== undefined &&
-      route.rounds_mode !== route.roundsMode
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['rounds_mode'],
-        message: `rounds_mode=${route.rounds_mode} 与 roundsMode=${route.roundsMode} 冲突`,
-      });
-    }
-  });
-export type OrchestratorRoute = z.infer<typeof OrchestratorRouteSchema>;
-
-export interface PlanValidationResult {
-  readonly ok: boolean;
-  readonly value?: OrchestratorPlan;
-  readonly errors: readonly string[];
-}
-
-function findTemplateForRef(
-  ref: string,
-  resolveTemplate: (id: string) => WorkflowSpec | undefined,
-): { readonly template: WorkflowSpec; readonly node: NodeSpec } | undefined {
-  const separator = ref.indexOf(':');
-  if (separator <= 0 || separator === ref.length - 1) return undefined;
-  const templateId = ref.slice(0, separator);
-  const nodeId = ref.slice(separator + 1);
-  const template = resolveTemplate(templateId);
-  const node = template?.nodes.find((candidate) => candidate.id === nodeId);
-  if (template === undefined || node === undefined) return undefined;
-  return { template, node };
-}
-
-function findCycle(edges: ReadonlyArray<{ readonly from: string; readonly to: string }>, nodes: readonly string[]): string[] | undefined {
-  const adjacency = new Map<string, string[]>();
-  for (const edge of edges) {
-    const list = adjacency.get(edge.from) ?? [];
-    list.push(edge.to);
-    adjacency.set(edge.from, list);
-  }
-  const state = new Map<string, 'visiting' | 'visited'>();
-  const stack: string[] = [];
-  const visit = (node: string): string[] | undefined => {
-    state.set(node, 'visiting');
-    stack.push(node);
-    for (const next of adjacency.get(node) ?? []) {
-      if (state.get(next) === 'visiting') return [...stack.slice(stack.indexOf(next)), next];
-      if (state.get(next) === undefined) {
-        const cycle = visit(next);
-        if (cycle !== undefined) return cycle;
-      }
-    }
-    stack.pop();
-    state.set(node, 'visited');
-    return undefined;
-  };
-  for (const node of nodes) {
-    if (state.get(node) === undefined) {
-      const cycle = visit(node);
-      if (cycle !== undefined) return cycle;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Validates a plan against the parent Spec's orchestration whitelist: Zod
- * discriminated union, allowed templates/nodes/types, step/cycle limits and
- * plan budget ceilings. Never executes anything.
- */
-export function validateOrchestratorPlan(
-  input: unknown,
-  parentSpec: WorkflowSpec,
-  options: {
-    readonly maxPlanSteps?: number;
-    readonly resolveTemplate?: (id: string) => WorkflowSpec | undefined;
-  } = {},
-): PlanValidationResult {
-  const orchestration = parentSpec.orchestration;
-  if (orchestration === undefined) {
-    return { ok: false, errors: ['Spec 未声明 orchestration 白名单，禁止动态计划'] };
-  }
-  const parsed = OrchestratorPlanSchema.safeParse(input);
-  if (!parsed.success) {
-    return {
-      ok: false,
-      errors: parsed.error.issues.map(
-        (issue) => `plan.${issue.path.join('.') || '(root)'}: ${issue.message}`,
-      ),
-    };
-  }
-  const plan = parsed.data;
-  const errors: string[] = [];
-  const resolveTemplate = options.resolveTemplate ?? ((id: string) => getBuiltinTemplate(id));
-  const maxSteps = Math.min(
-    orchestration.maxSteps,
-    options.maxPlanSteps !== undefined ? options.maxPlanSteps : Number.MAX_SAFE_INTEGER,
-  );
-  if (plan.kind === 'ask' || plan.kind === 'finish') return { ok: true, value: plan, errors };
-  if (plan.kind === 'run_template') {
-    if (!orchestration.allowedTemplates.includes(plan.template)) {
-      errors.push(
-        `模板 "${plan.template}" 不在 orchestration.allowedTemplates 白名单（${orchestration.allowedTemplates.join(', ') || '空'}）`,
-      );
-    } else {
-      const template = resolveTemplate(plan.template);
-      if (template === undefined) {
-        errors.push(`模板 "${plan.template}" 未注册或不可解析`);
-      } else if (template.nodes.length > maxSteps) {
-        errors.push(
-          `模板 "${plan.template}" 含 ${template.nodes.length} 个节点，超过 maxSteps=${maxSteps}`,
-        );
-      }
-    }
-    return { ok: errors.length === 0, ...(errors.length === 0 ? { value: plan } : {}), errors };
-  }
-  // run_nodes
-  if (plan.nodes.length > maxSteps) {
-    errors.push(`计划节点数 ${plan.nodes.length} 超过 maxSteps=${maxSteps}`);
-  }
-  const plannedIds: string[] = [];
-  const allowedRefs = new Map(orchestration.allowedNodes.map((entry) => [entry.ref, entry]));
-  plan.nodes.forEach((planned, index) => {
-    const allowed = allowedRefs.get(planned.ref);
-    if (allowed === undefined) {
-      errors.push(
-        `plan.nodes[${index}].ref "${planned.ref}" 不在 orchestration.allowedNodes 白名单`,
-      );
-    } else {
-      if (allowed.type !== planned.type) {
-        errors.push(
-          `plan.nodes[${index}].type "${planned.type}" 与白名单节点类型 "${allowed.type}" 不一致`,
-        );
-      }
-      if (allowed.role !== undefined && planned.role !== undefined && allowed.role !== planned.role) {
-        errors.push(
-          `plan.nodes[${index}].role "${planned.role}" 与白名单角色 "${allowed.role}" 不一致`,
-        );
-      }
-    }
-    if (!orchestration.allowedNodeTypes.includes(planned.type)) {
-      errors.push(
-        `plan.nodes[${index}].type "${planned.type}" 不在 allowedNodeTypes（${orchestration.allowedNodeTypes.join(', ')}）`,
-      );
-    }
-    const resolved = findTemplateForRef(planned.ref, resolveTemplate);
-    if (resolved === undefined) {
-      errors.push(`plan.nodes[${index}].ref "${planned.ref}" 无法解析为已注册模板节点`);
-    } else if (resolved.node.type !== planned.type) {
-      errors.push(
-        `plan.nodes[${index}].type "${planned.type}" 与引用节点实际类型 "${resolved.node.type}" 不一致`,
-      );
-    }
-    const nodeId = planned.id ?? planned.ref.replace(':', '_');
-    plannedIds.push(nodeId);
-  });
-  const idSet = new Set(plannedIds);
-  if (idSet.size !== plannedIds.length) errors.push('计划节点 id 存在重复');
-  plan.edges.forEach((edge, index) => {
-    if (!idSet.has(edge.from)) errors.push(`plan.edges[${index}].from 引用了未知节点 "${edge.from}"`);
-    if (!idSet.has(edge.to)) errors.push(`plan.edges[${index}].to 引用了未知节点 "${edge.to}"`);
-  });
-  if (errors.length === 0) {
-    const cycle = findCycle(plan.edges, plannedIds);
-    if (cycle !== undefined) {
-      errors.push(`计划图不允许循环：${cycle.join(' -> ')}`);
-    }
-  }
-  if (plan.budget !== undefined) {
-    const cap = orchestration.maxPlanBudget;
-    if (plan.budget.maxTokens !== undefined && cap.maxTokens !== undefined && plan.budget.maxTokens > cap.maxTokens) {
-      errors.push(`plan.budget.maxTokens=${plan.budget.maxTokens} 超过 maxPlanBudget.maxTokens=${cap.maxTokens}`);
-    }
-    if (
-      plan.budget.maxToolRounds !== undefined &&
-      cap.maxToolRounds !== undefined &&
-      plan.budget.maxToolRounds > cap.maxToolRounds
-    ) {
-      errors.push(
-        `plan.budget.maxToolRounds=${plan.budget.maxToolRounds} 超过 maxPlanBudget.maxToolRounds=${cap.maxToolRounds}`,
-      );
-    }
-    if (
-      plan.budget.maxNodeExecutions !== undefined &&
-      cap.maxNodeExecutions !== undefined &&
-      plan.budget.maxNodeExecutions > cap.maxNodeExecutions
-    ) {
-      errors.push(
-        `plan.budget.maxNodeExecutions=${plan.budget.maxNodeExecutions} 超过 maxPlanBudget.maxNodeExecutions=${cap.maxNodeExecutions}`,
-      );
-    }
-  }
-  return {
-    ok: errors.length === 0,
-    ...(errors.length === 0 ? { value: plan } : {}),
-    errors,
-  };
-}
 
 export interface PlanMaterialization {
   readonly spec: WorkflowSpec;
@@ -366,6 +128,14 @@ export function materializePlanSpec(input: {
       state.severeOnly = { reducer: { kind: 'replace' }, type: 'boolean', initial: params.severeOnly };
     }
     cloned.state = state;
+    // Parent memory policy is authoritative: a plan child must never re-enable
+    // memory that the parent disabled or restricts.
+    if (parent.memory !== undefined) {
+      cloned.memory = {
+        ...(cloned.memory ?? {}),
+        ...structuredClone(parent.memory),
+      } as NonNullable<WorkflowSpec['memory']>;
+    }
     cloned.id = `${parent.id}-plan-${input.planRecordId}`;
     cloned.name = `${template.name}（计划 ${input.planRecordId}）`;
     cloned.metadata = {
@@ -384,6 +154,33 @@ export function materializePlanSpec(input: {
     for (const [key, declaration] of Object.entries(parent.state ?? {})) {
       state[key] = structuredClone(declaration) as StateKeySpec;
     }
+    const mergedContracts: Record<string, NonNullable<WorkflowSpec['contracts']>[string]> = {};
+    const mergeContracts = (
+      source: WorkflowSpec['contracts'] | undefined,
+      label: string,
+    ): void => {
+      for (const [name, ref] of Object.entries(source ?? {})) {
+        const existing = mergedContracts[name];
+        if (existing === undefined) {
+          mergedContracts[name] = structuredClone(ref);
+          continue;
+        }
+        let same = false;
+        try {
+          same = canonicalJson(existing) === canonicalJson(ref);
+        } catch {
+          same = JSON.stringify(existing) === JSON.stringify(ref);
+        }
+        if (!same) {
+          throw new NodeExecutionError(
+            'fatal',
+            'plan_contract_conflict',
+            `模板 ${label} 的契约 "${name}" 与已合并契约定义冲突`,
+          );
+        }
+      }
+    };
+    mergeContracts(parent.contracts, parent.id);
     const nodes: NodeSpec[] = [];
     const refToNodeId = new Map<string, string>();
     input.plan.nodes.forEach((planned, index) => {
@@ -391,6 +188,7 @@ export function materializePlanSpec(input: {
       if (resolved === undefined) {
         throw new NodeExecutionError('fatal', 'plan_node_missing', `计划节点引用不可解析：${planned.ref}`);
       }
+      mergeContracts(resolved.template.contracts, resolved.template.id);
       for (const role of resolved.template.roles) {
         if (!roles.has(role.id)) roles.set(role.id, structuredClone(role) as RoleSpec);
       }
@@ -450,7 +248,8 @@ export function materializePlanSpec(input: {
       entry,
       limits,
       ...(Object.keys(state).length > 0 ? { state } : {}),
-      ...(parent.contracts !== undefined ? { contracts: parent.contracts } : {}),
+      ...(Object.keys(mergedContracts).length > 0 ? { contracts: mergedContracts } : {}),
+      ...(parent.memory !== undefined ? { memory: structuredClone(parent.memory) } : {}),
       metadata: {
         tags: ['plan'],
         templateOf: 'dynamic-plan',
@@ -693,6 +492,8 @@ export interface PlanChildRunRequest {
   /** Optional seed input/versions from the parent run (session code continuity). */
   readonly input?: Record<string, unknown>;
   readonly seedVersions?: readonly SeededVersionSpec[];
+  /** Explicit human approval decision used to resume an interrupted child run. */
+  readonly resume?: unknown;
   readonly signal?: AbortSignal;
 }
 
@@ -702,6 +503,7 @@ export interface PlanChildRunResult {
   readonly state: Record<string, unknown>;
   readonly specHash: string;
   readonly error?: { readonly code: string; readonly message: string; readonly retryable?: boolean };
+  readonly interrupt?: { readonly nodeId: string; readonly value: unknown };
 }
 
 export interface PlanExecutionHost {
@@ -734,7 +536,7 @@ export interface PlanExecutionHost {
 
 export interface PlanExecutionResult {
   readonly ok: boolean;
-  readonly status: 'executed' | 'approved' | 'rejected' | 'failed';
+  readonly status: 'executed' | 'approved' | 'rejected' | 'failed' | 'interrupted';
   readonly planRecordId: string;
   readonly planKind: OrchestratorPlan['kind'];
   readonly specHash?: string;
@@ -753,6 +555,41 @@ function planFallbackReply(reason: string): string {
 
 function planHash(value: string): string {
   return createHash('sha256').update(value).digest('hex');
+}
+
+interface ChildRunLookup {
+  readonly record?: RunRecord;
+  readonly recordError?: string;
+  readonly snapshot?: StateSnapshot;
+  readonly snapshotError?: string;
+}
+
+function readChildRunLookup(
+  runsRoot: string | undefined,
+  childRunId: string,
+): ChildRunLookup {
+  if (runsRoot === undefined) return { recordError: '缺少 runsRoot，无法校验子 run 产物' };
+  const childDir = path.join(runsRoot, childRunId);
+  const recordRead = readJsonFileSafe<unknown>(path.join(childDir, 'run.json'));
+  if (!recordRead.ok) {
+    return {
+      recordError: recordRead.missing
+        ? `子 run ${childRunId} 缺少 run.json`
+        : `子 run ${childRunId} 的 run.json 无法读取`,
+    };
+  }
+  const parsed = RunRecordSchema.safeParse(recordRead.data);
+  if (!parsed.success) return { recordError: `子 run ${childRunId} 的 run.json 无效` };
+  const snapshotRead = readStateSnapshotSafe(childDir);
+  if (!snapshotRead.ok || snapshotRead.data === undefined) {
+    return {
+      record: parsed.data,
+      snapshotError: snapshotRead.missing
+        ? `子 run ${childRunId} 缺少 state.json`
+        : `子 run ${childRunId} 的 state.json 损坏`,
+    };
+  }
+  return { record: parsed.data, snapshot: snapshotRead.data };
 }
 
 function storedDecision(
@@ -781,6 +618,7 @@ function storedDecision(
 export async function executePlan(
   host: PlanExecutionHost,
   planInput: unknown,
+  options: { readonly childResume?: unknown } = {},
 ): Promise<PlanExecutionResult> {
   const planRecordId = `pl_${planHash(
     `${host.runId}|${host.nodeId}|${host.executionNo}|${host.attemptNo}`,
@@ -812,43 +650,175 @@ export async function executePlan(
       };
     }
     if (existingRecord.status === 'executed' && existingRecord.childRunId !== undefined) {
-      const childSpecHash = existingRecord.specHash ?? '';
-      const snapshot =
-        host.runsRoot !== undefined
-          ? readStateSnapshotSafe(path.join(host.runsRoot, existingRecord.childRunId))
-          : undefined;
-      const childState =
-        snapshot !== undefined && snapshot.ok && snapshot.data !== undefined
-          ? snapshot.data.state
-          : {};
-      return {
-        ok: true,
-        status: 'executed',
+      const childRunId = existingRecord.childRunId;
+      const failReplay = (reason: string, errorCode: string): PlanExecutionResult => ({
+        ok: false,
+        status: 'failed',
         planRecordId: existingRecord.id,
         planKind: kind,
         ...(existingRecord.specHash !== undefined ? { specHash: existingRecord.specHash } : {}),
-        childRunId: existingRecord.childRunId,
+        childRunId,
         childResult: {
-          runId: existingRecord.childRunId,
-          status: 'completed',
-          state: childState,
-          specHash: childSpecHash,
+          runId: childRunId,
+          status: 'failed',
+          state: {},
+          specHash: existingRecord.specHash ?? '',
+          error: { code: errorCode, message: reason },
         },
+        reason,
         decision: existingRecord.decision,
         ...(existingMermaid !== undefined ? { mermaid: existingMermaid } : {}),
+        reply: planFallbackReply(reason),
+      });
+      if (existingRecord.spec === undefined || existingRecord.specHash === undefined) {
+        return failReplay(
+          '计划记录缺少已物化 Spec 或 specHash，无法校验执行结果',
+          'plan_record_incomplete',
+        );
+      }
+      let recomputed: string;
+      try {
+        recomputed = computeSpecHash(existingRecord.spec);
+      } catch (error) {
+        return failReplay(
+          `计划子 Spec 无效：${error instanceof Error ? error.message : String(error)}`,
+          'plan_spec_hash_mismatch',
+        );
+      }
+      if (recomputed !== existingRecord.specHash) {
+        return failReplay(
+          `计划子 Spec specHash 不一致：记录 ${existingRecord.specHash}，重算 ${recomputed}`,
+          'plan_spec_hash_mismatch',
+        );
+      }
+      const lookup = readChildRunLookup(host.runsRoot, childRunId);
+      if (lookup.record === undefined) {
+        return failReplay(
+          lookup.recordError ?? `子 run ${childRunId} 缺少 run.json`,
+          'plan_child_state_missing',
+        );
+      }
+      if (lookup.record.specHash !== existingRecord.specHash) {
+        return failReplay(
+          `子 run specHash 不一致：计划 ${existingRecord.specHash}，子 run ${lookup.record.specHash}`,
+          'plan_child_spec_mismatch',
+        );
+      }
+      if (
+        lookup.snapshot !== undefined &&
+        lookup.snapshot.specHash !== undefined &&
+        lookup.snapshot.specHash !== existingRecord.specHash
+      ) {
+        return failReplay(
+          `子 run state 快照 specHash 不一致：计划 ${existingRecord.specHash}，快照 ${lookup.snapshot.specHash}`,
+          'plan_child_state_mismatch',
+        );
+      }
+      if (lookup.record.status === 'completed') {
+        if (lookup.snapshot === undefined) {
+          return failReplay(
+            lookup.snapshotError ?? `子 run ${childRunId} 缺少状态快照`,
+            'plan_child_state_missing',
+          );
+        }
+        return {
+          ok: true,
+          status: 'executed',
+          planRecordId: existingRecord.id,
+          planKind: kind,
+          ...(existingRecord.specHash !== undefined ? { specHash: existingRecord.specHash } : {}),
+          childRunId,
+          childResult: {
+            runId: childRunId,
+            status: 'completed',
+            state: lookup.snapshot.state,
+            specHash: lookup.record.specHash,
+          },
+          decision: existingRecord.decision,
+          ...(existingMermaid !== undefined ? { mermaid: existingMermaid } : {}),
+        };
+      }
+      const reason =
+        lookup.record.error?.message ??
+        lookup.snapshotError ??
+        `计划子 run ${childRunId} 未成功（状态 ${lookup.record.status}）`;
+      return {
+        ok: false,
+        status: lookup.record.status === 'interrupted' ? 'interrupted' : 'failed',
+        planRecordId: existingRecord.id,
+        planKind: kind,
+        ...(existingRecord.specHash !== undefined ? { specHash: existingRecord.specHash } : {}),
+        childRunId,
+        childResult: {
+          runId: childRunId,
+          status: lookup.record.status,
+          state: lookup.snapshot?.state ?? {},
+          specHash: lookup.record.specHash,
+          error: lookup.record.error ?? { code: 'plan_child_failed', message: reason },
+        },
+        reason,
+        decision: existingRecord.decision,
+        ...(existingMermaid !== undefined ? { mermaid: existingMermaid } : {}),
+        reply: planFallbackReply(reason),
       };
     }
     if (existingRecord.status === 'failed') {
       const reason = existingRecord.reason ?? '计划子 run 失败';
+      const childRunId = existingRecord.childRunId;
+      let childResult: PlanChildRunResult;
+      if (childRunId !== undefined) {
+        const lookup = readChildRunLookup(host.runsRoot, childRunId);
+        const specMismatch =
+          lookup.record !== undefined &&
+          existingRecord.specHash !== undefined &&
+          lookup.record.specHash !== existingRecord.specHash;
+        const snapshotMismatch =
+          lookup.snapshot !== undefined &&
+          existingRecord.specHash !== undefined &&
+          lookup.snapshot.specHash !== undefined &&
+          lookup.snapshot.specHash !== existingRecord.specHash;
+        const childStatus =
+          lookup.record !== undefined && lookup.record.status !== 'completed'
+            ? lookup.record.status
+            : 'failed';
+        childResult = {
+          runId: childRunId,
+          status: specMismatch || snapshotMismatch ? 'failed' : childStatus,
+          state: lookup.snapshot?.state ?? {},
+          specHash: lookup.record?.specHash ?? existingRecord.specHash ?? '',
+          error: {
+            code: specMismatch
+              ? 'plan_child_spec_mismatch'
+              : snapshotMismatch
+                ? 'plan_child_state_mismatch'
+                : lookup.record?.error?.code ?? 'plan_child_failed',
+            message: specMismatch
+              ? `子 run specHash 与计划记录不一致：计划 ${existingRecord.specHash ?? ''}，子 run ${lookup.record?.specHash ?? ''}`
+              : snapshotMismatch
+                ? `子 run state 快照 specHash 与计划记录不一致：计划 ${existingRecord.specHash ?? ''}，快照 ${lookup.snapshot?.specHash ?? ''}`
+                : lookup.record?.error?.message ?? reason,
+            ...(lookup.record?.error?.retryable !== undefined
+              ? { retryable: lookup.record.error.retryable }
+              : {}),
+          },
+        };
+      } else {
+        childResult = {
+          runId: `plan-failed-${existingRecord.id}`,
+          status: 'failed',
+          state: {},
+          specHash: existingRecord.specHash ?? '',
+          error: { code: 'plan_child_failed', message: reason },
+        };
+      }
       return {
         ok: false,
         status: 'failed',
         planRecordId: existingRecord.id,
         planKind: kind,
         ...(existingRecord.specHash !== undefined ? { specHash: existingRecord.specHash } : {}),
-        ...(existingRecord.childRunId !== undefined
-          ? { childRunId: existingRecord.childRunId }
-          : {}),
+        ...(childRunId !== undefined ? { childRunId } : {}),
+        childResult,
         reason,
         decision: existingRecord.decision,
         ...(existingMermaid !== undefined ? { mermaid: existingMermaid } : {}),
@@ -1051,16 +1021,32 @@ export async function executePlan(
         kind: 'plan',
         planRecordId: record.id,
       });
-      const answer = await host.approvalProvider({
-        kind: 'plan',
-        approvalId: approval.id,
-        runId: host.runId,
-        nodeId: host.nodeId,
-        planRecordId: record.id,
-        plan,
-        specHash: materialized.specHash,
-        prompt: `批准执行动态计划 ${record.id}（${plan.kind}）？`,
-      });
+      let answer: {
+        readonly decision: ApprovalDecisionValue;
+        readonly reason?: string;
+        readonly actor?: string;
+      };
+      try {
+        answer = await host.approvalProvider({
+          kind: 'plan',
+          approvalId: approval.id,
+          runId: host.runId,
+          nodeId: host.nodeId,
+          planRecordId: record.id,
+          plan,
+          specHash: materialized.specHash,
+          prompt: `批准执行动态计划 ${record.id}（${plan.kind}）？`,
+        });
+      } catch (error) {
+        if (error instanceof CrashSignalError) throw error;
+        // Fail closed: settle the pending approval row and plan record as denied
+        // so a provider failure never leaves a dangling pending approval.
+        answer = {
+          decision: 'deny',
+          reason: `approval_error: ${error instanceof Error ? error.message : String(error)}`,
+          actor: 'system',
+        };
+      }
       decision = {
         decision: answer.decision,
         ...(answer.reason !== undefined ? { reason: answer.reason } : {}),
@@ -1155,7 +1141,27 @@ export async function executePlan(
       ...(host.seedVersions !== undefined && host.seedVersions.length > 0
         ? { seedVersions: host.seedVersions }
         : {}),
+      ...(options.childResume !== undefined ? { resume: options.childResume } : {}),
     });
+    if (childResult.status === 'interrupted') {
+      // Child approval interrupts propagate to the parent graph; keep the plan
+      // record approved so the same child run resumes after approval.
+      return {
+        ok: true,
+        status: 'interrupted',
+        planRecordId: record.id,
+        planKind: plan.kind,
+        specHash: materialized.specHash,
+        childRunId: childResult.runId,
+        childResult,
+        decision: {
+          decision: 'approve',
+          ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
+          actor: decision.actor,
+        },
+        mermaid: materialized.mermaid,
+      };
+    }
     if (childResult.status === 'completed') {
       updatePlanRecord(host.owner, record.id, {
         status: 'executed',

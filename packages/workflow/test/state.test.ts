@@ -283,3 +283,50 @@ describe('state serialization and runtime validation', () => {
     expect(serializeStateSnapshot(a)).toBe('{"a":{"c":[1,2],"d":2},"b":1}');
   });
 });
+
+
+describe('state residual hardening fixes', () => {
+  it('rejects sparse arrays and arrays with extra properties as non-serializable', () => {
+    const sparse: unknown[] = [1];
+    sparse.length = 3;
+    expect(() => assertJsonSerializable({ sparse })).toThrow(NonSerializableStateError);
+    expect(() => assertJsonSerializable({ sparse })).toThrow(/稀疏数组空洞/);
+    const withExtra: number[] = [1, 2];
+    (withExtra as unknown as Record<string, unknown>).extra = 3;
+    expect(() => assertJsonSerializable({ withExtra })).toThrow(NonSerializableStateError);
+    expect(() => assertJsonSerializable({ withExtra })).toThrow(/数组不允许额外属性/);
+  });
+
+  it('keeps __proto__ model names as own byModel keys and rejects non-object byModel', () => {
+    const payload = JSON.parse(
+      '{"calls":1,"inputTokens":10,"outputTokens":5,"byModel":{"__proto__":{"calls":1,"inputTokens":10,"outputTokens":5}}}',
+    ) as Record<string, unknown>;
+    const summed = sumUsageReducer(payload, {
+      calls: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      byModel: JSON.parse('{"__proto__":{"calls":1,"inputTokens":5,"outputTokens":1}}') as Record<string, unknown>,
+    });
+    const byModel = summed.byModel as Record<string, { calls: number; inputTokens: number }>;
+    expect(Object.hasOwn(byModel, '__proto__')).toBe(true);
+    expect(Object.getPrototypeOf(byModel)).toBe(Object.prototype);
+    expect(byModel['__proto__']).toMatchObject({ calls: 2, inputTokens: 15, outputTokens: 6 });
+    expect((Object.prototype as unknown as { calls?: unknown }).calls).toBeUndefined();
+    expect(() => sumUsageReducer({ calls: 0, inputTokens: 0, outputTokens: 0, byModel: 'bad' }, null)).toThrow(TypeError);
+    expect(() => sumUsageReducer({ calls: 0, inputTokens: 0, outputTokens: 0, byModel: [] }, null)).toThrow(TypeError);
+  });
+
+  it('dedupes findings by an injective canonical tuple key', () => {
+    const left = {
+      findings: [{ severity: '一般' as const, location: 'a\u0000b', issue: 'c' }],
+      summary: '',
+    };
+    const right = {
+      findings: [{ severity: '一般' as const, location: 'a', issue: 'b\u0000c' }],
+      summary: '',
+    };
+    const merged = mergeFindingsReducer(left, right);
+    expect(merged.findings).toHaveLength(2);
+    expect(merged.findings.map((finding) => finding.location)).toEqual(['a\u0000b', 'a']);
+  });
+});

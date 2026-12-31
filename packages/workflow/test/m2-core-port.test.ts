@@ -257,3 +257,66 @@ describe('ScriptedChatModel', () => {
     expect(first.usage?.inputTokens).toBeGreaterThan(0);
   });
 });
+
+describe('CoreRuntimePort context and fake runtime fidelity', () => {
+  it('includes environment in buildRequest and keeps fingerprint aligned with injected tails', () => {
+    const core = createFakeCoreRuntime({ appHome: tempDir() });
+    const input = {
+      systemPrompt: 'sys',
+      tools: [],
+      history: [{ role: 'user' as const, content: 'hi' }],
+      status: '{"node":"n"}',
+      memories: [{ id: 'm1', content: 'remember me' }],
+      environment: 'cwd=/staging',
+      epoch: 2,
+    };
+    const bundle = core.context.buildRequest(input);
+    const joined = bundle.messages.map((message) => message.content).join('\n');
+    expect(joined).toContain('<agent_status>');
+    expect(joined).toContain('<role_memory>');
+    expect(joined).toContain('<environment>');
+    expect(joined).toContain('cwd=/staging');
+    expect(core.context.fingerprint(input).requestPrefixFingerprint).toBe(
+      bundle.requestPrefixFingerprint,
+    );
+    const changed = core.context.fingerprint({ ...input, environment: 'cwd=/elsewhere' });
+    expect(changed.requestPrefixFingerprint).not.toBe(bundle.requestPrefixFingerprint);
+  });
+
+  it('honours maxContextTokens by trimming oldest history and createModel returns configured models', async () => {
+    const model = new ScriptedChatModel((callIndex, messages) => ({
+      content: callIndex === 0 ? `history=${messages.length}` : 'done',
+    }));
+    const core = createFakeCoreRuntime({ llm: model });
+    const runtime = core.createTaskRuntime({
+      llm: model,
+      permission: core.permission.create({ mode: 'auto' }),
+      context: core.context,
+    });
+    const result = await runtime.runTask({
+      systemPrompt: 'sys',
+      tools: [],
+      history: [
+        { role: 'user', content: `OLDEST ${'x'.repeat(300)}` },
+        { role: 'user', content: `kept ${'y'.repeat(20)}` },
+      ],
+      task: 'TASK',
+      approvals: () => ({ allow: true }),
+      budget: { maxRounds: 3, maxContextTokens: 30 },
+      signal: new AbortController().signal,
+    });
+    expect(result.finishReason).toBe('stop');
+    const firstRequest = model.requests[0]!.map((message) => message.content).join('\n');
+    expect(firstRequest).not.toContain('OLDEST');
+    expect(firstRequest).toContain('kept');
+    expect(firstRequest).toContain('TASK');
+
+    const explicit = new ScriptedChatModel([], { modelRef: 'p/custom', model: 'custom' });
+    const withLlm = createFakeCoreRuntime({ llm: explicit });
+    expect(withLlm.llm.createModel({ modelRef: 'other', model: 'other' })).toBe(explicit);
+    const bare = createFakeCoreRuntime({});
+    const created = bare.llm.createModel({ modelRef: 'p/model-b', model: 'model-b' });
+    expect(created.modelRef).toBe('p/model-b');
+    expect(created.model).toBe('model-b');
+  });
+});

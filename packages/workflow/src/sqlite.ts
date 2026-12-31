@@ -18,6 +18,12 @@ export interface SqliteRetryOptions {
   readonly isRetryable?: (error: unknown) => boolean;
 }
 
+export interface SqliteTransactionOptions {
+  /** Disable retry of BEGIN/COMMIT (default: enabled). Callback is never re-run. */
+  readonly retry?: boolean;
+  readonly retryOptions?: SqliteRetryOptions;
+}
+
 export class SqliteRetryExhaustedError extends Error {
   readonly attempts: number;
   readonly causeCode: string | undefined;
@@ -260,14 +266,55 @@ export class SqliteConnectionOwner {
 
   /**
    * Runs `fn` inside a single IMMEDIATE transaction, rolling back on error.
-   * Retries transient SQLITE_BUSY/lock errors around the whole transaction.
+   * Only BEGIN/COMMIT lock-contention errors are retried; `fn` itself is never
+   * re-run so non-DB side effects inside the callback cannot be duplicated.
+   * Nested calls keep better-sqlite3 savepoint semantics.
    */
-  transaction<T>(fn: () => T): T {
+  transaction<T>(fn: () => T, options: SqliteTransactionOptions = {}): T {
     const db = this.requireDb();
-    return withSqliteRetrySync(() => {
-      const runner = db.transaction(fn);
-      return runner.immediate();
-    });
+    if (db.inTransaction) {
+      return db.transaction(fn).immediate();
+    }
+    const retryOptions = options.retryOptions ?? {};
+    const retry = <R>(operation: () => R): R =>
+      options.retry === false ? operation() : withSqliteRetrySync(operation, retryOptions);
+    retry(() => this.prepare('BEGIN IMMEDIATE').run());
+    let result: T;
+    try {
+      result = fn();
+      if (
+        result !== null &&
+        typeof result === 'object' &&
+        typeof (result as { then?: unknown }).then === 'function'
+      ) {
+        throw new TypeError('Transaction function cannot return a promise');
+      }
+    } catch (error) {
+      this.rollbackTransactionQuietly(db);
+      throw error;
+    }
+    try {
+      retry(() => this.prepare('COMMIT').run());
+    } catch (error) {
+      this.rollbackTransactionQuietly(db);
+      throw error;
+    }
+    return result;
+  }
+
+  private rollbackTransactionQuietly(db: BetterSqliteDatabase): void {
+    if (!db.inTransaction) return;
+    try {
+      withSqliteRetrySync(
+        () => {
+          if (db.inTransaction) db.prepare('ROLLBACK').run();
+        },
+        { maxAttempts: 3, sleepSync: () => {} },
+      );
+    } catch {
+      // Original error (or failed COMMIT) takes precedence; closing the
+      // connection discards any uncommitted state.
+    }
   }
 
   pragma<T = unknown>(pragma: string): T {
@@ -360,14 +407,24 @@ const ownerRegistry = new Map<string, SqliteConnectionOwner>();
 function registryKey(dbPath: string): string {
   if (dbPath === ':memory:') return '';
   const resolved = path.resolve(dbPath);
-  try {
-    if (fs.existsSync(resolved)) {
-      return fs.realpathSync.native(resolved);
+  // Resolve the nearest existing ancestor so aliases through a symlink or
+  // Windows junction share one key even before the database file exists.
+  let current = resolved;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      if (fs.existsSync(current)) {
+        const real = fs.realpathSync.native(current);
+        return tail.length === 0 ? real : path.join(real, ...tail.reverse());
+      }
+    } catch {
+      // fall through to the parent directory
     }
-  } catch {
-    // fall back to resolved path when realpath is unavailable
+    const parent = path.dirname(current);
+    if (parent === current) return resolved;
+    tail.push(path.basename(current));
+    current = parent;
   }
-  return resolved;
 }
 
 function resolvedOwnerOptions(options: SqliteOwnerOptions = {}): Required<SqliteOwnerOptions> {
@@ -434,7 +491,7 @@ export function openSqliteOwnerCount(): number {
 // Schema migrations (M1 base tables)
 // ---------------------------------------------------------------------------
 
-export const CURRENT_SCHEMA_VERSION = 5;
+export const CURRENT_SCHEMA_VERSION = 6;
 
 /** Tables created by workflow migrations (checkpoint tables are created by SqliteSaver.setup). */
 export const ALL_SQLITE_SCHEMA_TABLES = [
@@ -843,12 +900,43 @@ ALTER TABLE run_locks ADD COLUMN owner_pid INTEGER;
 ALTER TABLE run_locks ADD COLUMN owner_host TEXT;
 `;
 
+const MIGRATION_6 = `
+CREATE TABLE role_memory_events_v6 (
+  role TEXT NOT NULL,
+  event_id TEXT PRIMARY KEY,
+  idempotency_key TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  entry_id TEXT,
+  target_id TEXT,
+  actor TEXT NOT NULL,
+  batch_id TEXT,
+  ts TEXT NOT NULL,
+  line_no INTEGER NOT NULL,
+  event_json TEXT NOT NULL,
+  UNIQUE (role, scope, scope_id, idempotency_key)
+);
+
+INSERT INTO role_memory_events_v6
+  (role, event_id, idempotency_key, event_type, scope, scope_id, entry_id, target_id, actor, batch_id, ts, line_no, event_json)
+SELECT role, event_id, idempotency_key, event_type, scope, scope_id, entry_id, target_id, actor, batch_id, ts, line_no, event_json
+FROM role_memory_events;
+
+DROP TABLE role_memory_events;
+ALTER TABLE role_memory_events_v6 RENAME TO role_memory_events;
+
+CREATE INDEX IF NOT EXISTS idx_role_memory_events_scope
+  ON role_memory_events (role, scope, scope_id, line_no);
+`;
+
 const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: MIGRATION_1 },
   { version: 2, sql: MIGRATION_2 },
   { version: 3, sql: MIGRATION_3 },
   { version: 4, sql: MIGRATION_4 },
   { version: 5, sql: MIGRATION_5 },
+  { version: 6, sql: MIGRATION_6 },
 ];
 
 export interface MigrationResult {
@@ -859,25 +947,35 @@ export interface MigrationResult {
 
 /** Applies pending forward-only migrations inside a transaction. */
 export function migrateSqliteSchema(owner: SqliteConnectionOwner): MigrationResult {
-  owner.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
-    version INTEGER PRIMARY KEY,
-    applied_at TEXT NOT NULL
-  )`);
-  const currentRow = owner
-    .prepare('SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations')
-    .get() as { version: number } | undefined;
-  const fromVersion = currentRow?.version ?? 0;
+  withSqliteRetrySync(() => {
+    owner.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      applied_at TEXT NOT NULL
+    )`);
+  });
+  const readCurrentVersion = (): number => {
+    const currentRow = owner
+      .prepare('SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations')
+      .get() as { version: number } | undefined;
+    return currentRow?.version ?? 0;
+  };
+  const fromVersion = withSqliteRetrySync(readCurrentVersion);
   const applied: number[] = [];
   for (const migration of MIGRATIONS) {
     if (migration.version <= fromVersion) continue;
-    owner.transaction(() => {
+    const didApply = owner.transaction(() => {
+      // Re-check inside the IMMEDIATE transaction: another process may have
+      // applied this migration while we waited for the write lock.
+      if (migration.version <= readCurrentVersion()) return false;
       owner.exec(migration.sql);
       owner
         .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
         .run(migration.version, new Date().toISOString());
+      return true;
     });
-    applied.push(migration.version);
+    if (didApply) applied.push(migration.version);
   }
-  const toVersion = Math.max(fromVersion, ...applied, 0);
+  const finalVersion = withSqliteRetrySync(readCurrentVersion);
+  const toVersion = Math.max(fromVersion, finalVersion, ...applied, 0);
   return { fromVersion, toVersion, applied };
 }

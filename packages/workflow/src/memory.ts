@@ -1,17 +1,15 @@
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { canonicalJson } from '@cra2/protocol';
+import { writeFileAtomic } from './records-io.js';
 import type { SqliteConnectionOwner } from './sqlite.js';
 import {
-  ROLE_MEMORY_ACCESS_CAP,
   ROLE_MEMORY_BATCH_ID_PATTERN,
   ROLE_MEMORY_LIMITS,
-  ROLE_MEMORY_RECENCY_HALF_LIFE_DAYS,
   ROLE_MEMORY_ROLE_PATTERN,
-  ROLE_MEMORY_SCORE_WEIGHTS,
   RoleMemoryCandidateSchema,
-  RoleMemoryEntrySchema,
   RoleMemoryError,
   RoleMemoryEventSchema,
   bm25ToRelevance,
@@ -31,7 +29,40 @@ import {
   type RoleMemoryScope,
   type ResolvedRoleMemoryScope,
 } from './memory-schema.js';
+import {
+  applyMemoryTokenBudget,
+  clampTopK,
+  clusterMemoryEntries,
+  compareIso,
+  earliestIso,
+  entryValidityActive,
+  foldAllEvents,
+  foldEvent,
+  latestIso,
+  makeMemoryEntry,
+  parseRoleMemoryEventsText,
+  renderRoleMemoryMarkdown,
+  sanitizeMemoryEventEntry,
+  scopeIdOf,
+  scoreMemoryEntry,
+  sortScoredHits,
+  unionEvidence,
+  type FoldContext,
+  type LoadedEvent,
+  type RoleMemoryHit,
+} from './memory-fold.js';
+import {
+  entryToDb,
+  rowToEntry,
+  type CompactionDbRow,
+  type EntryDbRow,
+  type EventDbRow,
+  type ProjectionDbRow,
+} from './memory-store.js';
 import type { MemoryNodeHooks, MemoryRecallEntry } from './runtime.js';
+
+export { renderRoleMemoryMarkdown } from './memory-fold.js';
+export type { RoleMemoryHit, RoleMemoryScoreBreakdown } from './memory-fold.js';
 
 /**
  * RoleMemoryService (Design §7): canonical append-only
@@ -91,19 +122,6 @@ export interface RememberCandidateResult {
   readonly eventId?: string;
   readonly entry?: RoleMemoryEntry;
   readonly duplicate?: boolean;
-}
-
-export interface RoleMemoryScoreBreakdown {
-  readonly bm25: number;
-  readonly importance: number;
-  readonly recency: number;
-  readonly access: number;
-  readonly relevance: number;
-}
-
-export interface RoleMemoryHit extends RoleMemoryEntry {
-  readonly score: number;
-  readonly scoreBreakdown: RoleMemoryScoreBreakdown;
 }
 
 export interface RoleMemoryQueryInput {
@@ -169,71 +187,6 @@ export interface RoleMemoryProjectionVerifyResult {
   readonly actualEntryCount: number;
 }
 
-interface EntryDbRow {
-  entry_id: string;
-  role: string;
-  scope: string;
-  scope_id: string;
-  kind: string;
-  memory_key: string;
-  content: string;
-  evidence_json: string;
-  status: string;
-  supersedes: string | null;
-  valid_from: string | null;
-  valid_until: string | null;
-  importance: number;
-  authored_by: string;
-  created_at: string;
-  updated_at: string;
-  last_used_at: string | null;
-  access_count: number;
-  batch_id: string | null;
-  source_event_id: string | null;
-}
-
-interface EventDbRow {
-  role: string;
-  event_id: string;
-  idempotency_key: string;
-  event_type: string;
-  scope: string;
-  scope_id: string;
-  entry_id: string | null;
-  target_id: string | null;
-  actor: string;
-  batch_id: string | null;
-  ts: string;
-  line_no: number;
-  event_json: string;
-}
-
-interface CompactionDbRow {
-  batch_id: string;
-  role: string;
-  scope: string;
-  scope_id: string;
-  reason: string | null;
-  summary_json: string;
-  created_at: string;
-  rolled_back_at: string | null;
-}
-
-interface ProjectionDbRow {
-  role: string;
-  byte_offset: number;
-  line_count: number;
-  checksum: string;
-  event_count: number;
-  entry_count: number;
-  updated_at: string;
-}
-
-interface LoadedEvent {
-  readonly event: RoleMemoryEvent;
-  readonly lineNo: number;
-}
-
 function sha256Hex(data: string | Buffer): string {
   return createHash('sha256').update(data).digest('hex');
 }
@@ -248,429 +201,112 @@ function sleepSync(ms: number): void {
   Atomics.wait(shared, 0, 0, ms);
 }
 
-function scopeIdOf(input: {
-  readonly scope: RoleMemoryScope;
-  readonly sessionId?: string;
-  readonly projectId?: string;
-}): string {
-  return input.scope === 'session' ? (input.sessionId ?? '') : (input.projectId ?? '');
+const MAX_EVENT_REASON_CHARS = 1000;
+const MAX_EVENT_IDEMPOTENCY_KEY_CHARS = 300;
+
+function sanitizeEventFreeText(text: string, maxChars: number): string {
+  const redacted = redactSecretsInText(text).text;
+  return redacted.length > maxChars ? redacted.slice(0, maxChars) : redacted;
 }
 
-function rowToEntry(row: EntryDbRow): RoleMemoryEntry {
-  const scope = row.scope as RoleMemoryScope;
-  const evidence = JSON.parse(row.evidence_json) as RoleMemoryEvidence[];
-  return RoleMemoryEntrySchema.parse({
-    id: row.entry_id,
-    role: row.role,
-    scope,
-    ...(scope === 'session' ? { sessionId: row.scope_id } : { projectId: row.scope_id }),
-    kind: row.kind,
-    key: row.memory_key,
-    content: row.content,
-    evidence,
-    status: row.status,
-    ...(row.supersedes !== null ? { supersedes: row.supersedes } : {}),
-    ...(row.valid_from !== null ? { validFrom: row.valid_from } : {}),
-    ...(row.valid_until !== null ? { validUntil: row.valid_until } : {}),
-    importance: row.importance,
-    authoredBy: row.authored_by,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    ...(row.last_used_at !== null ? { lastUsedAt: row.last_used_at } : {}),
-    accessCount: row.access_count,
-    ...(row.batch_id !== null ? { batchId: row.batch_id } : {}),
-  });
-}
-
-function entryToDb(entry: RoleMemoryEntry, sourceEventId?: string | null): EntryDbRow {
-  return {
-    entry_id: entry.id,
-    role: entry.role,
-    scope: entry.scope,
-    scope_id: scopeIdOf(entry),
-    kind: entry.kind,
-    memory_key: entry.key,
-    content: entry.content,
-    evidence_json: JSON.stringify(entry.evidence),
-    status: entry.status,
-    supersedes: entry.supersedes ?? null,
-    valid_from: entry.validFrom ?? null,
-    valid_until: entry.validUntil ?? null,
-    importance: entry.importance,
-    authored_by: entry.authoredBy,
-    created_at: entry.createdAt,
-    updated_at: entry.updatedAt,
-    last_used_at: entry.lastUsedAt ?? null,
-    access_count: entry.accessCount,
-    batch_id: entry.batchId ?? null,
-    source_event_id: sourceEventId ?? null,
-  };
-}
-
-function entryValidityActive(entry: RoleMemoryEntry, nowMs: number): boolean {
-  if (entry.validFrom !== undefined) {
-    const fromMs = Date.parse(entry.validFrom);
-    if (Number.isFinite(fromMs) && fromMs > nowMs) return false;
+function writeAllSync(fd: number, buffer: Buffer): void {
+  let offset = 0;
+  while (offset < buffer.length) {
+    const written = fs.writeSync(fd, buffer, offset, buffer.length - offset);
+    if (written <= 0) throw new Error('文件写入未取得进展');
+    offset += written;
   }
-  if (entry.validUntil !== undefined) {
-    const untilMs = Date.parse(entry.validUntil);
-    if (Number.isFinite(untilMs) && untilMs <= nowMs) return false;
-  }
-  return true;
 }
 
-function evidenceKey(evidence: RoleMemoryEvidence): string {
-  return `${evidence.type}|${evidence.ref}|${evidence.quote ?? ''}`;
-}
-
-function unionEvidence(lists: readonly (readonly RoleMemoryEvidence[])[]): RoleMemoryEvidence[] {
-  const map = new Map<string, RoleMemoryEvidence>();
-  for (const list of lists) {
-    for (const item of list) map.set(evidenceKey(item), item);
-  }
-  return [...map.values()].sort((a, b) => (evidenceKey(a) < evidenceKey(b) ? -1 : evidenceKey(a) > evidenceKey(b) ? 1 : 0));
-}
-
-/** Compares two ISO timestamps by instant (falls back to lexical). */
-function compareIso(a: string, b: string): number {
-  const aMs = Date.parse(a);
-  const bMs = Date.parse(b);
-  if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) return aMs - bMs;
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-/** Union of validity starts: any open start makes the union unbounded. */
-function earliestIso(values: readonly (string | undefined)[]): string | undefined {
-  if (values.length === 0 || values.some((value) => value === undefined)) return undefined;
-  const present = values.filter((value): value is string => value !== undefined);
-  return [...present].sort(compareIso)[0];
-}
-
-/** Union of validity ends: any open end makes the union unbounded. */
-function latestIso(values: readonly (string | undefined)[]): string | undefined {
-  if (values.length === 0 || values.some((value) => value === undefined)) return undefined;
-  const present = values.filter((value): value is string => value !== undefined);
-  return [...present].sort(compareIso)[present.length - 1];
-}
-
-function clampTopK(value: number | undefined, fallback: number): number {
-  if (value === undefined || !Number.isFinite(value)) return fallback;
-  return Math.max(1, Math.min(ROLE_MEMORY_LIMITS.maxTopK, Math.trunc(value)));
-}
-
-function renderMemoryEntryBlock(entry: RoleMemoryEntry): string {
-  const evidence = entry.evidence.map((item) => `${item.type}:${item.ref}`).join(', ');
-  return [
-    `- **${entry.key}** (${entry.id}; kind=${entry.kind}; importance=${entry.importance}; authoredBy=${entry.authoredBy}; status=${entry.status}; updated=${entry.updatedAt}${
-      entry.validUntil !== undefined ? `; validUntil=${entry.validUntil}` : ''
-    })`,
-    `  ${entry.content}`,
-    `  evidence: ${evidence}`,
-  ].join('\n');
-}
-
-/** Renders the human-readable read-only MEMORY.md projection content. */
-export function renderRoleMemoryMarkdown(role: string, entries: readonly RoleMemoryEntry[]): string {
-  const active = entries.filter((entry) => entry.status === 'active');
-  const groups = new Map<string, RoleMemoryEntry[]>();
-  for (const entry of active) {
-    const groupKey = `${entry.scope}:${scopeIdOf(entry)}`;
-    const list = groups.get(groupKey) ?? [];
-    list.push(entry);
-    groups.set(groupKey, list);
-  }
-  const lines: string[] = [
-    `# Role Memory — ${role}`,
-    '',
-    '> 只读投影：由 memory/roles/' + role + '/events.jsonl 重建；请通过 correct 事件（UI/API）修改，不要手工编辑本文件。',
-    '',
-  ];
-  for (const groupKey of [...groups.keys()].sort()) {
-    lines.push(`## ${groupKey}`, '');
-    const entriesInGroup = groups.get(groupKey)!;
-    const kinds = [...new Set(entriesInGroup.map((entry) => entry.kind))].sort();
-    for (const kind of kinds) {
-      lines.push(`### ${kind}`, '');
-      const kindEntries = entriesInGroup
-        .filter((entry) => entry.kind === kind)
-        .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-      for (const entry of kindEntries) lines.push(renderMemoryEntryBlock(entry));
-      lines.push('');
-    }
-  }
-  if (active.length === 0) {
-    lines.push('（暂无 active 条目）', '');
-  }
-  return `${lines.join('\n').trimEnd()}\n`;
-}
-
-function writeTextAtomic(filePath: string, content: string): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmp = path.join(dir, `.${path.basename(filePath)}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`);
-  fs.writeFileSync(tmp, content, 'utf8');
+function truncateToFileSize(filePath: string, size: number): void {
+  const fd = fs.openSync(filePath, 'r+');
   try {
-    fs.renameSync(tmp, filePath);
+    fs.ftruncateSync(fd, size);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
   } catch (error) {
-    try {
-      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-    } catch {
-      // best effort cleanup
-    }
-    throw error;
+    const code =
+      error !== null && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : '';
+    return code === 'EPERM';
   }
 }
 
-interface FoldContext {
-  readonly entries: Map<string, RoleMemoryEntry>;
-  readonly events: RoleMemoryEvent[];
+interface MemoryFileLockInfo {
+  readonly owner: string;
+  readonly pid: number;
+  readonly host: string;
+  readonly ts: number;
 }
 
-/**
- * Applies one canonical event to the folded entry map. Returns the ids of
- * entries whose persisted state changed.
- */
-function foldEvent(context: FoldContext, event: RoleMemoryEvent): string[] {
-  const changed = new Set<string>();
-  const scopeId = scopeIdOf(event);
-  const assertScope = (entry: RoleMemoryEntry): void => {
-    if (entry.role !== event.role || scopeIdOf(entry) !== scopeId || entry.scope !== event.scope) {
-      throw new RoleMemoryError('scope_mismatch', `条目 ${entry.id} 不属于事件作用域 ${event.role}/${event.scope}:${scopeId}`);
-    }
-  };
-  const ensureActiveKeyFree = (candidate: RoleMemoryEntry): void => {
-    const normalizedKey = normalizeMemoryKey(candidate.key);
-    for (const existing of context.entries.values()) {
+function parseMemoryFileLock(text: string): MemoryFileLockInfo | undefined {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (parsed !== null && typeof parsed === 'object') {
+      const record = parsed as Record<string, unknown>;
       if (
-        existing.id !== candidate.id &&
-        existing.role === event.role &&
-        existing.scope === event.scope &&
-        scopeIdOf(existing) === scopeId &&
-        existing.status === 'active' &&
-        normalizeMemoryKey(existing.key) === normalizedKey
+        typeof record.owner === 'string' &&
+        typeof record.pid === 'number' &&
+        typeof record.host === 'string' &&
+        typeof record.ts === 'number'
       ) {
-        throw new RoleMemoryError(
-          'active_key_conflict',
-          `作用域内已存在 active 条目 ${existing.id}（key=${existing.key}）`,
-        );
+        return { owner: record.owner, pid: record.pid, host: record.host, ts: record.ts };
       }
     }
-  };
-  const assertNotProtected = (target: RoleMemoryEntry): void => {
-    if (target.authoredBy === 'user' && event.actor !== 'user') {
-      throw new RoleMemoryError(
-        'protected_user_entry',
-        `条目 ${target.id} 由用户创建，禁止被自动 ${event.type}`,
-      );
-    }
-  };
-  const setEntry = (entry: RoleMemoryEntry): void => {
-    context.entries.set(entry.id, entry);
-    changed.add(entry.id);
-  };
-
-  switch (event.type) {
-    case 'add': {
-      const entry = event.entry!;
-      assertScope(entry);
-      if (context.entries.has(entry.id)) {
-        throw new RoleMemoryError('duplicate_entry', `条目 ${entry.id} 已存在`);
-      }
-      if (entry.status !== 'active') {
-        throw new RoleMemoryError('invalid_event', 'add 事件的 entry.status 必须为 active');
-      }
-      ensureActiveKeyFree(entry);
-      setEntry(entry);
-      break;
-    }
-    case 'supersede': {
-      const targetId = event.targetId!;
-      const target = context.entries.get(targetId);
-      if (target === undefined) {
-        throw new RoleMemoryError('target_missing', `supersede 目标条目不存在：${targetId}`);
-      }
-      assertScope(target);
-      assertNotProtected(target);
-      if (target.status !== 'active') {
-        throw new RoleMemoryError('invalid_transition', `目标条目 ${targetId} 状态为 ${target.status}，不能 supersede`);
-      }
-      setEntry({ ...target, status: 'superseded', updatedAt: event.ts });
-      if (event.entry !== undefined) {
-        const entry = event.entry;
-        assertScope(entry);
-        if (context.entries.has(entry.id)) {
-          throw new RoleMemoryError('duplicate_entry', `条目 ${entry.id} 已存在`);
-        }
-        if (entry.supersedes !== undefined && entry.supersedes !== targetId) {
-          throw new RoleMemoryError('invalid_event', 'entry.supersedes 与事件 targetId 不一致');
-        }
-        if (entry.status !== 'active') {
-          throw new RoleMemoryError('invalid_event', 'supersede 新条目状态必须为 active');
-        }
-        const withSupersedes: RoleMemoryEntry = {
-          ...entry,
-          supersedes: targetId,
-          ...(event.batchId !== undefined ? { batchId: event.batchId } : entry.batchId !== undefined ? { batchId: entry.batchId } : {}),
-        };
-        ensureActiveKeyFree(withSupersedes);
-        setEntry(withSupersedes);
-      }
-      break;
-    }
-    case 'expire': {
-      const targetId = event.targetId!;
-      const target = context.entries.get(targetId);
-      if (target === undefined) {
-        throw new RoleMemoryError('target_missing', `expire 目标条目不存在：${targetId}`);
-      }
-      assertScope(target);
-      assertNotProtected(target);
-      if (target.status !== 'active') {
-        throw new RoleMemoryError('invalid_transition', `目标条目 ${targetId} 状态为 ${target.status}，不能 expire`);
-      }
-      setEntry({ ...target, status: 'expired', updatedAt: event.ts });
-      break;
-    }
-    case 'use': {
-      const targetId = event.targetId!;
-      const target = context.entries.get(targetId);
-      if (target === undefined) {
-        throw new RoleMemoryError('target_missing', `use 目标条目不存在：${targetId}`);
-      }
-      assertScope(target);
-      if (target.status !== 'active') {
-        throw new RoleMemoryError('invalid_transition', `目标条目 ${targetId} 状态为 ${target.status}，不能 use`);
-      }
-      setEntry({
-        ...target,
-        accessCount: target.accessCount + 1,
-        lastUsedAt: event.ts,
-      });
-      break;
-    }
-    case 'correct': {
-      if (event.actor !== 'user') {
-        throw new RoleMemoryError('protected_user_entry', 'correct 事件只能由用户发起');
-      }
-      const targetId = event.targetId!;
-      const target = context.entries.get(targetId);
-      if (target === undefined) {
-        throw new RoleMemoryError('target_missing', `correct 目标条目不存在：${targetId}`);
-      }
-      assertScope(target);
-      const entry = event.entry!;
-      assertScope(entry);
-      if (entry.authoredBy !== 'user') {
-        throw new RoleMemoryError('invalid_event', 'correct 新条目必须 authoredBy=user');
-      }
-      if (entry.id === targetId) {
-        throw new RoleMemoryError('invalid_event', 'correct 新条目 id 不能与目标相同');
-      }
-      if (context.entries.has(entry.id)) {
-        throw new RoleMemoryError('duplicate_entry', `条目 ${entry.id} 已存在`);
-      }
-      setEntry({ ...target, status: 'superseded', updatedAt: event.ts });
-      const corrected: RoleMemoryEntry = {
-        ...entry,
-        status: 'active',
-        supersedes: targetId,
-        authoredBy: 'user',
-      };
-      ensureActiveKeyFree(corrected);
-      setEntry(corrected);
-      break;
-    }
-    case 'rollback': {
-      const batchId = event.batchId ?? event.targetId!;
-      const batchEvents = context.events
-        .map((prior, index) => ({ prior, index }))
-        .filter(({ prior }) => prior.batchId === batchId && prior.type !== 'rollback');
-      if (batchEvents.length === 0) {
-        throw new RoleMemoryError('batch_missing', `rollback 找不到批次 ${batchId}`);
-      }
-      const stateChangingEvents = new Set(['add', 'supersede', 'expire', 'correct']);
-      const laterChange = (entryId: string, batchEventIndex: number): boolean => {
-        return context.events.some(
-          (later, index) =>
-            index > batchEventIndex &&
-            later.batchId !== batchId &&
-            stateChangingEvents.has(later.type) &&
-            (later.targetId === entryId || later.entry?.id === entryId),
-        );
-      };
-      const restoreIfAllowed = (entryId: string | undefined, batchEventIndex: number): void => {
-        if (entryId === undefined) return;
-        const current = context.entries.get(entryId);
-        if (current === undefined || (current.status !== 'superseded' && current.status !== 'expired')) return;
-        // Never auto-modify user-authored entries during rollback.
-        if (current.authoredBy === 'user' && event.actor !== 'user') return;
-        // A representative created by this very batch is already superseded by rollback.
-        if (current.batchId === batchId) return;
-        if (laterChange(entryId, batchEventIndex)) return;
-        const normalizedKey = normalizeMemoryKey(current.key);
-        const hasActiveConflict = [...context.entries.values()].some(
-          (other) =>
-            other.id !== current.id &&
-            other.role === current.role &&
-            other.scope === current.scope &&
-            scopeIdOf(other) === scopeIdOf(current) &&
-            other.status === 'active' &&
-            normalizeMemoryKey(other.key) === normalizedKey,
-        );
-        if (hasActiveConflict) return;
-        setEntry({ ...current, status: 'active', updatedAt: event.ts });
-      };
-      for (const { prior, index } of batchEvents) {
-        if (prior.type === 'supersede') {
-          if (prior.entry !== undefined) {
-            const representative = context.entries.get(prior.entry.id);
-            if (
-              representative !== undefined &&
-              !laterChange(representative.id, index) &&
-              !(representative.authoredBy === 'user' && event.actor !== 'user')
-            ) {
-              setEntry({ ...representative, status: 'superseded', updatedAt: event.ts });
-            }
-          }
-          restoreIfAllowed(prior.targetId, index);
-        } else if (prior.type === 'expire') {
-          restoreIfAllowed(prior.targetId, index);
-        } else if (prior.type === 'add') {
-          const added = prior.entry !== undefined ? context.entries.get(prior.entry.id) : undefined;
-          if (
-            added !== undefined &&
-            !laterChange(added.id, index) &&
-            !(added.authoredBy === 'user' && event.actor !== 'user')
-          ) {
-            setEntry({ ...added, status: 'superseded', updatedAt: event.ts });
-          }
-        } else if (prior.type === 'correct') {
-          if (prior.entry !== undefined) {
-            const corrected = context.entries.get(prior.entry.id);
-            if (
-              corrected !== undefined &&
-              !laterChange(corrected.id, index) &&
-              !(corrected.authoredBy === 'user' && event.actor !== 'user')
-            ) {
-              setEntry({ ...corrected, status: 'superseded', updatedAt: event.ts });
-            }
-          }
-          restoreIfAllowed(prior.targetId, index);
-        }
-      }
-      break;
+  } catch {
+    // legacy "ownerId:timestamp" lock format
+    const separator = trimmed.lastIndexOf(':');
+    if (separator > 0) {
+      const owner = trimmed.slice(0, separator);
+      const ts = Number(trimmed.slice(separator + 1));
+      if (Number.isFinite(ts)) return { owner, pid: 0, host: '', ts };
     }
   }
-  return [...changed];
+  return undefined;
 }
 
-function foldAllEvents(events: readonly RoleMemoryEvent[]): Map<string, RoleMemoryEntry> {
-  const context: FoldContext = { entries: new Map(), events: [] };
-  for (const event of events) {
-    foldEvent(context, event);
-    context.events.push(event);
-  }
-  return context.entries;
+function entryRowsEqual(a: EntryDbRow, b: EntryDbRow): boolean {
+  return (
+    a.entry_id === b.entry_id &&
+    a.role === b.role &&
+    a.scope === b.scope &&
+    a.scope_id === b.scope_id &&
+    a.kind === b.kind &&
+    a.memory_key === b.memory_key &&
+    a.content === b.content &&
+    a.evidence_json === b.evidence_json &&
+    a.status === b.status &&
+    a.supersedes === b.supersedes &&
+    a.valid_from === b.valid_from &&
+    a.valid_until === b.valid_until &&
+    a.importance === b.importance &&
+    a.authored_by === b.authored_by &&
+    a.created_at === b.created_at &&
+    a.updated_at === b.updated_at &&
+    a.last_used_at === b.last_used_at &&
+    a.access_count === b.access_count &&
+    a.batch_id === b.batch_id &&
+    a.source_event_id === b.source_event_id
+  );
+}
+
+interface RoleFileLockHandle {
+  readonly ownerId: string;
+  readonly lockFilePath: string;
+  touch(): void;
+  release(): void;
 }
 
 interface ScopeWriteContext {
@@ -730,45 +366,40 @@ export class RoleMemoryService {
     }
     const bytes = fs.readFileSync(filePath);
     const text = bytes.toString('utf8');
-    const lines = text.split('\n');
-    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-    const events: LoadedEvent[] = [];
-    for (let index = 0; index < lines.length; index += 1) {
-      const line = lines[index]!;
-      if (line.trim().length === 0) {
-        throw new RoleMemoryError('corrupt_events', `events.jsonl 第 ${index + 1} 行为空行`);
+    try {
+      return { bytes, events: parseRoleMemoryEventsText(role, text) };
+    } catch (error) {
+      if (!(error instanceof RoleMemoryError) || error.code !== 'corrupt_events') throw error;
+      // A crash during an append can leave a torn last line without a trailing
+      // newline. Recover only when every complete line parses and the partial
+      // bytes lie beyond the committed projection watermark.
+      if (!text.endsWith('\n') && bytes.length > 0) {
+        const partialStart = bytes.lastIndexOf(0x0a) + 1;
+        const projectionRow = this.owner
+          .prepare('SELECT byte_offset FROM role_memory_projection WHERE role = ?')
+          .get(role) as { byte_offset: number } | undefined;
+        const committedOffset = projectionRow?.byte_offset ?? 0;
+        if (partialStart >= committedOffset) {
+          try {
+            const events = parseRoleMemoryEventsText(role, bytes.subarray(0, partialStart).toString('utf8'));
+            truncateToFileSize(filePath, partialStart);
+            return { bytes: Buffer.from(bytes.subarray(0, partialStart)), events };
+          } catch {
+            // fall through and report the original parse error
+          }
+        }
       }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch (error) {
-        throw new RoleMemoryError(
-          'corrupt_events',
-          `events.jsonl 第 ${index + 1} 行不是合法 JSON：${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-      const result = RoleMemoryEventSchema.safeParse(parsed);
-      if (!result.success) {
-        throw new RoleMemoryError(
-          'corrupt_events',
-          `events.jsonl 第 ${index + 1} 行不符合事件 schema：${result.error.issues
-            .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
-            .join('; ')}`,
-        );
-      }
-      if (result.data.role !== role) {
-        throw new RoleMemoryError(
-          'corrupt_events',
-          `events.jsonl 第 ${index + 1} 行 role=${result.data.role} 与目录角色 ${role} 不一致`,
-        );
-      }
-      events.push({ event: result.data, lineNo: index + 1 });
+      throw error;
     }
-    return { bytes, events };
   }
 
   /** Verifies the stored projection watermark/checksum and DB projections. */
   verifyProjection(role: string): RoleMemoryProjectionVerifyResult {
+    this.roleDir(role);
+    return this.withRoleLock(role, () => this.verifyProjectionUnlocked(role));
+  }
+
+  private verifyProjectionUnlocked(role: string): RoleMemoryProjectionVerifyResult {
     const { bytes, events } = this.readEventsFile(role);
     const row = this.owner
       .prepare('SELECT * FROM role_memory_projection WHERE role = ?')
@@ -780,8 +411,75 @@ export class RoleMemoryService {
     const eventCountRow = this.owner
       .prepare('SELECT COUNT(*) AS count FROM role_memory_events WHERE role = ?')
       .get(role) as { count: number };
-    const mdOk =
-      events.length === 0 || fs.existsSync(this.memoryMarkdownPath(role));
+    const dbEntryRows = this.owner
+      .prepare('SELECT * FROM role_memory_entries WHERE role = ? ORDER BY entry_id ASC')
+      .all(role) as EntryDbRow[];
+    const entries = new Map<string, RoleMemoryEntry>();
+    let allRowsValid = true;
+    for (const dbRow of dbEntryRows) {
+      try {
+        entries.set(dbRow.entry_id, rowToEntry(dbRow));
+      } catch {
+        allRowsValid = false;
+      }
+    }
+    const folded = foldAllEvents(events.map((loaded) => loaded.event));
+    const sourceEventByEntry = new Map<string, string>();
+    for (const loaded of events) {
+      if (loaded.event.entry !== undefined) {
+        sourceEventByEntry.set(loaded.event.entry.id, loaded.event.eventId);
+      }
+    }
+    let entriesConsistent =
+      allRowsValid && dbEntryRows.length === folded.size && entries.size === folded.size;
+    if (entriesConsistent) {
+      const dbById = new Map(dbEntryRows.map((dbRow) => [dbRow.entry_id, dbRow]));
+      for (const [entryId, entry] of folded) {
+        const expected = entryToDb(entry, sourceEventByEntry.get(entryId) ?? null);
+        const actual = dbById.get(entryId);
+        if (actual === undefined || !entryRowsEqual(actual, expected)) {
+          entriesConsistent = false;
+          break;
+        }
+      }
+    }
+    const expectedMd = renderRoleMemoryMarkdown(role, [...entries.values()]);
+    let actualMd: string | undefined;
+    try {
+      const mdPath = this.memoryMarkdownPath(role);
+      actualMd = fs.existsSync(mdPath) ? fs.readFileSync(mdPath, 'utf8') : undefined;
+    } catch {
+      actualMd = undefined;
+    }
+    const mdOk = actualMd === expectedMd;
+    const activeEntries = [...entries.values()]
+      .filter((entry) => entry.status === 'active')
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const ftsRows = this.owner
+      .prepare(
+        'SELECT entry_id, role, scope, scope_id, memory_key, content FROM role_memory_fts WHERE role = ? ORDER BY entry_id ASC',
+      )
+      .all(role) as Array<{
+      entry_id: string;
+      role: string;
+      scope: string;
+      scope_id: string;
+      memory_key: string;
+      content: string;
+    }>;
+    const ftsOk =
+      activeEntries.length === ftsRows.length &&
+      activeEntries.every((entry, index) => {
+        const ftsRow = ftsRows[index]!;
+        return (
+          ftsRow.entry_id === entry.id &&
+          ftsRow.role === entry.role &&
+          ftsRow.scope === entry.scope &&
+          ftsRow.scope_id === scopeIdOf(entry) &&
+          ftsRow.memory_key === entry.key &&
+          ftsRow.content === entry.content
+        );
+      });
     return {
       ok:
         row !== undefined &&
@@ -791,6 +489,8 @@ export class RoleMemoryService {
         row.event_count === events.length &&
         row.entry_count === entryCountRow.count &&
         eventCountRow.count === events.length &&
+        entriesConsistent &&
+        ftsOk &&
         mdOk,
       storedOffset: row?.byte_offset ?? null,
       actualOffset: bytes.length,
@@ -806,7 +506,14 @@ export class RoleMemoryService {
   /** Ensures SQLite projection matches events.jsonl; rebuilds when out of sync. */
   syncProjection(role: string): { readonly rebuilt: boolean; readonly info: RoleMemoryProjectionInfo } {
     this.roleDir(role);
-    const verify = this.verifyProjection(role);
+    return this.withRoleLock(role, () => this.syncProjectionUnlocked(role));
+  }
+
+  private syncProjectionUnlocked(role: string): {
+    readonly rebuilt: boolean;
+    readonly info: RoleMemoryProjectionInfo;
+  } {
+    const verify = this.verifyProjectionUnlocked(role);
     if (verify.ok) {
       const row = this.owner
         .prepare('SELECT * FROM role_memory_projection WHERE role = ?')
@@ -823,13 +530,20 @@ export class RoleMemoryService {
         },
       };
     }
-    const info = this.rebuildProjection(role);
+    const info = this.rebuildProjectionUnlocked(role);
     return { rebuilt: true, info };
   }
 
   /** Rebuilds entries/FTS/watermark projection and MEMORY.md from events.jsonl. */
   rebuildProjection(role: string, options: { readonly skipMemoryMd?: boolean } = {}): RoleMemoryProjectionInfo {
     this.roleDir(role);
+    return this.withRoleLock(role, () => this.rebuildProjectionUnlocked(role, options));
+  }
+
+  private rebuildProjectionUnlocked(
+    role: string,
+    options: { readonly skipMemoryMd?: boolean } = {},
+  ): RoleMemoryProjectionInfo {
     const { bytes, events } = this.readEventsFile(role);
     const folded = foldAllEvents(events.map((entry) => entry.event));
     const checksum = sha256Hex(bytes);
@@ -952,13 +666,113 @@ export class RoleMemoryService {
   // Single-writer locking (file lock + SQLite lock row + in-process guard)
   // -------------------------------------------------------------------------
 
+  private acquireRoleFileLock(role: string): RoleFileLockHandle {
+    const dir = this.roleDir(role);
+    fs.mkdirSync(dir, { recursive: true });
+    const lockFilePath = path.join(dir, 'events.jsonl.lock');
+    const ownerId = `pid-${process.pid}-${randomBytes(6).toString('hex')}`;
+    const payload = Buffer.from(
+      `${JSON.stringify({ owner: ownerId, pid: process.pid, host: os.hostname(), ts: Date.now() })}\n`,
+      'utf8',
+    );
+    const deadline = Date.now() + this.lockStaleMs;
+    for (;;) {
+      try {
+        const lockFd = fs.openSync(lockFilePath, 'wx');
+        try {
+          writeAllSync(lockFd, payload);
+          fs.fsyncSync(lockFd);
+        } finally {
+          fs.closeSync(lockFd);
+        }
+        break;
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        if (code !== 'EEXIST') throw error;
+        let observedText: string;
+        let mtimeMs: number;
+        try {
+          observedText = fs.readFileSync(lockFilePath, 'utf8');
+          mtimeMs = fs.statSync(lockFilePath).mtimeMs;
+        } catch {
+          // lock disappeared; retry immediately
+          continue;
+        }
+        const info = parseMemoryFileLock(observedText);
+        if (this.isFileLockStale(info, mtimeMs)) {
+          try {
+            const currentText = fs.readFileSync(lockFilePath, 'utf8');
+            if (currentText === observedText) {
+              try {
+                fs.unlinkSync(lockFilePath);
+              } catch (unlinkError) {
+                if ((unlinkError as { code?: string }).code !== 'ENOENT') throw unlinkError;
+              }
+            }
+          } catch {
+            // lock changed/removed concurrently; retry acquisition
+          }
+          continue;
+        }
+        if (Date.now() > deadline) {
+          throw new RoleMemoryError('lock_timeout', `获取角色记忆写锁超时：${lockFilePath}`);
+        }
+        sleepSync(10);
+      }
+    }
+    const touch = (): void => {
+      try {
+        const currentText = fs.readFileSync(lockFilePath, 'utf8');
+        if ((parseMemoryFileLock(currentText)?.owner ?? '') !== ownerId) return;
+        const now = new Date();
+        fs.utimesSync(lockFilePath, now, now);
+      } catch {
+        // lock may have been moved; best-effort mtime heartbeat
+      }
+    };
+    const release = (): void => {
+      try {
+        const currentText = fs.readFileSync(lockFilePath, 'utf8');
+        const currentOwner = parseMemoryFileLock(currentText)?.owner ?? '';
+        if (currentOwner === ownerId) fs.unlinkSync(lockFilePath);
+      } catch {
+        // lock already removed or replaced; never delete another owner's lock
+      }
+    };
+    return { ownerId, lockFilePath, touch, release };
+  }
+
+  private isFileLockStale(info: MemoryFileLockInfo | undefined, mtimeMs: number): boolean {
+    if (
+      info !== undefined &&
+      info.host.length > 0 &&
+      info.host === os.hostname() &&
+      Number.isInteger(info.pid) &&
+      info.pid > 0
+    ) {
+      // Same-host owner: a dead process is stale immediately; a live owner is
+      // never preempted (long operations refresh mtime via touch()).
+      return !isProcessAlive(info.pid);
+    }
+    const timestamp =
+      info !== undefined && Number.isFinite(info.ts) ? Math.max(info.ts, mtimeMs) : mtimeMs;
+    return Date.now() - timestamp > this.lockStaleMs;
+  }
+
+  private withRoleLock<T>(role: string, fn: (lock: RoleFileLockHandle) => T): T {
+    const lock = this.acquireRoleFileLock(role);
+    try {
+      return fn(lock);
+    } finally {
+      lock.release();
+    }
+  }
+
   private withScopeWrite<T>(
     role: string,
     scopeInfo: ResolvedRoleMemoryScope,
     fn: (context: ScopeWriteContext) => T,
   ): T {
-    const dir = this.roleDir(role);
-    fs.mkdirSync(dir, { recursive: true });
     const lockKey = `${role}|${scopeInfo.scope}|${scopeInfo.scopeId}`;
     if (this.activeLocks.has(lockKey)) {
       throw new RoleMemoryError('scope_locked', `作用域 ${lockKey} 正在被当前写者持有`);
@@ -967,106 +781,80 @@ export class RoleMemoryService {
     // Canonical events.jsonl / projection / MEMORY.md are per role, so the
     // cross-process file lock serializes role-wide writes; the SQLite lock row
     // below records ownership per (role, scope, scopeId).
-    const lockFilePath = path.join(dir, 'events.jsonl.lock');
-    const ownerId = `pid-${process.pid}-${randomBytes(6).toString('hex')}`;
-    let lockFd: number | undefined;
-    let fileLockOwned = false;
-    let dbLockAcquired = false;
     try {
-      const deadline = Date.now() + this.lockStaleMs;
-      for (;;) {
+      return this.withRoleLock(role, (lock) => {
+        const ownerId = lock.ownerId;
+        let dbLockAcquired = false;
         try {
-          lockFd = fs.openSync(lockFilePath, 'wx');
-          fs.writeSync(lockFd, `${ownerId}:${Date.now()}\n`);
-          fs.closeSync(lockFd);
-          lockFd = undefined;
-          fileLockOwned = true;
-          break;
-        } catch (error) {
-          const code = (error as { code?: string }).code;
-          if (code !== 'EEXIST') throw error;
-          try {
-            const stat = fs.statSync(lockFilePath);
-            if (Date.now() - stat.mtimeMs > this.lockStaleMs) {
-              fs.unlinkSync(lockFilePath);
-              continue;
+          const nowIso = this.now().toISOString();
+          const realNowMs = Date.now();
+          const expiresIso = new Date(realNowMs + this.lockStaleMs).toISOString();
+          this.owner.transaction(() => {
+            const existing = this.owner
+              .prepare('SELECT * FROM role_memory_locks WHERE role = ? AND scope = ? AND scope_id = ?')
+              .get(role, scopeInfo.scope, scopeInfo.scopeId) as
+              | { owner: string; expires_at: string }
+              | undefined;
+            if (
+              existing !== undefined &&
+              existing.owner !== ownerId &&
+              Date.parse(existing.expires_at) > realNowMs
+            ) {
+              throw new RoleMemoryError(
+                'scope_locked',
+                `作用域 ${lockKey} 已被写者 ${existing.owner} 锁定（expires=${existing.expires_at}）`,
+              );
             }
-          } catch {
-            // lock disappeared; retry immediately
-            continue;
+            this.owner
+              .prepare(
+                `INSERT OR REPLACE INTO role_memory_locks
+                  (role, scope, scope_id, owner, acquired_at, expires_at)
+                 VALUES (?, ?, ?, ?, ?, ?)`,
+              )
+              .run(role, scopeInfo.scope, scopeInfo.scopeId, ownerId, nowIso, expiresIso);
+          });
+          dbLockAcquired = true;
+          lock.touch();
+          this.syncProjectionUnlocked(role);
+          const entries = this.loadEntriesForRole(role);
+          const events = this.loadEventsForRole(role);
+          const context: ScopeWriteContext = {
+            role,
+            scopeInfo,
+            entries,
+            events,
+            findEventByIdempotency: (key) =>
+              events.find(
+                (event) =>
+                  event.idempotencyKey === key &&
+                  event.scope === scopeInfo.scope &&
+                  scopeIdOf(event) === scopeInfo.scopeId,
+              ),
+            commit: (newEvents, options) => {
+              lock.touch();
+              const result = this.appendEventsLocked(role, entries, events, newEvents, options);
+              lock.touch();
+              return result;
+            },
+          };
+          const result = fn(context);
+          lock.touch();
+          return result;
+        } finally {
+          if (dbLockAcquired) {
+            try {
+              this.owner
+                .prepare(
+                  `DELETE FROM role_memory_locks WHERE role = ? AND scope = ? AND scope_id = ? AND owner = ?`,
+                )
+                .run(role, scopeInfo.scope, scopeInfo.scopeId, ownerId);
+            } catch {
+              // best effort; stale locks expire
+            }
           }
-          if (Date.now() > deadline) {
-            throw new RoleMemoryError('lock_timeout', `获取角色记忆写锁超时：${lockFilePath}`);
-          }
-          sleepSync(10);
         }
-      }
-      const nowIso = this.now().toISOString();
-      const realNowMs = Date.now();
-      const expiresIso = new Date(realNowMs + this.lockStaleMs).toISOString();
-      this.owner.transaction(() => {
-        const existing = this.owner
-          .prepare('SELECT * FROM role_memory_locks WHERE role = ? AND scope = ? AND scope_id = ?')
-          .get(role, scopeInfo.scope, scopeInfo.scopeId) as
-          | { owner: string; expires_at: string }
-          | undefined;
-        if (
-          existing !== undefined &&
-          existing.owner !== ownerId &&
-          Date.parse(existing.expires_at) > realNowMs
-        ) {
-          throw new RoleMemoryError(
-            'scope_locked',
-            `作用域 ${lockKey} 已被写者 ${existing.owner} 锁定（expires=${existing.expires_at}）`,
-          );
-        }
-        this.owner
-          .prepare(
-            `INSERT OR REPLACE INTO role_memory_locks
-              (role, scope, scope_id, owner, acquired_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-          )
-          .run(role, scopeInfo.scope, scopeInfo.scopeId, ownerId, nowIso, expiresIso);
       });
-      dbLockAcquired = true;
-      this.syncProjection(role);
-      const entries = this.loadEntriesForRole(role);
-      const events = this.loadEventsForRole(role);
-      const context: ScopeWriteContext = {
-        role,
-        scopeInfo,
-        entries,
-        events,
-        findEventByIdempotency: (key) => events.find((event) => event.idempotencyKey === key),
-        commit: (newEvents, options) => this.appendEventsLocked(role, entries, events, newEvents, options),
-      };
-      return fn(context);
     } finally {
-      if (lockFd !== undefined) {
-        try {
-          fs.closeSync(lockFd);
-        } catch {
-          // ignore
-        }
-      }
-      if (dbLockAcquired) {
-        try {
-          this.owner
-            .prepare(
-              `DELETE FROM role_memory_locks WHERE role = ? AND scope = ? AND scope_id = ? AND owner = ?`,
-            )
-            .run(role, scopeInfo.scope, scopeInfo.scopeId, ownerId);
-        } catch {
-          // best effort; stale locks expire
-        }
-      }
-      if (fileLockOwned) {
-        try {
-          fs.unlinkSync(lockFilePath);
-        } catch {
-          // lock may already be gone
-        }
-      }
       this.activeLocks.delete(lockKey);
     }
   }
@@ -1081,7 +869,9 @@ export class RoleMemoryService {
     if (newEvents.length === 0) return { changedEntryIds: [] };
     const validated: RoleMemoryEvent[] = [];
     const seenIds = new Set(events.map((event) => event.eventId));
-    const seenKeys = new Set(events.map((event) => event.idempotencyKey));
+    const scopeKeyOf = (event: RoleMemoryEvent): string =>
+      `${event.scope}\u0000${scopeIdOf(event)}\u0000${event.idempotencyKey}`;
+    const seenKeys = new Set(events.map(scopeKeyOf));
     for (const candidate of newEvents) {
       const parsed = RoleMemoryEventSchema.parse(candidate);
       if (parsed.role !== role) {
@@ -1090,11 +880,11 @@ export class RoleMemoryService {
       if (seenIds.has(parsed.eventId)) {
         throw new RoleMemoryError('duplicate_event', `事件 id 已存在：${parsed.eventId}`);
       }
-      if (seenKeys.has(parsed.idempotencyKey)) {
+      if (seenKeys.has(scopeKeyOf(parsed))) {
         throw new RoleMemoryError('duplicate_idempotency', `幂等键已存在：${parsed.idempotencyKey}`);
       }
       seenIds.add(parsed.eventId);
-      seenKeys.add(parsed.idempotencyKey);
+      seenKeys.add(scopeKeyOf(parsed));
       validated.push(parsed);
     }
 
@@ -1108,21 +898,37 @@ export class RoleMemoryService {
 
     const filePath = this.eventsPath(role);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const linesText = validated.map((event) => `${JSON.stringify(event)}\n`).join('');
+    const previousSize = fs.existsSync(filePath) ? fs.statSync(filePath).size : 0;
+    let needsLeadingNewline = false;
+    if (previousSize > 0) {
+      const inspectFd = fs.openSync(filePath, 'r');
+      try {
+        const lastByte = Buffer.alloc(1);
+        const read = fs.readSync(inspectFd, lastByte, 0, 1, previousSize - 1);
+        needsLeadingNewline = read === 1 && lastByte[0] !== 0x0a;
+      } finally {
+        fs.closeSync(inspectFd);
+      }
+    }
+    const linesText = `${needsLeadingNewline ? '\n' : ''}${validated
+      .map((event) => `${JSON.stringify(event)}\n`)
+      .join('')}`;
+    const linesBuffer = Buffer.from(linesText, 'utf8');
     const previousProjection = this.owner
       .prepare('SELECT * FROM role_memory_projection WHERE role = ?')
       .get(role) as ProjectionDbRow;
-    const writeFd = fs.openSync(filePath, 'a');
+    let bytes = Buffer.alloc(0);
     try {
-      fs.writeSync(writeFd, linesText, undefined, 'utf8');
-      fs.fsyncSync(writeFd);
-    } finally {
-      fs.closeSync(writeFd);
-    }
-    const bytes = fs.readFileSync(filePath);
-    const checksum = sha256Hex(bytes);
-    const nowIso = this.now().toISOString();
-    try {
+      const writeFd = fs.openSync(filePath, 'a');
+      try {
+        writeAllSync(writeFd, linesBuffer);
+        fs.fsyncSync(writeFd);
+      } finally {
+        fs.closeSync(writeFd);
+      }
+      bytes = fs.readFileSync(filePath);
+      const checksum = sha256Hex(bytes);
+      const nowIso = this.now().toISOString();
       this.owner.transaction(() => {
         const insertEvent = this.owner.prepare(
           `INSERT INTO role_memory_events
@@ -1179,6 +985,12 @@ export class RoleMemoryService {
         for (const event of validated) {
           if (event.entry !== undefined) sourceEventByEntry.set(event.entry.id, event.eventId);
         }
+        const existingSourceEventIds = new Map<string, string | null>();
+        for (const row of this.owner
+          .prepare('SELECT entry_id, source_event_id FROM role_memory_entries WHERE role = ?')
+          .all(role) as Array<{ entry_id: string; source_event_id: string | null }>) {
+          existingSourceEventIds.set(row.entry_id, row.source_event_id);
+        }
         const deleteFts = this.owner.prepare('DELETE FROM role_memory_fts WHERE entry_id = ?');
         const insertFts = this.owner.prepare(
           `INSERT INTO role_memory_fts (entry_id, role, scope, scope_id, memory_key, content)
@@ -1187,7 +999,9 @@ export class RoleMemoryService {
         for (const entryId of changed) {
           const entry = entries.get(entryId);
           if (entry === undefined) continue;
-          const db = entryToDb(entry, sourceEventByEntry.get(entry.id) ?? null);
+          const sourceEventId =
+            sourceEventByEntry.get(entry.id) ?? existingSourceEventIds.get(entry.id) ?? null;
+          const db = entryToDb(entry, sourceEventId);
           upsertEntry.run(
             db.entry_id,
             db.role,
@@ -1242,11 +1056,15 @@ export class RoleMemoryService {
         options.extraDb?.();
       });
     } catch (error) {
-      // Canonical file already contains the lines; resync projection + MEMORY.md from file.
+      // The DB transaction rolled back (or the write failed); truncate the
+      // canonical append so callers that saw failure do not observe the event.
       try {
-        this.rebuildProjection(role);
+        const currentSize = fs.existsSync(filePath) ? fs.statSync(filePath).size : previousSize;
+        if (currentSize > previousSize) {
+          truncateToFileSize(filePath, previousSize);
+        }
       } catch {
-        // keep original error
+        // keep the original error; later sync/rebuild reconciles from canonical
       }
       throw error;
     }
@@ -1259,7 +1077,7 @@ export class RoleMemoryService {
 
   private writeMemoryMd(role: string, entries: Map<string, RoleMemoryEntry>): void {
     const content = renderRoleMemoryMarkdown(role, [...entries.values()]);
-    writeTextAtomic(this.memoryMarkdownPath(role), content);
+    writeFileAtomic(this.memoryMarkdownPath(role), content);
   }
 
   // -------------------------------------------------------------------------
@@ -1268,6 +1086,10 @@ export class RoleMemoryService {
 
   private buildEvent(input: RoleMemoryEventInput): RoleMemoryEvent {
     const ts = input.ts ?? this.now().toISOString();
+    const reason =
+      input.reason !== undefined
+        ? sanitizeEventFreeText(input.reason, MAX_EVENT_REASON_CHARS)
+        : undefined;
     const baseForKey = {
       type: input.type,
       role: input.role,
@@ -1277,12 +1099,13 @@ export class RoleMemoryService {
       entry: input.entry ?? null,
       targetId: input.targetId ?? null,
       actor: input.actor,
-      reason: input.reason ?? null,
+      reason: reason ?? null,
       batchId: input.batchId ?? null,
     };
     const idempotencyKey =
-      input.idempotencyKey ??
-      `evt:${sha256Hex(canonicalJson({ ...baseForKey, ts: input.ts ?? null }))}`;
+      input.idempotencyKey !== undefined
+        ? sanitizeEventFreeText(input.idempotencyKey, MAX_EVENT_IDEMPOTENCY_KEY_CHARS)
+        : `evt:${sha256Hex(canonicalJson({ ...baseForKey, ts: input.ts ?? null }))}`;
     const eventId =
       input.eventId ??
       `me_${sha256Hex(canonicalJson({ ...baseForKey, idempotencyKey })).slice(0, 16)}`;
@@ -1297,37 +1120,21 @@ export class RoleMemoryService {
       ...(input.targetId !== undefined ? { targetId: input.targetId } : {}),
       actor: input.actor,
       ts,
-      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      ...(reason !== undefined ? { reason } : {}),
       idempotencyKey,
       ...(input.batchId !== undefined ? { batchId: input.batchId } : {}),
     });
   }
 
-  private sanitizeEventEntry(event: RoleMemoryEvent): RoleMemoryEvent {
-    if (event.entry === undefined) return event;
-    const entry = event.entry;
-    if (looksLikeCompleteCode(entry.content)) {
-      throw new RoleMemoryError('contains_code', '记忆条目包含完整代码，禁止写入');
-    }
-    if (entry.content.length > ROLE_MEMORY_LIMITS.maxContentChars) {
-      throw new RoleMemoryError('content_too_long', `记忆条目超过 ${ROLE_MEMORY_LIMITS.maxContentChars} 字符`);
-    }
-    const content = redactSecretsInText(entry.content).text;
-    const key = normalizeMemoryKey(redactSecretsInText(entry.key).text);
-    const evidence: RoleMemoryEvidence[] = entry.evidence.map((item) => ({
-      type: item.type,
-      ref: redactSecretsInText(item.ref).text,
-      ...(item.quote !== undefined ? { quote: redactSecretsInText(item.quote).text } : {}),
-    }));
-    return RoleMemoryEventSchema.parse({
-      ...event,
-      entry: { ...entry, key, content, evidence },
-    });
-  }
-
   /** Appends one already-reconciled event to the canonical log (idempotent). */
   appendEvent(input: RoleMemoryEventInput): RoleMemoryAppendResult {
-    const event = this.sanitizeEventEntry(this.buildEvent(input));
+    const event = sanitizeMemoryEventEntry(this.buildEvent(input));
+    if (event.type === 'rollback') {
+      throw new RoleMemoryError(
+        'rollback_requires_batch',
+        'rollback 事件只能通过 rollbackBatch 追加，不能直接 appendEvent',
+      );
+    }
     const scopeInfo = resolveMemoryScope({
       scope: event.scope,
       ...(event.sessionId !== undefined ? { sessionId: event.sessionId } : {}),
@@ -1356,46 +1163,6 @@ export class RoleMemoryService {
           : {}),
         affectedEntryIds: result.changedEntryIds,
       };
-    });
-  }
-
-  private makeEntry(input: {
-    readonly role: string;
-    readonly scopeInfo: ResolvedRoleMemoryScope;
-    readonly kind: RoleMemoryKind;
-    readonly key: string;
-    readonly content: string;
-    readonly evidence: readonly RoleMemoryEvidence[];
-    readonly importance: number;
-    readonly authoredBy: RoleMemoryActor;
-    readonly ts: string;
-    readonly id: string;
-    readonly supersedes?: string;
-    readonly validFrom?: string;
-    readonly validUntil?: string;
-    readonly batchId?: string;
-  }): RoleMemoryEntry {
-    return RoleMemoryEntrySchema.parse({
-      id: input.id,
-      role: input.role,
-      scope: input.scopeInfo.scope,
-      ...(input.scopeInfo.scope === 'session'
-        ? { sessionId: input.scopeInfo.sessionId }
-        : { projectId: input.scopeInfo.projectId }),
-      kind: input.kind,
-      key: input.key,
-      content: input.content,
-      evidence: [...input.evidence],
-      status: 'active',
-      ...(input.supersedes !== undefined ? { supersedes: input.supersedes } : {}),
-      ...(input.validFrom !== undefined ? { validFrom: input.validFrom } : {}),
-      ...(input.validUntil !== undefined ? { validUntil: input.validUntil } : {}),
-      importance: input.importance,
-      authoredBy: input.authoredBy,
-      createdAt: input.ts,
-      updatedAt: input.ts,
-      accessCount: 0,
-      ...(input.batchId !== undefined ? { batchId: input.batchId } : {}),
     });
   }
 
@@ -1461,8 +1228,9 @@ export class RoleMemoryService {
       return { accepted: false, action: 'rejected', reason: 'invalid_validity' };
     }
     const idempotencyKey =
-      input.idempotencyKey ??
-      `candidate:${sha256Hex(
+      input.idempotencyKey !== undefined
+        ? sanitizeEventFreeText(input.idempotencyKey, MAX_EVENT_IDEMPOTENCY_KEY_CHARS)
+        : `candidate:${sha256Hex(
         canonicalJson({
           role,
           scope: scopeInfo.scope,
@@ -1579,7 +1347,7 @@ export class RoleMemoryService {
         content,
         idempotencyKey,
       });
-      const newEntry = this.makeEntry({
+      const newEntry = makeMemoryEntry({
         role,
         scopeInfo,
         kind,
@@ -1731,66 +1499,6 @@ export class RoleMemoryService {
     return candidates;
   }
 
-  private scoreEntry(
-    entry: RoleMemoryEntry,
-    relevance: number,
-    nowMs: number,
-  ): { readonly score: number; readonly breakdown: RoleMemoryScoreBreakdown } {
-    const updatedMs = Date.parse(entry.updatedAt);
-    const ageDays = Number.isFinite(updatedMs) ? Math.max(0, (nowMs - updatedMs) / 86_400_000) : 0;
-    const recency = Math.pow(0.5, ageDays / ROLE_MEMORY_RECENCY_HALF_LIFE_DAYS);
-    const accessNorm = Math.min(
-      1,
-      Math.log1p(entry.accessCount) / Math.log1p(ROLE_MEMORY_ACCESS_CAP),
-    );
-    const breakdown: RoleMemoryScoreBreakdown = {
-      bm25: relevance,
-      importance: entry.importance,
-      recency,
-      access: accessNorm,
-      relevance,
-    };
-    const score =
-      ROLE_MEMORY_SCORE_WEIGHTS.bm25 * relevance +
-      ROLE_MEMORY_SCORE_WEIGHTS.importance * entry.importance +
-      ROLE_MEMORY_SCORE_WEIGHTS.recency * recency +
-      ROLE_MEMORY_SCORE_WEIGHTS.access * accessNorm;
-    return { score, breakdown };
-  }
-
-  private sortScoredHits(
-    items: Array<{ readonly entry: RoleMemoryEntry; readonly relevance: number }>,
-    nowMs: number,
-  ): RoleMemoryHit[] {
-    const scored = items.map(({ entry, relevance }) => {
-      const { score, breakdown } = this.scoreEntry(entry, relevance, nowMs);
-      return { ...entry, score, scoreBreakdown: breakdown };
-    });
-    scored.sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      if (a.updatedAt !== b.updatedAt) return compareIso(b.updatedAt, a.updatedAt);
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-    });
-    return scored;
-  }
-
-  private applyTokenBudget(
-    hits: readonly RoleMemoryHit[],
-    maxTokens: number,
-    topK: number,
-  ): RoleMemoryHit[] {
-    const selected: RoleMemoryHit[] = [];
-    let tokens = 0;
-    for (const hit of hits) {
-      if (selected.length >= topK) break;
-      const cost = Math.max(1, this.estimateTokens(hit.content));
-      if (selected.length > 0 && tokens + cost > maxTokens) break;
-      selected.push(hit);
-      tokens += cost;
-    }
-    return selected;
-  }
-
   /** Searches active role memory with explicit scoring (bm25 + importance + recency + access). */
   search(input: RoleMemoryQueryInput): RoleMemoryHit[] {
     const scopeInfo = resolveMemoryScope({
@@ -1802,10 +1510,11 @@ export class RoleMemoryService {
     const nowMs = input.now !== undefined ? Date.parse(input.now) : this.now().getTime();
     const topK = clampTopK(input.topK, this.limits.defaultTopK);
     const candidates = this.queryCandidates(input.role, scopeInfo, input.query, nowMs);
-    const hits = this.applyTokenBudget(
-      this.sortScoredHits(candidates, nowMs),
+    const hits = applyMemoryTokenBudget(
+      sortScoredHits(candidates, nowMs),
       this.limits.recallMaxTokens,
       topK,
+      this.estimateTokens,
     );
     if (input.recordUsage === true && hits.length > 0) {
       this.recordUseEvents(input.role, hits, {
@@ -1853,7 +1562,7 @@ export class RoleMemoryService {
         if (!entryValidityActive(entry, nowMs)) continue;
         const cost = Math.max(1, this.estimateTokens(entry.content));
         if (pinned.length > 0 && pinnedTokens + cost > this.limits.pinnedMaxTokens) break;
-        const { score, breakdown } = this.scoreEntry(entry, 0, nowMs);
+        const { score, breakdown } = scoreMemoryEntry(entry, 0, nowMs);
         pinned.push({ ...entry, score, scoreBreakdown: breakdown });
         pinnedTokens += cost;
       }
@@ -1862,10 +1571,11 @@ export class RoleMemoryService {
     const candidates = this.queryCandidates(input.role, scopeInfo, input.query, nowMs).filter(
       (candidate) => !pinnedIds.has(candidate.entry.id),
     );
-    const queryHits = this.applyTokenBudget(
-      this.sortScoredHits(candidates, nowMs),
+    const queryHits = applyMemoryTokenBudget(
+      sortScoredHits(candidates, nowMs),
       this.limits.recallMaxTokens,
       topK,
+      this.estimateTokens,
     );
     const hits = [...pinned, ...queryHits];
     if (input.recordUsage !== false && hits.length > 0) {
@@ -2004,7 +1714,10 @@ export class RoleMemoryService {
       }
       const content = redactSecretsInText(rawContent).text.trim();
       if (content.length === 0) throw new RoleMemoryError('empty_content', 'correct 内容不能为空');
-      const idempotencyKey = input.idempotencyKey ?? `correct:${input.targetId}:${sha256Hex(content).slice(0, 12)}:${ts}`;
+      const idempotencyKey =
+        input.idempotencyKey !== undefined
+          ? sanitizeEventFreeText(input.idempotencyKey, MAX_EVENT_IDEMPOTENCY_KEY_CHARS)
+          : `correct:${input.targetId}:${sha256Hex(content).slice(0, 12)}:${ts}`;
       const existing = context.findEventByIdempotency(idempotencyKey);
       if (existing !== undefined) {
         const entry = existing.entry !== undefined ? context.entries.get(existing.entry.id) : undefined;
@@ -2029,7 +1742,7 @@ export class RoleMemoryService {
         ref: redactSecretsInText(item.ref).text,
         ...(item.quote !== undefined ? { quote: redactSecretsInText(item.quote).text } : {}),
       }));
-      const entry = this.makeEntry({
+      const entry = makeMemoryEntry({
         role: input.role,
         scopeInfo,
         kind: input.kind ?? target.kind,
@@ -2112,7 +1825,7 @@ export class RoleMemoryService {
     });
     const validFrom = earliestIso(input.entries.map((entry) => entry.validFrom));
     const validUntil = latestIso(input.entries.map((entry) => entry.validUntil));
-    return this.makeEntry({
+    return makeMemoryEntry({
       role: input.role,
       scopeInfo: input.scopeInfo,
       kind: input.kind,
@@ -2128,35 +1841,6 @@ export class RoleMemoryService {
       ...(validUntil !== undefined ? { validUntil } : {}),
       batchId: input.batchId,
     });
-  }
-
-  private clusterEntries(
-    entries: readonly RoleMemoryEntry[],
-  ): RoleMemoryEntry[][] {
-    const remaining = [...entries];
-    const clusters: RoleMemoryEntry[][] = [];
-    const threshold = this.limits.similarityThreshold;
-    while (remaining.length > 0) {
-      const seed = remaining.shift()!;
-      const cluster = [seed];
-      let index = 0;
-      while (index < remaining.length) {
-        const candidate = remaining[index]!;
-        const joins = cluster.some(
-          (member) =>
-            normalizeMemoryKey(member.key) === normalizeMemoryKey(candidate.key) ||
-            memoryContentSimilarity(member.content, candidate.content) >= threshold,
-        );
-        if (joins) {
-          cluster.push(candidate);
-          remaining.splice(index, 1);
-        } else {
-          index += 1;
-        }
-      }
-      clusters.push(cluster);
-    }
-    return clusters;
   }
 
   /**
@@ -2191,7 +1875,7 @@ export class RoleMemoryService {
     if (existingBatch !== undefined) {
       throw new RoleMemoryError('duplicate_batch_id', `整理批次已存在：${batchId}`);
     }
-    const reason = input.reason ?? 'compaction';
+    const reason = sanitizeEventFreeText(input.reason ?? 'compaction', MAX_EVENT_REASON_CHARS);
     return this.withScopeWrite(input.role, scopeInfo, (context) => {
       const existingBatchInLock = this.owner
         .prepare('SELECT batch_id FROM role_memory_compactions WHERE batch_id = ?')
@@ -2256,7 +1940,7 @@ export class RoleMemoryService {
         (entry) => entry.kind === 'episodic' && entry.authoredBy !== 'user',
       );
       const usedIds = new Set<string>();
-      for (const cluster of this.clusterEntries(episodicCandidates)) {
+      for (const cluster of clusterMemoryEntries(episodicCandidates, this.limits.similarityThreshold)) {
         if (cluster.length < this.limits.compactionMinEpisodic) continue;
         const runRefs = new Set(
           cluster.flatMap((entry) =>
@@ -2272,13 +1956,23 @@ export class RoleMemoryService {
           b[1] !== a[1] ? b[1] - a[1] : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0,
         )[0]![0];
         const sortedCluster = [...cluster].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        // The representative keeps the chosen key, so the first supersede must
+        // free that key's active holder (foldEvent rejects active key conflicts).
+        const normalizedKey = normalizeMemoryKey(key);
+        const keyHolder =
+          sortedCluster.find((entry) => normalizeMemoryKey(entry.key) === normalizedKey) ??
+          sortedCluster[0]!;
+        const orderedCluster = [
+          keyHolder,
+          ...sortedCluster.filter((entry) => entry.id !== keyHolder.id),
+        ];
         const rep = this.representativeFor({
           batchId,
           role: input.role,
           scopeInfo,
           kind: 'procedural',
           key,
-          entries: sortedCluster,
+          entries: orderedCluster,
           ts: nowIso,
           procedural: true,
         });
@@ -2286,14 +1980,14 @@ export class RoleMemoryService {
           makeBatchEvent(
             {
               type: 'supersede',
-              targetId: sortedCluster[0]!.id,
+              targetId: orderedCluster[0]!.id,
               entry: rep,
               reason: `compaction:${batchId}:procedural`,
             },
             events.length + 1,
           ),
         );
-        for (const target of sortedCluster.slice(1)) {
+        for (const target of orderedCluster.slice(1)) {
           events.push(
             makeBatchEvent(
               {
@@ -2322,7 +2016,7 @@ export class RoleMemoryService {
             !usedIds.has(entry.id) &&
             entry.batchId !== batchId,
         );
-        for (const cluster of this.clusterEntries(candidates)) {
+        for (const cluster of clusterMemoryEntries(candidates, this.limits.similarityThreshold)) {
           if (cluster.length < 2) continue;
           const sortedCluster = [...cluster].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
           const key = normalizeMemoryKey(sortedCluster[0]!.key);
@@ -2495,7 +2189,10 @@ export class RoleMemoryService {
     });
     const ts = input.ts ?? this.now().toISOString();
     const actor = input.actor ?? 'user';
-    const idempotencyKey = input.idempotencyKey ?? `rollback:${input.batchId}`;
+    const idempotencyKey =
+      input.idempotencyKey !== undefined
+        ? sanitizeEventFreeText(input.idempotencyKey, MAX_EVENT_IDEMPOTENCY_KEY_CHARS)
+        : `rollback:${input.batchId}`;
     return this.withScopeWrite(input.role, scopeInfo, (context) => {
       const freshRow = this.owner
         .prepare('SELECT * FROM role_memory_compactions WHERE batch_id = ? AND role = ?')

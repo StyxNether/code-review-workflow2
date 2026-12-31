@@ -343,6 +343,96 @@ describe('vendor sync and verify scripts', () => {
   );
 
   it(
+    'verify rejects malformed patches records',
+    () => {
+      const { targetRoot } = syncFixture();
+      const manifestPath = path.join(targetRoot, 'vendor/VENDOR.json');
+      const manifest = readManifest(targetRoot);
+      const writeManifest = (patches: unknown) => {
+        writeFileSync(
+          manifestPath,
+          `${JSON.stringify({ ...manifest, patches }, null, 2)}\n`,
+          'utf8',
+        );
+      };
+      const patchPath = 'vendor/agent-core/src/index.ts';
+      const localHash = manifest.files.find((entry) => entry.path === patchPath)?.sha256 ?? '';
+      const baseHash = '0'.repeat(64);
+
+      writeManifest('not-an-array');
+      const notArray = runNode(verifyScript, ['--root', targetRoot]);
+      expect(notArray.status).not.toBe(0);
+      expect(notArray.stderr).toContain('patches 必须是数组');
+
+      writeManifest([{ path: patchPath, baseSha256: baseHash, localSha256: localHash }]);
+      const missingDiff = runNode(verifyScript, ['--root', targetRoot]);
+      expect(missingDiff.status).not.toBe(0);
+      expect(missingDiff.stderr).toContain('diff 必须是非空字符串');
+
+      writeManifest([
+        {
+          path: patchPath,
+          baseSha256: 'not-a-hash',
+          localSha256: '1'.repeat(64),
+          diff: '--- a\n+++ b\n',
+        },
+      ]);
+      const badHashes = runNode(verifyScript, ['--root', targetRoot]);
+      expect(badHashes.status).not.toBe(0);
+      expect(badHashes.stderr).toContain('baseSha256 必须是 64 位小写十六进制哈希');
+      expect(badHashes.stderr).toContain('localSha256 与 files 登记的哈希不一致');
+
+      writeManifest([
+        {
+          path: 'vendor/agent-core/src/missing.ts',
+          baseSha256: baseHash,
+          localSha256: localHash,
+          diff: '--- a\n+++ b\n',
+        },
+      ]);
+      const unregistered = runNode(verifyScript, ['--root', targetRoot]);
+      expect(unregistered.status).not.toBe(0);
+      expect(unregistered.stderr).toContain('未在 files 中登记');
+    },
+    30_000,
+  );
+
+  it(
+    'verify accepts a well-formed patch record whose hashes match the manifest',
+    () => {
+      const { targetRoot } = syncFixture();
+      const manifestPath = path.join(targetRoot, 'vendor/VENDOR.json');
+      const manifest = readManifest(targetRoot);
+      const patchPath = 'vendor/agent-core/src/index.ts';
+      const absolute = path.join(targetRoot, ...patchPath.split('/'));
+      const original = readFileSync(absolute, 'utf8');
+      const originalHash = createHash('sha256').update(original, 'utf8').digest('hex');
+      const patchedContent = `${original}// local patch\n`;
+      writeText(absolute, patchedContent);
+      const localHash = createHash('sha256').update(patchedContent, 'utf8').digest('hex');
+      const patchedManifest: VendorManifest = {
+        ...manifest,
+        files: manifest.files.map((entry) =>
+          entry.path === patchPath ? { ...entry, sha256: localHash } : entry,
+        ),
+        patches: [
+          {
+            path: patchPath,
+            baseSha256: originalHash,
+            localSha256: localHash,
+            diff: '--- a/vendor/agent-core/src/index.ts\n+++ b/vendor/agent-core/src/index.ts\n',
+          },
+        ],
+      };
+      writeFileSync(manifestPath, `${JSON.stringify(patchedManifest, null, 2)}\n`, 'utf8');
+      const result = runNode(verifyScript, ['--root', targetRoot]);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain('verify-vendor: OK');
+    },
+    30_000,
+  );
+
+  it(
     'normalizes CRLF source files to LF in vendor copies and hashes',
     () => {
       const { root: sourceRoot } = createFakeSourceRepo();

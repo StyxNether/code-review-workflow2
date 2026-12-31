@@ -217,7 +217,7 @@ describe('run control DTOs', () => {
     expect(RestartRunRequestSchema.parse({ fromVersion: 'code_v2' })).toEqual({ fromVersion: 'code_v2' });
     expect(RestartRunRequestSchema.parse({ fromVersion: 'v3' })).toEqual({ fromVersion: 'v3' });
     expect(RestartRunRequestSchema.parse({ fromVersion: '4' })).toEqual({ fromVersion: '4' });
-    for (const bad of ['', 'abc', 'code_v', 'v-1', '../2']) {
+    for (const bad of ['', 'abc', 'code_v', 'code_2', 'v-1', '../2']) {
       expect(FromVersionSchema.safeParse(bad).success, bad).toBe(false);
     }
     const response = {

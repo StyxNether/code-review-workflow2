@@ -363,7 +363,8 @@ export function compileWorkflow(
           `节点执行次数超过上限 maxNodeExecutions=${spec.limits.maxNodeExecutions}（拦截节点 "${node.id}"）`,
         );
       }
-      const isFixerNode = node.type === 'agent' && node.role === 'fixer';
+      const isFixerNode =
+        node.type === 'agent' && (node.contract === 'fix_result' || node.role === 'fixer');
       if (isFixerNode && spec.limits.maxFixRounds !== undefined) {
         const fixExecutions = Array.isArray(stateRecord._fixExecutions)
           ? stateRecord._fixExecutions.length

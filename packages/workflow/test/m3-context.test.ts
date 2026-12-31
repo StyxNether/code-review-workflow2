@@ -386,6 +386,143 @@ describe('M3 NodeContext store: compaction, drift and rebuild verification', () 
     store.ensureEpoch({ contextKey, binding: { ...binding, specHash: 'sha256:spec2' } });
     expect(() => store.updateEpochProgress({ contextKey, epochNo: 1, tokenCount: 1 })).toThrow(/已归档/);
   });
+
+  it('counts archivedCoversSeq from archived committed rows only and uses null for empty archives', () => {
+    const { owner } = setupEnv();
+    const store = new SqliteNodeContextStore(owner);
+    const emptyKey = 'r-20260101-a021:encode';
+    store.ensureEpoch({ contextKey: emptyKey, binding, rolePrefixFingerprint: 'sha256:role1' });
+    store.appendMessage({
+      contextKey: emptyKey,
+      epochNo: 1,
+      executionKey: 'encode@1',
+      attemptKey: 'encode@1@1',
+      attempt: 1,
+      role: 'user',
+      contentRef: 'm0',
+    });
+    store.appendMessage({
+      contextKey: emptyKey,
+      epochNo: 1,
+      executionKey: 'encode@1',
+      attemptKey: 'encode@1@1',
+      attempt: 1,
+      role: 'assistant',
+      contentRef: 'm1-abandoned',
+      status: 'abandoned',
+    });
+    store.appendMessage({
+      contextKey: emptyKey,
+      epochNo: 1,
+      executionKey: 'encode@1',
+      attemptKey: 'encode@1@1',
+      attempt: 1,
+      role: 'user',
+      contentRef: 'm2',
+    });
+    const emptyArchive = store.compactContext({
+      contextKey: emptyKey,
+      epochNo: 1,
+      executionKey: 'encode@1',
+      attemptKey: 'encode@1@1',
+      attempt: 1,
+      summary: '只保留提交尾段',
+      retainedFromSeq: 0,
+      rolePrefixFingerprint: 'sha256:role1',
+    });
+    expect(emptyArchive.retainedMessages.map((row) => row.contentRef)).toEqual(['m0', 'm2']);
+    expect(emptyArchive.archivedCoversSeq).toBeNull();
+    expect(emptyArchive.archivedEpoch.archivedCoversSeq).toBeNull();
+    expect(store.getEpoch(emptyKey, 1)?.archivedCoversSeq).toBeNull();
+
+    const seqZeroKey = 'r-20260101-a022:encode';
+    store.ensureEpoch({ contextKey: seqZeroKey, binding, rolePrefixFingerprint: 'sha256:role1' });
+    store.appendMessage({
+      contextKey: seqZeroKey,
+      epochNo: 1,
+      executionKey: 'encode@1',
+      attemptKey: 'encode@1@1',
+      attempt: 1,
+      role: 'user',
+      contentRef: 'old-0',
+    });
+    store.appendMessage({
+      contextKey: seqZeroKey,
+      epochNo: 1,
+      executionKey: 'encode@1',
+      attemptKey: 'encode@1@1',
+      attempt: 1,
+      role: 'assistant',
+      contentRef: 'old-1-abandoned',
+      status: 'abandoned',
+    });
+    store.appendMessage({
+      contextKey: seqZeroKey,
+      epochNo: 1,
+      executionKey: 'encode@1',
+      attemptKey: 'encode@1@1',
+      attempt: 1,
+      role: 'user',
+      contentRef: 'keep-2',
+    });
+    const seqZeroArchive = store.compactContext({
+      contextKey: seqZeroKey,
+      epochNo: 1,
+      executionKey: 'encode@1',
+      attemptKey: 'encode@1@1',
+      attempt: 1,
+      summary: '保留 seq2',
+      retainedFromSeq: 2,
+      rolePrefixFingerprint: 'sha256:role1',
+    });
+    expect(seqZeroArchive.retainedMessages.map((row) => row.contentRef)).toEqual(['keep-2']);
+    expect(seqZeroArchive.archivedCoversSeq).toEqual({ fromSeq: 0, toSeq: 0 });
+    expect(seqZeroArchive.archivedEpoch.archivedCoversSeq).toEqual({ fromSeq: 0, toSeq: 0 });
+  });
+
+  it('rejects appending to an active epoch that is not the current epoch', () => {
+    const { owner } = setupEnv();
+    const store = new SqliteNodeContextStore(owner);
+    const activeKey = 'r-20260101-a023:encode';
+    store.ensureEpoch({ contextKey: activeKey, binding, rolePrefixFingerprint: 'sha256:role1' });
+    store.appendMessage({
+      contextKey: activeKey,
+      epochNo: 1,
+      executionKey: 'encode@1',
+      attemptKey: 'encode@1@1',
+      attempt: 1,
+      role: 'user',
+      contentRef: 'initial',
+    });
+    owner.prepare('UPDATE node_contexts SET current_epoch = 2 WHERE context_key = ?').run(activeKey);
+    expect(() =>
+      store.appendMessage({
+        contextKey: activeKey,
+        epochNo: 1,
+        executionKey: 'encode@1',
+        attemptKey: 'encode@1@1',
+        attempt: 1,
+        role: 'user',
+        contentRef: 'late',
+      }),
+    ).toThrow(/不是当前纪元/);
+  });
+
+  it('requires a stored request prefix fingerprint when verifying rebuild', () => {
+    const { owner } = setupEnv();
+    const store = new SqliteNodeContextStore(owner);
+    const missingKey = 'r-20260101-a024:encode';
+    store.ensureEpoch({ contextKey: missingKey, binding });
+    expect(store.getEpoch(missingKey, 1)?.newRequestPrefixFp).toBeNull();
+    expect(() =>
+      verifyNodeContextRebuild(store, { contextKey: missingKey, rolePrefixFingerprint: 'sha256:role1' }),
+    ).toThrow(ContextRebuildError);
+    try {
+      verifyNodeContextRebuild(store, { contextKey: missingKey, rolePrefixFingerprint: 'sha256:role1' });
+    } catch (error) {
+      expect((error as Error).message).toContain('尚未记录');
+    }
+  });
 });
 
 describe('M3 runtime context layout, cache metrics and retries', () => {
