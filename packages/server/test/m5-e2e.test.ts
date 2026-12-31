@@ -598,7 +598,9 @@ describe('M5 Web key path (Playwright, fake model injection)', () => {
           content: fence({ files: [{ path: 'src/app.ts' }], summary: '完成 stream 演示' }),
         },
       ],
-      { delayMs: 250, streamChunkSize: 4, streamChunkDelayMs: 50 },
+      // Slow enough that the live card stays visible across Playwright tab
+      // navigation and assertions on slower/clean environments.
+      { delayMs: 500, streamChunkSize: 3, streamChunkDelayMs: 120 },
     );
     const core = createFakeCoreRuntime({ llm: model, appHome: streamDir });
     let streamServer: RunningServer | undefined;
