@@ -4,7 +4,7 @@
 
 本地单用户、以浏览器为主 + 薄 CLI 为辅的**多 Agent 代码审查工作流平台**：输入需求或既有代码，由编码、审查、修复等角色协作完成“写代码 → 查问题 → 修问题”的闭环；流程由**声明式工作流规格（Spec）**编译为 LangGraph `StateGraph`，支持分支、循环、并行、人工审批、子工作流、续跑与可视化运行。TypeScript + Web 实现。
 
-- 演示视频：[demo.mp4](demo.mp4)（约 44 秒，1440×900，H.264；真实模型 DeepSeek `deepseek-flash`，思考挡位 high；展示 Web 端启动编码→审查运行、工作流图、时间线、节点日志、版本文件与 Spec 查看）
+- 演示视频：[demo.mp4](demo.mp4)（约 31 秒，1440×900，H.264；真实模型 DeepSeek `deepseek-flash`，思考挡位 high；展示 `encode → review → fix → review` 修复闭环、工作流图、时间线、各节点工作日志与缓存、Findings/Fixes、版本 Diff 与自定义 Spec）
 - 设计文档：[docs/Design.md](docs/Design.md)
 - 仓库：<https://github.com/StyxNether/code-review-workflow2> · 版本：`0.1.0` · 许可：[MIT](LICENSE)
 
@@ -339,9 +339,9 @@ pnpm crw2 chat "你好" --spec ./my-review.yaml  # 自定义会话流程（须�
 
 ![版本目录与 Diff](docs/images/run-versions.png)
 
-▶ 演示视频：[demo.mp4](demo.mp4)（约 44 秒，1440×900；真实模型 `deepseek-flash`，思考挡位 high）
+▶ 演示视频：[demo.mp4](demo.mp4)（约 31 秒，1440×900；真实模型 `deepseek-flash`，思考挡位 high）
 
-> 演示使用与内置 `review-fix-loop` 同结构的自定义高预算 Spec（`limits.maxToolRounds=60`）完成真实模型运行（见视频中的 Web 工作流页）；运行段约 4× 加速并已在画面标注，其余操作实时。
+> 演示使用与内置 `review-fix-loop` 同结构的自定义 Spec（`limits.maxToolRounds=60`；见视频中的 Web 工作流页）：真实模型运行 `r-20261231-fd94` 完成 `encode → review（3 项 findings）→ fix → review（通过）`，产出 `code_v1 → code_v2`（28 次模型调用，缓存命中 88.9%）。为便于稳定展示修复闭环，该演示 Spec 的编码角色会让第一版保留 TODO 缺陷交由审查发现并修复。
 
 1. 启动服务并自动打开浏览器：
 
