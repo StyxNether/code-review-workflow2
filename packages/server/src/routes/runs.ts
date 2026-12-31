@@ -161,6 +161,33 @@ export function registerRunRoutes(app: Hono, ctx: ServerContext): void {
     return c.json(detail);
   });
 
+  /**
+   * Canonical, strictly validated WorkLogRecord JSON for one node attempt.
+   * `?download=1` adds Content-Disposition so the Web can offer a JSON file.
+   */
+  app.get('/api/runs/:id/worklogs/:recordId', (c: Context) => {
+    const runId = requireParam(c, 'id');
+    const recordId = requireParam(c, 'recordId');
+    const detail: RunDetailDto = ctx.getRunDetail(runId);
+    const log = detail.workLogs.find((entry) => entry.recordId === recordId);
+    if (log === undefined) {
+      throw new ApiError(404, 'not_found', `工作日志不存在：${recordId}`);
+    }
+    const body = `${JSON.stringify(log, null, 2)}\n`;
+    const filename = `worklog-${runId}-${log.nodeId}-${log.attemptKey}.json`.replace(
+      /[^A-Za-z0-9._-]/g,
+      '_',
+    );
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    };
+    if (c.req.query('download') === '1') {
+      headers['Content-Disposition'] = `attachment; filename="${filename}"`;
+    }
+    return c.body(body, 200, headers);
+  });
+
   app.get('/api/runs/:id/events', (c: Context) => {
     const runId = requireParam(c, 'id');
     if (ctx.readRunRecord(runId) === undefined) {
@@ -214,6 +241,7 @@ export function registerRunRoutes(app: Hono, ctx: ServerContext): void {
       heartbeatMs: ctx.heartbeatMs,
       bufferLimit: ctx.sseBufferLimit,
       subscribe: (listener) => ctx.broker.subscribe(runId, listener),
+      subscribeEphemeral: (listener) => ctx.broker.subscribeEphemeral(runId, listener),
       replay: () => ctx.listRunEvents(runId, initialAfter),
       signal: c.req.raw.signal,
       extraHeaders: SECURITY_HEADERS,

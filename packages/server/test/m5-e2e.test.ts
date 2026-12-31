@@ -550,6 +550,131 @@ describe('M5 Web key path (Playwright, fake model injection)', () => {
     expect(await page.getByTestId('plan-status').first().textContent()).toMatch(/executed|approved/);
     expect(await page.getByTestId('plan-card').first().textContent()).toContain('single-review');
   }, 120_000);
+
+  it('shows live node reasoning/output/tools over SSE and lets the work log JSON be downloaded', async () => {
+    const streamDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crw2-e2e-stream-'));
+    fs.mkdirSync(path.join(streamDir, 'workflows'), { recursive: true });
+    const spec = {
+      specVersion: 1,
+      id: 'stream-demo',
+      name: '实时流式演示',
+      roles: [{ id: 'encoder', prompt: '编码', tools: ['write_file'], permissions: 'auto' }],
+      state: {
+        requirement: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+        code_v1: { reducer: { kind: 'replace' }, type: 'ref', initial: null },
+      },
+      nodes: [
+        {
+          id: 'encode',
+          type: 'agent',
+          role: 'encoder',
+          task: '写文件',
+          outputs: ['code_v1'],
+          contract: 'code_result',
+        },
+      ],
+      edges: [],
+      entry: 'encode',
+      limits: { maxNodeExecutions: 2, maxToolRounds: 4, maxTotalTokens: 100000 },
+    };
+    fs.writeFileSync(
+      path.join(streamDir, 'workflows', 'stream-demo.json'),
+      JSON.stringify(spec, null, 2),
+    );
+    const model = new ScriptedChatModel(
+      [
+        {
+          reasoning: '先思考，再写入文件，最后返回完成结果。',
+          toolCalls: [
+            {
+              id: 'w1',
+              name: 'write_file',
+              arguments: { path: 'src/app.ts', content: 'export const x = 1;\n' },
+            },
+          ],
+        },
+        {
+          reasoning: '文件已写入，准备输出契约。',
+          content: fence({ files: [{ path: 'src/app.ts' }], summary: '完成 stream 演示' }),
+        },
+      ],
+      { delayMs: 250, streamChunkSize: 4, streamChunkDelayMs: 50 },
+    );
+    const core = createFakeCoreRuntime({ llm: model, appHome: streamDir });
+    let streamServer: RunningServer | undefined;
+    let streamBrowser: Browser | undefined;
+    try {
+      streamServer = await startServer({
+        appHome: streamDir,
+        core,
+        token: 'e2e-stream-token-0123456789abcdef',
+        webDistDir,
+        heartbeatMs: 500,
+        logger: { info: () => undefined, error: () => undefined },
+      });
+      streamBrowser = await launchBrowser();
+      const streamContext = await streamBrowser.newContext({ viewport: { width: 1400, height: 950 } });
+      const streamPage = await streamContext.newPage();
+      streamPage.setDefaultTimeout(20000);
+      await streamPage.goto(streamServer.url);
+      await streamPage.getByTestId('sessions-page').waitFor();
+      await streamPage.getByTestId('nav-runs').click();
+      await streamPage.getByTestId('runs-page').waitFor();
+      await streamPage.getByTestId('workflow-select').selectOption('stream-demo');
+      await streamPage.getByTestId('run-requirement').fill('写一个演示文件');
+      await streamPage.getByTestId('start-run-btn').click();
+      await waitForPath(streamPage, /^\/runs\/r-/);
+      await streamPage.getByTestId('tab-nodes').click();
+      await streamPage.getByTestId('live-activity').first().waitFor({ timeout: 15000 });
+      // Reasoning and incremental output arrive live before the node finishes.
+      await streamPage.waitForFunction(
+        () => {
+          const card = document.querySelector('[data-testid="live-activity"]');
+          if (card === null) return false;
+          const reasoning = card.querySelector('[data-testid="live-reasoning"]')?.textContent ?? '';
+          return reasoning.includes('先思考');
+        },
+        undefined,
+        { timeout: 15000 },
+      );
+      await streamPage.getByTestId('live-tool').first().waitFor({ timeout: 15000 });
+      expect(await streamPage.getByTestId('live-tools').textContent()).toContain('write_file');
+      await waitForStatus(streamPage, 'completed', 30000);
+      await streamPage.getByTestId('worklog-card').first().waitFor({ timeout: 15000 });
+      await streamPage.getByTestId('worklog-model-output').waitFor();
+      expect(await streamPage.getByTestId('worklog-model-output').textContent()).toContain(
+        '完成 stream 演示',
+      );
+      const download = streamPage.getByTestId('worklog-download-json').first();
+      const href = await download.getAttribute('href');
+      expect(href).toContain('/worklogs/');
+      expect(href).toContain('download=1');
+      const response = await streamPage.request.get(new URL(href!, streamPage.url()).toString());
+      expect(response.status()).toBe(200);
+      const body = (await response.json()) as { logVersion: number; recordId: string; modelOutput?: { reasoning?: string } };
+      expect(body.logVersion).toBe(1);
+      expect(body.recordId.length).toBeGreaterThan(0);
+      expect(body.modelOutput?.reasoning).toContain('文件已写入');
+      await streamContext.close();
+    } finally {
+      try {
+        await streamBrowser?.close();
+      } catch {
+        // ignore browser teardown
+      }
+      try {
+        await streamServer?.close();
+      } catch {
+        // ignore server teardown
+      }
+      closeAllSqliteOwners();
+      try {
+        fs.rmSync(streamDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+      } catch {
+        // best-effort temp cleanup
+      }
+    }
+  }, 90_000);
 });
 
 async function waitUntilRunIdChanges(page: Page, previousRunId: string): Promise<void> {

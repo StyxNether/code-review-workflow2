@@ -6,6 +6,7 @@ import {
   WorkflowSpecSchema,
   computeSpecHash,
   createEventEnvelope,
+  createEphemeralEventEnvelope,
   exportWorkflowMermaid,
   isValidRunId,
   listIndexedWorkLogs,
@@ -17,6 +18,7 @@ import {
   readJsonFileSafe,
   readStateSnapshotSafe,
   subscribeRunEvents,
+  subscribeEphemeralRunEvents,
   type ApprovalDto,
   type ApprovalRow,
   type ApprovalService,
@@ -29,6 +31,7 @@ import {
   type GraphNodeDto,
   type NodeGraphStatus,
   type NodeType,
+  type EphemeralRunEvent,
   type PersistedRunEvent,
   type PlanRecord,
   type RunDetailDto,
@@ -507,10 +510,13 @@ export interface RunEventBridgeDeps {
   readonly logger: ServerLogger;
 }
 
-/** Bridges persisted run events into the SSE broker as v1 envelopes. */
+/**
+ * Bridges persisted run events (durable) and live-only activity events
+ * (ephemeral) into the SSE broker.
+ */
 export function bridgeRunEvents(deps: RunEventBridgeDeps): () => void {
   const { broker, logger } = deps;
-  return subscribeRunEvents((event: PersistedRunEvent) => {
+  const unsubscribeDurable = subscribeRunEvents((event: PersistedRunEvent) => {
     try {
       const envelope = createEventEnvelope({
         runId: event.runId,
@@ -525,4 +531,22 @@ export function bridgeRunEvents(deps: RunEventBridgeDeps): () => void {
       logger.error('构建事件信封失败', error);
     }
   });
+  const unsubscribeEphemeral = subscribeEphemeralRunEvents((event: EphemeralRunEvent) => {
+    try {
+      const envelope = createEphemeralEventEnvelope({
+        runId: event.runId,
+        ...(event.sessionId !== undefined ? { sessionId: event.sessionId } : {}),
+        ts: event.ts,
+        type: event.type,
+        data: event.data,
+      });
+      broker.publishEphemeral(envelope);
+    } catch (error) {
+      logger.error('构建实时事件信封失败', error);
+    }
+  });
+  return () => {
+    unsubscribeDurable();
+    unsubscribeEphemeral();
+  };
 }

@@ -143,8 +143,18 @@ export function createBlockingChatModel(
         else pendingFinish = finish;
       });
     },
-    stream(messages, invokeOptions) {
-      return inner.stream(messages, invokeOptions);
+    async *stream(messages, invokeOptions) {
+      // Route stream() through the same blocking invoke path so cancel tests
+      // still observe the configured blocked call now that the fake runtime
+      // consumes model streams for live deltas.
+      const response = await model.invoke(messages, invokeOptions);
+      if (response.reasoning !== undefined && response.reasoning.length > 0) {
+        yield { type: 'reasoning', delta: response.reasoning };
+      }
+      if (response.content.length > 0) {
+        yield { type: 'text', delta: response.content };
+      }
+      yield { type: 'done', response };
     },
   };
   return {
@@ -291,12 +301,15 @@ export function startSseReader(res: Response): {
   };
 }
 
-export function parseSseDataFrames(text: string): Array<{ id?: string; event?: string; data: unknown }> {
-  const frames: Array<{ id?: string; event?: string; data: unknown }> = [];
+export function parseSseDataFrames(
+  text: string,
+  options: { readonly includeEphemeral?: boolean } = {},
+): Array<{ id?: string; event?: string; ephemeral?: boolean; data: unknown }> {
+  const frames: Array<{ id?: string; event?: string; ephemeral?: boolean; data: unknown }> = [];
   for (const block of text.split('\n\n')) {
     const lines = block.split('\n').filter((line) => line.length > 0 && !line.startsWith(':'));
     if (lines.length === 0) continue;
-    const frame: { id?: string; event?: string; data?: unknown } = {};
+    const frame: { id?: string; event?: string; ephemeral?: boolean; data?: unknown } = {};
     let dataText = '';
     for (const line of lines) {
       if (line.startsWith('id:')) frame.id = line.slice(3).trim();
@@ -310,7 +323,15 @@ export function parseSseDataFrames(text: string): Array<{ id?: string; event?: s
         frame.data = dataText;
       }
     }
-    frames.push(frame as { id?: string; event?: string; data: unknown });
+    const dataRecord =
+      frame.data !== null && typeof frame.data === 'object' && !Array.isArray(frame.data)
+        ? (frame.data as Record<string, unknown>)
+        : undefined;
+    if (dataRecord?.ephemeral === true) {
+      if (options.includeEphemeral !== true) continue;
+      frame.ephemeral = true;
+    }
+    frames.push(frame as { id?: string; event?: string; ephemeral?: boolean; data: unknown });
   }
   return frames;
 }

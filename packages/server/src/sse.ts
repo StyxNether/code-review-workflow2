@@ -1,12 +1,17 @@
-import type { EventEnvelopeV1 } from '@crw2/workflow';
+import type { EphemeralEventEnvelopeV1, EventEnvelopeV1 } from '@crw2/workflow';
 
 export interface RunEventListener {
   (event: EventEnvelopeV1): void;
 }
 
-/** In-process pub/sub hub bridging persisted run events to SSE subscribers. */
+export interface EphemeralRunEventListener {
+  (event: EphemeralEventEnvelopeV1): void;
+}
+
+/** In-process pub/sub hub bridging persisted and live run events to SSE subscribers. */
 export class RunEventBroker {
   private readonly listeners = new Map<string, Set<RunEventListener>>();
+  private readonly ephemeralListeners = new Map<string, Set<EphemeralRunEventListener>>();
 
   subscribe(runId: string, listener: RunEventListener): () => void {
     let set = this.listeners.get(runId);
@@ -37,8 +42,40 @@ export class RunEventBroker {
     }
   }
 
+  subscribeEphemeral(runId: string, listener: EphemeralRunEventListener): () => void {
+    let set = this.ephemeralListeners.get(runId);
+    if (set === undefined) {
+      set = new Set();
+      this.ephemeralListeners.set(runId, set);
+    }
+    set.add(listener);
+    return () => {
+      const current = this.ephemeralListeners.get(runId);
+      if (current === undefined) return;
+      current.delete(listener);
+      if (current.size === 0) this.ephemeralListeners.delete(runId);
+    };
+  }
+
+  /** Best-effort live-only delivery; listeners never see replay. */
+  publishEphemeral(event: EphemeralEventEnvelopeV1): void {
+    const set = this.ephemeralListeners.get(event.runId);
+    if (set === undefined) return;
+    for (const listener of [...set]) {
+      try {
+        listener(event);
+      } catch {
+        // Best-effort: a broken subscriber must never disrupt the producer.
+      }
+    }
+  }
+
   subscriberCount(runId: string): number {
     return this.listeners.get(runId)?.size ?? 0;
+  }
+
+  ephemeralSubscriberCount(runId: string): number {
+    return this.ephemeralListeners.get(runId)?.size ?? 0;
   }
 }
 
@@ -50,12 +87,23 @@ export function formatDurableSse(event: EventEnvelopeV1): string {
   return `id: ${String(event.seq)}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
 }
 
+/**
+ * SSE frame for live-only events: no `id` line and no seq, so EventSource
+ * reconnects keep their durable `Last-Event-ID` cursor and replay only
+ * persisted events.
+ */
+export function formatEphemeralSse(event: EphemeralEventEnvelopeV1): string {
+  return `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+}
+
 export interface SseStreamOptions {
   readonly runId: string;
   readonly initialAfter: number;
   readonly heartbeatMs: number;
   readonly bufferLimit: number;
   readonly subscribe: (listener: RunEventListener) => () => void;
+  /** Optional live-only subscription (message/reasoning deltas, tool progress). */
+  readonly subscribeEphemeral?: (listener: EphemeralRunEventListener) => () => void;
   /** Sync replay of persisted envelopes with seq > initialAfter, ordered by seq. */
   readonly replay: () => EventEnvelopeV1[];
   readonly signal?: AbortSignal;
@@ -83,6 +131,7 @@ export function createSseResponse(options: SseStreamOptions): { response: Respon
   const pending: string[] = [];
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let unsubscribe: () => void = () => undefined;
+  let unsubscribeEphemeral: () => void = () => undefined;
   let replaying = false;
   // When a replay is truncated by replayBudget, the remaining pending frames
   // must still reach the client before the stream closes; live events stop
@@ -100,6 +149,11 @@ export function createSseResponse(options: SseStreamOptions): { response: Respon
       unsubscribe();
     } catch {
       // A failing unsubscribe must not prevent the remaining teardown.
+    }
+    try {
+      unsubscribeEphemeral();
+    } catch {
+      // A failing ephemeral unsubscribe must not prevent teardown.
     }
     try {
       options.signal?.removeEventListener('abort', onAbort);
@@ -208,10 +262,23 @@ export function createSseResponse(options: SseStreamOptions): { response: Respon
     enqueueText(formatDurableSse(event));
   };
 
+  const sendEphemeral = (event: EphemeralEventEnvelopeV1): void => {
+    if (closed || replaying || finishWhenDrained) return;
+    if (event.runId !== options.runId) return;
+    // Live deltas are best-effort: drop instead of disconnecting a slow
+    // consumer (durable replay + WorkLog remain authoritative).
+    if (queuedFrames() >= options.bufferLimit) return;
+    pending.push(formatEphemeralSse(event));
+    pump();
+  };
+
   if (!closed && !(options.signal?.aborted === true)) {
     let replayTruncated = false;
     try {
       unsubscribe = options.subscribe(sendEnvelope);
+      if (options.subscribeEphemeral !== undefined) {
+        unsubscribeEphemeral = options.subscribeEphemeral(sendEphemeral);
+      }
       // Replay after subscribing so events published during replay are not lost;
       // monotonic `lastSent` skips duplicates. Replay bursts bypass the slow
       // consumer limit so a reconnect catches up in one pass, bounded by budget.
