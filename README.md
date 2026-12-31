@@ -4,11 +4,11 @@
 
 本地单用户、以浏览器为主 + 薄 CLI 为辅的**多 Agent 代码审查工作流平台**：输入需求或既有代码，由编码、审查、修复等角色协作完成“写代码 → 查问题 → 修问题”的闭环；流程由**声明式工作流规格（Spec）**编译为 LangGraph `StateGraph`，支持分支、循环、并行、人工审批、子工作流、续跑与可视化运行。TypeScript + Web 实现。
 
-- 演示视频：[demo.mp4](demo.mp4)（约 31 秒，1440×900，H.264；真实模型 DeepSeek `deepseek-flash`，思考挡位 high；展示 `encode → review → fix → review` 修复闭环、工作流图、时间线、各节点工作日志与缓存、Findings/Fixes、版本 Diff 与自定义 Spec）
+- 演示视频：[demo.mp4](demo.mp4)（约 34 秒，1440×900，H.264；真实模型 DeepSeek `deepseek-flash`，思考挡位 high；展示运行中实时节点工作——模型思考/输出增量/工具调用与结果、完成后 WorkLog `modelOutput` 与规范 JSON 入口、`encode → review → fix → review` 修复闭环、Findings/Fixes 与版本 Diff）
 - 设计文档：[docs/Design.md](docs/Design.md)
 - 仓库：<https://github.com/StyxNether/code-review-workflow2> · 版本：`0.1.0` · 许可：[MIT](LICENSE)
 
-核心 Agent 运行时、工具、LLM、配置与权限基础通过 `CoreRuntimePort v1` 复用项目 1 **code-review-agent2** 的能力，以源码 vendoring 方式收录在 `vendor/agent-core` 与 `vendor/agent-protocol`（来源与逐文件 sha256 见 `vendor/VENDOR.json`，由 `pnpm verify:vendor` 校验；同步自 `code-review-agent2` 最终提交 `58a324a`，148 个文件、`patches: []`）。
+核心 Agent 运行时、工具、LLM、配置与权限基础通过 `CoreRuntimePort v1` 复用上游 **code-review-agent2** 的能力，以源码 vendoring 方式收录在 `vendor/agent-core` 与 `vendor/agent-protocol`（来源与逐文件 sha256 见 `vendor/VENDOR.json`，由 `pnpm verify:vendor` 校验；同步自 `code-review-agent2` 最终提交 `58a324a`，148 个文件、`patches: []`）。
 
 ## 目录
 
@@ -25,7 +25,6 @@
 - [常见问题（FAQ）](#常见问题faq)
 - [限制](#限制)
 - [开发](#开发)
-- [路线图](#路线图)
 
 ## 项目概览
 
@@ -39,10 +38,10 @@
 | Agent 间状态与数据传递 | 共享 `WorkflowState`（按 key 声明 reducer）+ 严格契约 JSON（`review_result` / `fix_result` / `code_result`）+ 不可变版本目录 `code_vN` + 角色记忆 + 工作日志 |
 | 流程控制 | LangGraph `StateGraph` 顺序/条件分支/循环（有上限）/并行汇合/人工审批/子工作流/取消/续跑 |
 | 可扩展性 | 声明式 JSON/YAML Spec 定义角色、节点、边、契约与限额；支持自定义工作流、子工作流、自定义契约、编排器白名单与 Spec 补丁审批 |
-| 可视化与可观测 | 运行可视化：实时工作流图、时间线、节点详情、findings/fixes、版本 diff、报告导出、审批弹窗、Spec/mermaid 查看与补丁审批（不做拖拽式编辑器） |
-| 执行日志与状态追踪 | `run.json` / `log.jsonl` / `state.json` / `spec.json` / `worklogs/` + SQLite 索引 + Web 时间线与节点面板 |
+| 可视化与可观测 | 运行可视化：实时工作流图、实时节点工作面板（模型思考/输出增量/最终回答/工具参数与结果/耗时）、时间线、节点工作日志、findings/fixes、版本 diff、报告导出、审批弹窗、Spec/mermaid 查看与补丁审批（不做拖拽式编辑器） |
+| 执行日志与状态追踪 | `run.json` / `log.jsonl` / `state.json` / `spec.json` / `worklogs/` + SQLite 索引 + Web 时间线与节点面板；每次节点尝试一条严格 Zod 约束的 `WorkLogRecord`（`human_approval` 中断另加 `interrupted` 记录；含 `modelOutput` 思考/输出摘要），Web 可查看/下载规范 JSON |
 | 错误处理与恢复 | 错误分类、契约失败重试一次、write-ahead + 步骤日志幂等、审批恰好一次、原子版本提交、`continue` / `restart-from-version` |
-| 复用项目 1 | `vendor/agent-core` + `vendor/agent-protocol`（逐文件 sha256 清单与 `verify:vendor` 校验），经 `CoreRuntimePort v1` 接入 `TaskRuntime` |
+| 复用上游 core | `vendor/agent-core` + `vendor/agent-protocol`（逐文件 sha256 清单与 `verify:vendor` 校验），经 `CoreRuntimePort v1` 接入 `TaskRuntime` |
 
 **数据流一图看懂**：
 
@@ -59,7 +58,7 @@ flowchart LR
     N --> M["角色记忆<br/>按 role 隔离"]
     N --> X["节点上下文<br/>按 node 隔离"]
   end
-  subgraph 复用层["vendor（项目 1 core，只读）"]
+  subgraph 复用层["vendor（上游 core，只读）"]
     P["CoreRuntimePort v1"] --> T["TaskRuntime<br/>LLM + 工具 + 权限"]
   end
   subgraph 产物与界面
@@ -88,7 +87,7 @@ flowchart LR
 - **节点（Node）**：工作流图中的执行单元，按 `type` 判别：`agent` / `tool` / `gate` / `merge` / `human_approval` / `subworkflow` / `orchestrator`。
 - **记忆按角色**：同一角色跨节点共享角色记忆——canonical append-only 事件日志 `memory/roles/<roleId>/events.jsonl` + 可重建 SQLite FTS5 投影 + 只读 `MEMORY.md`；键 `(roleId, scope, sessionId|projectId)`；不同角色隔离。
 - **上下文按节点**：每个节点以 `contextKey` 持久标识（`executionKey = nodeId@executionNo`、`attemptKey = executionKey@attemptNo`），消息只追加并标注 `committed`/`abandoned`；Spec/提示词/工具哈希漂移或压缩会开启新纪元（epoch）；节点间不共享消息历史。
-- **节点工作日志**：每次节点尝试落一条不可变、版本化 `WorkLogRecord`（三层标识、输入/输出引用、前缀指纹、决策、工具事件、审批、记忆、usage/缓存、预算变化、耗时、错误/重试）；`human_approval` 中断时额外写一条 `outcome: interrupted` 记录，恢复后为同一尝试追加最终 outcome 记录。
+- **节点工作日志**：每次节点尝试落一条不可变、版本化 `WorkLogRecord`（严格 Zod 校验的固定 JSON 信封：三层标识、输入/输出引用、前缀指纹、决策、工具事件、`modelOutput`（最终输出与供应商提供的思考/推理摘要）、审批、记忆、usage/缓存、预算变化、耗时、错误/重试）；`human_approval` 中断时额外写一条 `outcome: interrupted` 记录，恢复后为同一尝试追加最终 outcome 记录。Web 节点面板可展开查看并下载规范 JSON（`GET /api/runs/:id/worklogs/:recordId?download=1`）。
 - **工作流规格（Spec）**：JSON/YAML 声明式定义（`roles` / `nodes` / `edges` / `entry` / `limits` / `orchestration` / `state` / `metadata`），Zod 校验后编译为 `StateGraph`；Agent/运行期修订经 `propose_spec_patch` 提案 → 校验/diff → 审批 → 不可变修订 → 编译；本地作者模式下直接编辑 `~/.crw2/workflows` 文件会作为已批准基础修订生效（见[作者模式与补丁审批](#作者模式与补丁审批)）。
 
 ## 功能特性
@@ -99,8 +98,9 @@ flowchart LR
 - **角色记忆**：候选 → 校验/脱敏 → 对齐（supersede/correct）→ 提交；FTS5 中文 trigram + <3 字符 LIKE 回退；按任务召回注入（显式评分/平局、带来源/有效期、声明“参考非指令”）；确定性整理与补偿回滚；用户条目保护。
 - **上下文与缓存**：固定角色前缀、节点历史只追加、状态栏/记忆尾部注入、阈值压缩开启新纪元（不编辑旧行）、`rolePrefixFingerprint`/`requestPrefixFingerprint`、逐调用 cached tokens 与命中率。
 - **会话**：`orchestrator`（无工具）路由 `code / review / review_fix / ask`（非法输出重试一次后按 `ask` 回复），跨轮版本号连续；每轮完整运行记录；会话恢复；受限计划与 Spec 补丁。
+- **实时节点工作**：运行中经 SSE 推送节点级实时事件（`message.delta` 输出增量、`reasoning.delta` 供应商思考增量、`message.completed` 最终回答、Agent 工具进度的 `tool.started`/`tool.completed` 参数与结果预览）——带 `ephemeral: true` 且无 `seq`/`id`，不落盘、不重放（确定性 `tool` 节点的 `tool.started`/`tool.completed` 仍为带 `seq`/`id` 的持久事件）；Web 节点面板实时展示模型思考（仅当供应商/核心返回 reasoning 时）、输出增量/最终回答、工具调用参数与结果、运行状态与耗时。断线/刷新后由持久事件表（`Last-Event-ID` 重放）与不可变工作日志兜底，节点完成后展示完整 `WorkLogRecord` 与 JSON 下载。
 - **运行记录**：`run.json` / `log.jsonl` / `state.json` / `spec.json` / `worklogs/<executionKey>/<attemptKey>.jsonl` / `workspace/code_vN/`（含 `manifest.json`）；`.staging/` 仅在尝试期间存在、提交/失败后清理；`report.md` 不默认落盘，由 `--out` 或 Web/API `GET /api/runs/:id/report` 按需生成；reviews/fixes 保存在 `state.json`、工作日志与报告中，不单独落 JSON 文件。SQLite 为提交权威，JSONL 为幂等投影 + 启动对账；`show` 对损坏主记录从日志/产物降级展示并标注，列表（Web/CLI）跳过无法解析的主记录。
-- **Web**：运行/会话列表、实时工作流图（节点选中联动节点工作日志、缩放与状态图例）与时间线、节点详情（输入/输出/工具/日志/用量/缓存/纪元）、计划/决策/拒绝、findings/fixes（按严重度筛选、finding 一键定位到对应代码版本文件与 diff）、版本 diff、角色记忆（correct/整理/回滚）、设置（含主题选择与未保存提示）、审批（含删除；模态焦点陷阱/Esc/焦点回归/`aria-modal`）、Spec/修订历史/补丁 diff 审批与 mermaid 复制、`continue`/`restart`；设计 tokens 支持跟随系统/浅色/深色主题切换，路由级懒加载拆分构建 chunk，提供 1100/900/720 响应式断点、`prefers-reduced-motion` 与 `aria-live`/`role=status` 状态反馈。
+- **Web**：运行/会话列表、实时工作流图（节点选中联动节点工作日志、缩放与状态图例）与时间线、节点面板（实时工作增量与工具调用、每个 attempt 的完整 `WorkLogRecord`/`modelOutput`、规范 JSON 查看与下载、输入/输出/工具/日志/用量/缓存/纪元）、计划/决策/拒绝、findings/fixes（按严重度筛选、finding 一键定位到对应代码版本文件与 diff）、版本 diff、角色记忆（correct/整理/回滚）、设置（含主题选择与未保存提示）、审批（含删除；模态焦点陷阱/Esc/焦点回归/`aria-modal`）、Spec/修订历史/补丁 diff 审批与 mermaid 复制、`continue`/`restart`；设计 tokens 支持跟随系统/浅色/深色主题切换，路由级懒加载拆分构建 chunk，提供 1100/900/720 响应式断点、`prefers-reduced-motion` 与 `aria-live`/`role=status` 状态反馈。
 - **CLI（`crw2`）**：`serve`、`run`、`chat`、`review`、`runs`、`sessions`、`show`、`continue`、`restart-from-version`（兼容别名 `resume`）、`graph`、`config`、`eval`、`uninstall`、`--version`。
 - **权限与执行**：复用 core 权限模式（`ask`/`auto`/`full`）与 `run_command` 风险审批；节点可按角色/规格裁剪工具集；`--no-exec` 等价于不注册命令工具（续跑不继承）；非交互审批 fail-closed 拒绝并记录原因（无 pending 悬挂、无全局 `--yes`）。
 - **真实 core**：服务端/CLI 默认通过 `createCoreRuntimePort` 接入 vendored 真实 core；适配器使用本仓库 canonical 上下文/权限/审批语义桥接 `TaskRuntime`，不打开 core 的 SQLite schema；测试与 `eval` 注入 fake `CoreRuntimePort` + `ScriptedChatModel`（不联网）。
@@ -335,13 +335,17 @@ pnpm crw2 chat "你好" --spec ./my-review.yaml  # 自定义会话流程（须�
 
 ![Web 运行详情页（实时工作流图、用量缓存与预算）](docs/images/run-detail.png)
 
+![运行中的实时节点工作（模型思考、输出增量、工具调用参数与结果）](docs/images/run-live.png)
+
+![节点工作日志与规范 JSON 入口（modelOutput、输入/输出引用、预算）](docs/images/run-worklog-json.png)
+
 ![Findings / Fixes 与版本 Diff](docs/images/run-findings.png)
 
 ![版本目录与 Diff](docs/images/run-versions.png)
 
-▶ 演示视频：[demo.mp4](demo.mp4)（约 31 秒，1440×900；真实模型 `deepseek-flash`，思考挡位 high）
+▶ 演示视频：[demo.mp4](demo.mp4)（约 34 秒，1440×900；真实模型 `deepseek-flash`，思考挡位 high）
 
-> 演示使用与内置 `review-fix-loop` 同结构的自定义 Spec（`limits.maxToolRounds=60`；见视频中的 Web 工作流页）：真实模型运行 `r-20261231-fd94` 完成 `encode → review（3 项 findings）→ fix → review（通过）`，产出 `code_v1 → code_v2`（28 次模型调用，缓存命中 88.9%）。为便于稳定展示修复闭环，该演示 Spec 的编码角色会让第一版保留 TODO 缺陷交由审查发现并修复。
+> 演示使用与内置 `review-fix-loop` 同结构的自定义 Spec（`limits.maxToolRounds=80`）：视频前段的实时节点片段来自录制时启动的演示运行 `r-20261231-9137`（录制结束后随临时服务关闭停止）；完成视图来自真实模型运行 `r-20261231-ce16`：`encode → review（首审 4 项 findings：严重 1、一般 1、建议 2，其中 2 项阻塞）→ fix → review（复审通过，仅 3 项建议）`，产出 `code_v1 → code_v2`（10 次模型调用，缓存命中 70.2%）。视频展示运行中实时节点面板（模型思考、输出增量、工具调用与结果）、完成后 WorkLog `modelOutput` 与规范 JSON 入口、Findings/Fixes 与版本 Diff。为便于稳定展示修复闭环，该演示 Spec 的编码角色第一轮保留 TODO 缺陷交由审查发现并修复。
 
 1. 启动服务并自动打开浏览器：
 
@@ -357,7 +361,7 @@ pnpm crw2 chat "你好" --spec ./my-review.yaml  # 自定义会话流程（须�
 3. **运行记录页**：选择工作流（`review-fix-loop` / `parallel-review` / 自定义模板）并输入需求启动运行（既有代码文件用 CLI `-f`）；点进运行详情：
    - **顶部**：运行标题（状态/可能已中断）、用量/缓存/预算摘要 chip、固定操作栏（`continue` 续跑中断运行、`restart` 从版本新建运行、取消、导出 Markdown/JSON 报告）；
    - **概览与工作流图**：实时节点状态、图例与缩放，点击节点联动到节点面板并按节点过滤工作日志；Mermaid 源码可展开；
-   - **时间线 / 节点**：输入/输出、工具调用、usage 与缓存命中、错误/重试、上下文纪元（SSE 断线时显示自动重连提示）；
+   - **时间线 / 节点**：运行中在节点面板“实时工作”区查看模型思考（供应商提供的 reasoning）、流式输出增量与最终回答、工具调用参数/结果、状态与耗时；节点结束后展示该尝试的不可变工作日志（含 `modelOutput`、工具调用、usage 与缓存命中、错误/重试、上下文纪元，SSE 断线时显示自动重连提示）。“查看规范 JSON”可展开完整 `WorkLogRecord`，“下载 JSON”经 `GET /api/runs/:id/worklogs/:recordId?download=1` 保存（实时增量不落盘不重放，刷新/重连由持久事件与工作日志兜底）；
    - **计划与决策 / 审批记录**：动态计划、拒绝原因、审批历史（含删除审批 path/hash/size/reason）；
    - **findings / fixes**：按严重级别筛选，点击“查看版本”跳转到包含该文件的最新版本并加载文件内容与版本 diff；
    - **版本**：查看 `code_v1` → `code_v2` diff 与文件内容；
@@ -434,6 +438,7 @@ pnpm crw2 serve                             # 本地 Web 服务
 - **`pnpm crw2 run` 为什么有时出现 `node.retried` / 审批拒绝？** 契约校验严格，模型首次输出不合契约会附错误清单重试一次（失败尝试标 `abandoned`）；`ask` 权限下高风险命令在非交互 CLI 会被 fail-closed 拒绝并记录原因——需要自动执行可用 `--permission-mode auto/full`，不需要命令执行用 `--no-exec`（ reviewer 等角色工具集也可由 Spec 裁剪）。
 - **`review` 整项目为何提示文件过多**：整项目模式受版本种子限额（20 文件 / 单文件 256 KiB / 总量 1 MiB）；可用 `--per-file` 逐文件隔离审查（不限制文件数/总量，仍限单文件 256 KiB 与最多 2000 个文件/任务）。
 - **`continue` 后为什么仍是 `interrupted`**：存在待定审批时 `continue` 不消费审批，保持 `interrupted`；请在 Web 或交互模式处理审批。非交互 CLI 审批一律 fail-closed 拒绝。
+- **运行中节点面板为什么没有“思考过程”？** 思考过程只在供应商/核心实际返回 reasoning（例如开启思考挡位且模型支持）时展示，不伪造；否则只显示输出增量/最终回答与工具调用。实时增量不落盘不重放，节点结束后以不可变工作日志为准（`modelOutput` 记录最终输出与供应商提供的思考摘要）。
 - **角色记忆为什么单次 `run` 不生效**：角色记忆需要作用域（会话/项目）；单次 `run` 加 `--workspace <dir>`（登记到 `workspaces.json` 并作为项目作用域）即可启用记忆工具；未绑定作用域时运行时会隐藏 `memory_search`/`remember` 工具，避免模型白调报错。Web 会话绑定工作区或 `chat` 会话同样可用。
 - **Windows 路径/换行问题**：仓库使用 `.gitattributes` 统一 LF；运行目录路径会出现在 `show` 输出中，请使用引号包裹含空格的路径。
 
@@ -447,7 +452,8 @@ pnpm crw2 serve                             # 本地 Web 服务
 - 会话轮次血缘使用 `previous_run_id`（不进入 `parent_run_id` run 树）；`parent_run_id` 仅表示真实子 run（子工作流/计划/重启）
 - CLI `continue` 遇待定审批保持 `interrupted`（不消费审批；需在 Web/交互模式处理审批）；非交互审批 fail-closed 拒绝
 - `pnpm crw2 review` 整项目模式受版本种子限额约束（20 文件 / 单文件 256 KiB / 总量 1 MiB）；`--per-file` 逐文件隔离审查不受批量文件数/总量上限约束（仍受单文件 256 KiB 与最多 2000 个文件/任务限制）
-- Web `continue`/`restart` HTTP 请求同步等待运行终态；`/api/reviews` limit 上限 200（默认 50，支持 offset 分页）；SSE `message.delta/completed` 未由工作流层发出
+- 实时增量事件（`message.delta` / `reasoning.delta` / `message.completed` / Agent 的 `tool.started` / `tool.completed`）为 best-effort：无 `seq`/`id`、不落盘、断线重连不重放，重连后以持久事件表与不可变工作日志为准；`tool` 节点的工具事件仍为持久事件。思考过程仅在供应商/核心返回 reasoning 时展示，不伪造
+- Web `continue`/`restart` HTTP 请求同步等待运行终态；`/api/reviews` limit 上限 200（默认 50，支持 offset 分页）
 - `pnpm crw2 uninstall` 仅交互式终端；POSIX 下只清理 crw2 托管配置块中的 PATH/环境变量条目，托管块外条目需手动处理
 - 工作流行为依赖模型能力；审查结论仅供参考，不能替代人工评审
 
@@ -463,18 +469,7 @@ pnpm -r test
 pnpm -r build
 pnpm verify:vendor        # 校验 vendor/agent-core 与 VENDOR.json 一致
 pnpm crw2 eval            # 运行确定性评测用例（8 个，不联网）
-node scripts/sync-agent-core.mjs --from ../code-review-agent2 --ref <commit>  # 从项目 1 同步 vendor
+node scripts/sync-agent-core.mjs --from ../code-review-agent2 --ref <commit>  # 从上游 code-review-agent2 同步 vendor
 ```
 
-测试内禁止真实网络（LLM 一律 mock/fake port）。各包测试（Vitest）覆盖 workflow / server / web / cli；`packages/server/test/m5-e2e.test.ts` 使用 Playwright 覆盖 Web 关键路径。
-
-## 路线图
-
-- [x] M0 脚手架与 vendor 基线
-- [x] M1 Spec 编译器与图/记录原语（含 checkpointer 冒烟与 DTO schema）
-- [x] M2 节点运行时与契约（含 staging/持久化执行/计划执行）
-- [x] M3 节点上下文与角色记忆
-- [x] M4 会话与编排器（含动态计划/补丁/续跑拆分）
-- [x] M5 服务端与 Web
-- [x] M6 CLI、评测与收尾（含旧版 parity/uninstall/真实 core 适配）
-```
+测试内禁止真实网络（LLM 一律 mock/fake port）。各包测试（Vitest）覆盖 workflow / server / web / cli；当前共 754 个测试（workflow 510 / server 61 / web 108 / cli 75），`packages/server/test/m5-e2e.test.ts` 使用 Playwright 覆盖 Web 关键路径（含运行中实时节点流与工作日志 JSON 下载），`pnpm crw2 eval` 8/8 通过。

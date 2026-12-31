@@ -6,19 +6,22 @@ const designPath = fileURLToPath(new URL('../../../docs/Design.md', import.meta.
 const readmePath = fileURLToPath(new URL('../../../README.md', import.meta.url));
 
 describe('documentation consistency', () => {
-  it('does not claim token-level streaming as implemented while message events are reserved', () => {
+  it('documents implemented live streaming and ephemeral event semantics', () => {
     const design = readFileSync(designPath, 'utf8');
     const readme = readFileSync(readmePath, 'utf8');
-    expect(readme).toContain('message.delta/completed');
-    expect(design).not.toContain('节点输出可按节点隔离流式展示');
-    expect(design).toContain('预留事件类型');
-    expect(design).toContain('不提供逐 token 流式输出');
+    expect(readme).toContain('reasoning.delta');
+    expect(readme).toContain('/api/runs/:id/worklogs/:recordId');
+    expect(design).toContain('ephemeral: true');
+    expect(design).toContain('reasoning.delta');
+    expect(design).toContain('/api/runs/:id/worklogs/:recordId');
+    expect(design).not.toContain('预留事件类型');
+    expect(design).not.toContain('不提供逐 token 流式输出');
   });
 
   it('describes vendor sync/verify capabilities that the scripts implement', () => {
     const design = readFileSync(designPath, 'utf8');
     expect(design).not.toContain('path-or-git-url');
-    expect(design).toContain('本地 H1 仓库路径');
+    expect(design).toContain('本地 code-review-agent2 仓库路径');
     expect(design).toContain(
       '依赖方向由 `packages/workflow/test/boundaries.test.ts` 校验',
     );
