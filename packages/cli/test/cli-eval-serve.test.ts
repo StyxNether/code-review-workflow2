@@ -1,11 +1,35 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { cleanupTemp, fakeCore, fence, invokeCli, makeWorkspace } from './helpers.js';
+import {
+  cleanupTemp,
+  fakeCore,
+  fence,
+  invokeCli,
+  makeTempDir,
+  makeWorkspace,
+} from './helpers.js';
 
 afterEach(() => {
   cleanupTemp();
 });
+
+function canCreateDirSymlink(): boolean {
+  const dir = makeTempDir();
+  try {
+    fs.mkdirSync(path.join(dir, 'target'));
+    fs.symlinkSync(
+      path.join(dir, 'target'),
+      path.join(dir, 'link'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const DIR_SYMLINK_AVAILABLE = canCreateDirSymlink();
 
 describe('CLI eval command', () => {
   it('runs the repository eval cases (no network), renders JSON/Markdown and supports --fixture/-o', async () => {
@@ -99,6 +123,132 @@ describe('CLI eval command', () => {
     expect(missing.stderr).toContain('未找到评测用例');
   });
 
+  it('rejects empty/false expectations and checks declared findings keys and negative contracts', async () => {
+    const ws = makeWorkspace();
+
+    const invalidDirs: Array<{ name: string; expect: unknown }> = [
+      { name: 'empty-expect', expect: {} },
+      {
+        name: 'false-duplicate-switch',
+        expect: {
+          status: 'completed',
+          trajectory: { noDuplicateConsecutiveModelCalls: false },
+        },
+      },
+    ];
+    for (const item of invalidDirs) {
+      const dir = path.join(ws.base, item.name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'case.json'),
+        JSON.stringify({
+          id: item.name,
+          title: '非法期望',
+          kind: 'workflow',
+          workflow: 'single-review',
+          input: { requirement: '审查' },
+          model: { steps: [{ content: fence({ findings: [], summary: '干净' }) }] },
+          expect: item.expect,
+        }),
+        'utf8',
+      );
+      const invalid = await invokeCli(['eval', '--json', '--cases-dir', dir], {
+        appHome: ws.appHome,
+        homeDir: ws.homeDir,
+        cwd: ws.cwd,
+      });
+      expect(invalid.code).toBe(2);
+      expect(invalid.stderr).toContain('校验失败');
+    }
+
+    const failingDir = path.join(ws.base, 'failing-expectations');
+    fs.mkdirSync(failingDir, { recursive: true });
+    const nonBlockingFinding = {
+      severity: '建议',
+      location: 'src/a.ts:1',
+      issue: '可以更清晰',
+      suggestion: '补充注释',
+      views: ['correctness'],
+    };
+    fs.writeFileSync(
+      path.join(failingDir, 'parallel-nonempty.json'),
+      JSON.stringify({
+        id: 'parallel-nonempty',
+        title: 'parallel-review 非空 findings 应使 findingsCount=0 失败',
+        workflow: 'parallel-review',
+        input: { requirement: '审查', maxIterations: 1, roundsMode: 'up-to' },
+        files: { 'src/a.ts': 'export const a = 1;\n' },
+        model: {
+          steps: [
+            {
+              content: fence({
+                findings: [nonBlockingFinding],
+                summary: '正确性发现建议项',
+              }),
+            },
+            {
+              content: fence({
+                findings: [nonBlockingFinding],
+                summary: '安全性发现建议项',
+              }),
+            },
+          ],
+        },
+        expect: { status: 'completed', findingsCount: 0 },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(failingDir, 'negative-contract.json'),
+      JSON.stringify({
+        id: 'negative-contract',
+        title: 'reviewResult=false 必须产生负向检查',
+        workflow: 'single-review',
+        input: { requirement: '审查' },
+        files: { 'src/a.ts': 'export const a = 1;\n' },
+        model: {
+          steps: [
+            {
+              content: fence({
+                findings: [nonBlockingFinding],
+                summary: '发现建议项',
+              }),
+            },
+          ],
+        },
+        expect: { status: 'completed', contracts: { reviewResult: false } },
+      }),
+      'utf8',
+    );
+    const failed = await invokeCli(['eval', '--json', '--cases-dir', failingDir], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(failed.code).toBe(1);
+    const report = JSON.parse(failed.stdout) as {
+      failed: number;
+      cases: Array<{
+        id: string;
+        status: string;
+        checks: Array<{ name: string; passed: boolean; detail: string }>;
+      }>;
+    };
+    expect(report.failed).toBe(2);
+    const parallel = report.cases.find((item) => item.id === 'parallel-nonempty');
+    expect(parallel?.status).toBe('fail');
+    const findingsCheck = parallel?.checks.find((check) => check.name === 'findingsCount');
+    expect(findingsCheck?.passed).toBe(false);
+    expect(findingsCheck?.detail).toMatch(/实际 [12]/);
+    const negative = report.cases.find((item) => item.id === 'negative-contract');
+    expect(negative?.status).toBe('fail');
+    const contractCheck = negative?.checks.find(
+      (check) => check.name === 'contracts.reviewResult',
+    );
+    expect(contractCheck?.passed).toBe(false);
+    expect(contractCheck?.detail).toContain('契约有效');
+  });
+
   it('rejects --fixture file paths outside cwd and the cases directory', async () => {
     const ws = makeWorkspace();
     const outside = path.join(ws.base, 'outside.json');
@@ -110,6 +260,152 @@ describe('CLI eval command', () => {
     });
     expect(result.code).toBe(2);
     expect(result.stderr).toContain('必须位于当前目录或用例目录内');
+  });
+
+  it.skipIf(!DIR_SYMLINK_AVAILABLE)(
+    'rejects --fixture and case spec paths that escape allowed roots via symlinks',
+    async () => {
+      const ws = makeWorkspace();
+      const outsideCases = path.join(ws.base, 'outside-cases');
+      fs.mkdirSync(outsideCases, { recursive: true });
+      fs.writeFileSync(
+        path.join(outsideCases, 'case.json'),
+        JSON.stringify({ id: 'outside-case' }),
+        'utf8',
+      );
+      const fixtureLink = path.join(ws.cwd, 'linked-cases');
+      fs.symlinkSync(outsideCases, fixtureLink, process.platform === 'win32' ? 'junction' : 'dir');
+      const fixtureResult = await invokeCli(
+        ['eval', '--fixture', 'linked-cases/case.json'],
+        { appHome: ws.appHome, homeDir: ws.homeDir, cwd: ws.cwd },
+      );
+      expect(fixtureResult.code).toBe(2);
+      expect(fixtureResult.stderr).toContain('必须位于当前目录或用例目录内');
+
+      const casesDir = path.join(ws.base, 'symlink-cases');
+      fs.mkdirSync(casesDir, { recursive: true });
+      const outsideSpecs = path.join(ws.base, 'outside-specs');
+      fs.mkdirSync(outsideSpecs, { recursive: true });
+      fs.writeFileSync(path.join(outsideSpecs, 'spec.json'), '{}', 'utf8');
+      fs.symlinkSync(
+        outsideSpecs,
+        path.join(casesDir, 'linked-spec'),
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
+      fs.writeFileSync(
+        path.join(casesDir, 'case.json'),
+        JSON.stringify({
+          id: 'symlink-spec',
+          title: '符号链接逃逸',
+          kind: 'workflow',
+          spec: 'linked-spec/spec.json',
+          input: {},
+          model: { steps: [{ content: fence({ findings: [], summary: 'x' }) }] },
+          expect: { status: 'completed' },
+        }),
+        'utf8',
+      );
+      const specResult = await invokeCli(['eval', '--json', '--cases-dir', casesDir], {
+        appHome: ws.appHome,
+        homeDir: ws.homeDir,
+        cwd: ws.cwd,
+      });
+      expect(specResult.code).toBe(2);
+      expect(specResult.stderr).toContain('Spec 文件路径');
+    },
+  );
+
+  it('exits 2 when a case spec file is missing or invalid', async () => {
+    const ws = makeWorkspace();
+    const casesDir = path.join(ws.base, 'spec-cases');
+    fs.mkdirSync(casesDir, { recursive: true });
+    const writeCase = (spec: string): void => {
+      fs.writeFileSync(
+        path.join(casesDir, 'case.json'),
+        JSON.stringify({
+          id: 'spec-error',
+          title: 'Spec 错误',
+          kind: 'workflow',
+          spec,
+          input: {},
+          model: { steps: [{ content: fence({ findings: [], summary: 'x' }) }] },
+          expect: { status: 'completed' },
+        }),
+        'utf8',
+      );
+    };
+    const specsDir = path.join(casesDir, 'specs');
+    fs.mkdirSync(specsDir, { recursive: true });
+    writeCase('./specs/missing-spec.json');
+    const missing = await invokeCli(['eval', '--json', '--cases-dir', casesDir], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(missing.code).toBe(2);
+    expect(missing.stderr).toContain('Spec');
+
+    fs.writeFileSync(path.join(specsDir, 'broken.json'), '{ not valid json', 'utf8');
+    writeCase('./specs/broken.json');
+    const invalid = await invokeCli(['eval', '--json', '--cases-dir', casesDir], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(invalid.code).toBe(2);
+    expect(invalid.stderr).toContain('Spec 文件无效');
+  });
+
+  it('exposes cachedUnknownCases and fails exact cachedTokens assertions on partial sums', async () => {
+    const ws = makeWorkspace();
+    const casesDir = path.join(ws.base, 'cached-cases');
+    fs.mkdirSync(casesDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(casesDir, 'partial-cache.json'),
+      JSON.stringify({
+        id: 'partial-cache',
+        title: '部分缓存元数据',
+        kind: 'workflow',
+        workflow: 'parallel-review',
+        input: { requirement: '审查', maxIterations: 1, roundsMode: 'up-to' },
+        files: { 'src/a.ts': 'export const a = 1;\n' },
+        model: {
+          steps: [
+            {
+              content: fence({ findings: [], summary: '正确性通过' }),
+              usage: { inputTokens: 5, outputTokens: 1, cachedTokens: 2 },
+            },
+            {
+              content: fence({ findings: [], summary: '安全性通过' }),
+              usage: { inputTokens: 5, outputTokens: 1 },
+            },
+          ],
+        },
+        expect: { status: 'completed', usage: { calls: 2, cachedTokens: 2 } },
+      }),
+      'utf8',
+    );
+    const result = await invokeCli(['eval', '--json', '--cases-dir', casesDir], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(result.code).toBe(1);
+    const report = JSON.parse(result.stdout) as {
+      totals: { cachedTokens?: number; cachedUnknownCases?: number };
+      cases: Array<{
+        status: string;
+        checks: Array<{ name: string; passed: boolean; detail: string }>;
+      }>;
+    };
+    expect(report.totals.cachedTokens).toBe(2);
+    expect(report.totals.cachedUnknownCases).toBe(1);
+    expect(report.cases[0]?.status).toBe('fail');
+    const check = report.cases[0]?.checks.find((item) => item.name === 'usage.cachedTokens');
+    expect(check?.passed).toBe(false);
+    expect(check?.detail).toContain('缺少 cachedTokens 元数据');
+    const callsCheck = report.cases[0]?.checks.find((item) => item.name === 'usage.calls');
+    expect(callsCheck?.passed).toBe(true);
   });
 
   it('exits 1 for failing assertions and 2 for invalid/duplicate cases', async () => {

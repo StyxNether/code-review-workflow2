@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createServerContext } from '@crw2/server';
 import { getBuiltinTemplate, type CoreRuntimePort } from '@crw2/workflow';
 import { cleanupTemp, fakeCore, invokeCli, makeWorkspace } from './helpers.js';
 
@@ -190,6 +191,76 @@ describe('CLI config command', () => {
     expect(invalid.stderr).toContain('settings.json 无效');
   });
 
+  it('fails closed with exit 2 when probe returns an unrecognized shape', async () => {
+    const ws = makeWorkspace();
+    const okCore = fakeCore(ws.appHome, []).core;
+    for (const payload of [undefined, {}, 'ok', null]) {
+      const unknownCore: CoreRuntimePort = {
+        ...okCore,
+        llm: {
+          ...okCore.llm,
+          probe: async () => payload,
+        },
+      };
+      const result = await invokeCli(['config', 'test', '--json'], {
+        appHome: ws.appHome,
+        homeDir: ws.homeDir,
+        cwd: ws.cwd,
+        core: unknownCore,
+      });
+      expect(result.code).toBe(2);
+      const parsed = JSON.parse(result.stdout) as { ok: boolean; message: string };
+      expect(parsed.ok).toBe(false);
+      expect(parsed.message).toContain('无法识别的自检结果');
+    }
+
+    const textCore: CoreRuntimePort = {
+      ...okCore,
+      llm: {
+        ...okCore.llm,
+        probe: async () => ({}),
+      },
+    };
+    const text = await invokeCli(['config', 'test'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: textCore,
+    });
+    expect(text.code).toBe(2);
+    expect(text.stderr).toContain('配置自检失败');
+    expect(text.stderr).toContain('无法识别的自检结果');
+  });
+
+  it('documents the config show subcommand in top-level and config help', async () => {
+    const ws = makeWorkspace();
+    const top = await invokeCli(['--help'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(top.code).toBe(0);
+    expect(top.stdout).toContain('config [show|test|set|import]');
+    const configHelp = await invokeCli(['config', '--help'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(configHelp.code).toBe(0);
+    expect(configHelp.stdout).toContain('show');
+    expect(configHelp.stdout).toContain('显示当前设置快照');
+    expect(configHelp.stdout).toContain('--memory-enabled');
+    expect(configHelp.stdout).toContain('--compaction-threshold');
+    expect(configHelp.stdout).toContain('--command-timeout-ms');
+    const showHelp = await invokeCli(['config', 'show', '--help'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(showHelp.code).toBe(0);
+    expect(showHelp.stdout).toContain('显示当前设置快照');
+  });
+
   it('imports legacy ~/.crw models/settings idempotently with conflicts and without leaking secrets', async () => {
     const ws = makeWorkspace();
     const legacy = path.join(ws.base, 'legacy-crw');
@@ -322,5 +393,105 @@ describe('CLI graph command', () => {
     });
     expect(missing.code).toBe(2);
     expect(missing.stderr).toContain('工作流不存在');
+  });
+
+  it('resolves graph read-only without creating app home, migrating DB or reconciling runs', async () => {
+    const ws = makeWorkspace();
+    const fresh = await invokeCli(['graph'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(fresh.code).toBe(0);
+    expect(fresh.stdout).toContain('flowchart TD');
+    expect(fs.existsSync(ws.appHome)).toBe(false);
+
+    // Seed an app home with an orphan worklog projection and an empty DB file:
+    // a full server context would migrate the DB and quarantine/clean these.
+    const runsDir = path.join(ws.appHome, 'runs');
+    const orphanWorklog = path.join(
+      runsDir,
+      'r-20260101-abcd',
+      'worklogs',
+      'review@1',
+      'review@1@1.jsonl',
+    );
+    fs.mkdirSync(path.dirname(orphanWorklog), { recursive: true });
+    fs.writeFileSync(orphanWorklog, '{"recordId":"wl_1"}\n', 'utf8');
+    const dbPath = path.join(ws.appHome, 'db.sqlite');
+    fs.writeFileSync(dbPath, '', 'utf8');
+
+    const seeded = await invokeCli(['graph', '--spec', 'single-review'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(seeded.code).toBe(0);
+    expect(seeded.stdout).toContain('flowchart TD');
+    expect(fs.readFileSync(orphanWorklog, 'utf8')).toBe('{"recordId":"wl_1"}\n');
+    expect(fs.existsSync(path.join(runsDir, '.reconcile-quarantine'))).toBe(false);
+    expect(fs.readFileSync(dbPath, 'utf8')).toBe('');
+    expect(fs.existsSync(path.join(ws.appHome, 'workflow-author-state.json'))).toBe(false);
+  });
+
+  it('exports mermaid for custom workflow ids using the approved Spec revision', async () => {
+    const ws = makeWorkspace();
+    const workflowsDir = path.join(ws.appHome, 'workflows');
+    fs.mkdirSync(workflowsDir, { recursive: true });
+    const templateSpec = {
+      specVersion: 1,
+      id: 'patch-graph',
+      name: '图修订模板',
+      roles: [],
+      state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+      nodes: [
+        { id: 'oldnode', type: 'agent', role: 'reviewer', task: '执行', outputs: ['out'] },
+      ],
+      edges: [],
+      entry: 'oldnode',
+      limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 5, maxTotalTokens: 10_000 },
+    };
+    fs.writeFileSync(
+      path.join(workflowsDir, 'patch-graph.json'),
+      JSON.stringify(templateSpec, null, 2),
+      'utf8',
+    );
+    const seed = await createServerContext({
+      appHome: ws.appHome,
+      logger: { info: () => undefined, error: () => undefined },
+      interactionMode: 'interactive',
+      core: fakeCore(ws.appHome, []).core,
+    });
+    try {
+      seed.refreshWorkflows();
+      const base = seed.specPatches.latestApproved('patch-graph');
+      expect(base).toBeDefined();
+      const proposed = await seed.specPatches.propose({
+        workflowId: 'patch-graph',
+        baseRevisionId: base!.id,
+        patch: [
+          { op: 'replace', path: '/nodes/0/id', value: 'newnode' },
+          { op: 'replace', path: '/entry', value: 'newnode' },
+        ],
+        rationale: '图谱使用已批准修订',
+      });
+      expect(proposed.status).toBe('proposed');
+      const decided = seed.specPatches.decide(proposed.revisionId, {
+        decision: 'approve',
+        actor: 'user',
+      });
+      expect(decided.status).toBe('approved');
+    } finally {
+      await seed.close();
+    }
+
+    const graph = await invokeCli(['graph', '--workflow', 'patch-graph'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(graph.code).toBe(0);
+    expect(graph.stdout).toContain('newnode');
+    expect(graph.stdout).not.toContain('oldnode');
   });
 });

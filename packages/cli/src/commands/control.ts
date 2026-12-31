@@ -11,7 +11,12 @@ import {
   resolveModelRefOption,
   sanitizeCliText,
 } from './shared.js';
-import { blockingCountFromState, printRunSummary, startEventPrinter } from './run-common.js';
+import {
+  blockingCountFromState,
+  printRunSummary,
+  startDeferredEventPrinter,
+  startEventPrinter,
+} from './run-common.js';
 
 export const CONTINUE_HELP = `用法：crw2 continue <runId> [选项]
 
@@ -19,7 +24,7 @@ export const CONTINUE_HELP = `用法：crw2 continue <runId> [选项]
 待定审批保持 pending 不消费）。
 
 选项：
-      --no-stream   关闭增量事件输出
+      --no-stream   关闭增量事件输出（默认仅输出本 run 自身事件，不含子 run）
   -h, --help        显示本帮助
 
 退出码：0 完成且无阻塞；1 完成但达限仍有阻塞；2 运行/参数错误。`;
@@ -41,7 +46,9 @@ export const RESTART_HELP = `用法：crw2 restart-from-version <runId> [选项]
       --revision <id>             使用指定 approved Spec 修订
       --latest-revision           使用最新 approved Spec 修订
       --model <m> / --provider <p> / --thinking <level>
-      --no-stream                 关闭增量事件输出
+      --permission-mode <ask|auto|full>  权限模式（覆盖继承值）
+      --no-stream                 关闭增量事件输出（默认仅输出重启产生的新 run
+                                  自身事件，不含子 run 与父 run 事件）
   -h, --help                      显示本帮助
 
 退出码：0 完成且无阻塞；1 完成但达限仍有阻塞；2 运行/参数错误。`;
@@ -156,10 +163,18 @@ export async function runRestartCommand(
   };
   return withServerContext(runtime, async (ctx) => {
     const streaming = !flagSet(parsed, 'no-stream');
-    const unsubscribe = streaming ? startEventPrinter(runtime, io) : () => undefined;
+    const printer = streaming ? startDeferredEventPrinter(runtime, io) : undefined;
     try {
-      const result = await ctx.restartRun(runId, request);
-      unsubscribe();
+      // restartRun creates the new runId internally and emits run.started
+      // synchronously; capture it from the active-run set before awaiting so
+      // streaming only prints the new run's own events (no child/parent runs).
+      const activeBefore = new Set(ctx.activeRunIds());
+      const restartPromise = ctx.restartRun(runId, request);
+      const startedRunId = ctx.activeRunIds().find((id) => !activeBefore.has(id));
+      if (startedRunId !== undefined) printer?.selectRunId(startedRunId);
+      const result = await restartPromise;
+      if (startedRunId === undefined) printer?.selectRunId(result.newRunId);
+      printer?.unsubscribe();
       printRunSummary(io, runtime, {
         runId: result.newRunId,
         status: result.run.status,
@@ -179,7 +194,7 @@ export async function runRestartCommand(
         blockingCount: blockingCountFromState(result.run.state),
       });
     } catch (error) {
-      unsubscribe();
+      printer?.unsubscribe();
       if (error instanceof Error) {
         throw new CliError(sanitizeCliText(formatErrorMessage(error), runtime), 2);
       }

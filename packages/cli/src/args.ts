@@ -68,23 +68,40 @@ export function parseArgs(argv: readonly string[], specs: readonly FlagSpec[]): 
       }
       continue;
     }
-    if (token.startsWith('-') && token.length === 2 && token !== '-') {
-      const key = token.slice(1);
+    if (token.startsWith('-') && token !== '-') {
+      // Short options: `-x`, `-x value` or (for value flags) `-x=value`.
+      // Any other `-token` is an unknown option rather than a positional so
+      // typos like `-f=notes.txt` or `-abc` fail loudly instead of becoming
+      // requirement text.
+      const body = token.slice(1);
+      const eq = body.indexOf('=');
+      const key = eq >= 0 ? body.slice(0, eq) : body;
+      const inlineValue = eq >= 0 ? body.slice(eq + 1) : undefined;
+      if (key.length !== 1) {
+        throw new CliUsageError(`未知选项：${token}`);
+      }
       const spec = byAlias.get(key);
       if (spec === undefined) {
         throw new CliUsageError(`未知选项：-${key}`);
       }
       if (spec.takesValue === true) {
-        const next = argv[index + 1];
-        if (next === undefined) {
-          throw new CliUsageError(`选项 -${key} 需要一个值`);
+        let value = inlineValue;
+        if (value === undefined) {
+          const next = argv[index + 1];
+          if (next === undefined) {
+            throw new CliUsageError(`选项 -${key} 需要一个值`);
+          }
+          value = next;
+          index += 1;
         }
-        if (next.length === 0) {
+        if (value.length === 0) {
           throw new CliUsageError(`选项 -${key} 不能为空`);
         }
-        flags.set(spec.name, next);
-        index += 1;
+        flags.set(spec.name, value);
       } else {
+        if (inlineValue !== undefined) {
+          throw new CliUsageError(`选项 -${key} 不接受值`);
+        }
         flags.set(spec.name, true);
       }
       continue;

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ScriptedModelEntry } from '@crw2/workflow';
+import { CLI_MAX_SEED_FILE_BYTES } from '../src/commands/shared.js';
 import {
   cleanupTemp,
   fakeCore,
@@ -453,5 +454,67 @@ describe('CLI review command', () => {
       cwd: ws.cwd,
     });
     expect(badThinking.code).toBe(2);
+  });
+
+  it('rejects oversized stdin before running', async () => {
+    const ws = makeWorkspace();
+    const huge = 'x'.repeat(CLI_MAX_SEED_FILE_BYTES + 1);
+    const result = await invokeCli(['review', '-'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      io: { stdinText: huge },
+      core: fakeCore(ws.appHome, []).core,
+    });
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('标准输入过大');
+    expect(fs.existsSync(path.join(ws.appHome, 'runs'))).toBe(false);
+  });
+
+  it('records the real runId when a run fails after startRun succeeds', async () => {
+    const ws = makeWorkspace();
+    // Invalid UTF-8 passes CLI seed collection but fails workflow seed
+    // validation, rejecting the run promise after startRun returned its id.
+    const bad = path.join(ws.cwd, 'bad-utf8.txt');
+    fs.writeFileSync(bad, Buffer.from([0xff, 0xfe, 0xfd]));
+    const result = await invokeCli(['review', 'bad-utf8.txt', '--json'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, []).core,
+    });
+    expect(result.code).toBe(2);
+    const report = JSON.parse(result.stdout) as {
+      status: string;
+      runs: Array<{ runId: string; status: string; error?: string }>;
+    };
+    expect(report.status).toBe('failed');
+    expect(report.runs[0]?.runId).toMatch(/^r-\d{8}-[a-f0-9]{4}$/);
+    expect(report.runs[0]?.runId).not.toBe('(failed)');
+    expect(report.runs[0]?.error).toBeDefined();
+    expect(result.stderr).toContain('错误：');
+  });
+
+  it('sanitizes report text once without leaking secrets', async () => {
+    const ws = makeWorkspace();
+    const file = path.join(ws.cwd, 'a.js');
+    fs.writeFileSync(file, 'const a = 1;\n', 'utf8');
+    const result = await invokeCli(['review', 'a.js', '--json'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, [
+        {
+          content: fence({
+            findings: [],
+            summary: '摘要包含 sk-review-secret-12345 标记',
+          }),
+        },
+      ]).core,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('sk-***');
+    expect(result.stdout).not.toContain('sk-review-secret-12345');
+    expect(result.stderr).not.toContain('sk-review-secret-12345');
   });
 });

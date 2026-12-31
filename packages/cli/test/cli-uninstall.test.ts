@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createOsUserEnv } from '../src/io.js';
 import { cleanupTemp, invokeCli, makeWorkspace } from './helpers.js';
 
 afterEach(() => {
@@ -30,7 +31,7 @@ function makeUninstallFixture() {
     }),
     'utf8',
   );
-  const shimDir = path.join(ws.base, 'shims');
+  const shimDir = path.join(ws.base, 'sk-should-not-print');
   fs.mkdirSync(shimDir, { recursive: true });
   const shimFile = path.join(shimDir, process.platform === 'win32' ? 'crw2.cmd' : 'crw2');
   fs.writeFileSync(
@@ -76,7 +77,36 @@ describe('CLI uninstall command', () => {
     // Workspace and unrelated PATH entries are untouched.
     expect(fs.existsSync(path.join(fx.workspaceDir, 'keep.txt'))).toBe(true);
     expect(result.stdout).toContain('未触碰：工作区/仓库目录、源码文件、未登记的环境变量');
+    // The fixture shim path contains the fake key, so masking is actually exercised.
+    expect(fx.shimDir).toContain('sk-should-not-print');
+    expect(result.stdout).toContain('sk-***');
     expect(result.stdout).not.toContain('sk-should-not-print');
+    expect(result.stderr).not.toContain('sk-should-not-print');
+  });
+
+  it('masks sk-* secrets in failure messages written to stdout/stderr', async () => {
+    const fx = makeUninstallFixture();
+    const result = await invokeCli(['uninstall'], {
+      appHome: fx.appHome,
+      homeDir: fx.homeDir,
+      cwd: fx.cwd,
+      envExtra: { PATH: fx.shimDir },
+      io: {
+        platform: process.platform,
+        pathEntries: [fx.shimDir],
+        readLineAnswers: ['y', 'y', 'y', 'y'],
+        userEnv: {
+          readPathEntries: () => [fx.shimDir],
+          removePathEntries: () => undefined,
+          removeEnvVar: () => {
+            throw new Error('registry write failed for key sk-should-not-print');
+          },
+        },
+      },
+    });
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('清除环境变量 CRW2_DEMO_KEY 失败');
+    expect(result.stderr).toContain('sk-***');
     expect(result.stderr).not.toContain('sk-should-not-print');
   });
 
@@ -233,6 +263,116 @@ describe('CLI uninstall command', () => {
     expect(result.code).toBe(2);
     expect(result.stderr).toContain('workspaces.json');
     expect(fs.existsSync(path.join(ws.appHome, 'keep.txt'))).toBe(true);
+  });
+
+  it('refuses a data directory nested inside the current working directory', async () => {
+    const ws = makeWorkspace();
+    const appHome = path.join(ws.cwd, '.crw2');
+    fs.mkdirSync(appHome, { recursive: true });
+    fs.writeFileSync(path.join(appHome, 'keep.txt'), 'keep', 'utf8');
+    const result = await invokeCli(['uninstall'], {
+      appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      io: { readLineAnswers: ['y', 'y', 'y', 'y'] },
+    });
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('当前工作目录');
+    expect(fs.existsSync(path.join(appHome, 'keep.txt'))).toBe(true);
+  });
+
+  it('does not treat an unrelated script named crw2 as a managed shim', async () => {
+    const fx = makeUninstallFixture();
+    const userBin = path.join(fx.base, 'user-bin');
+    fs.mkdirSync(userBin, { recursive: true });
+    const userScript = path.join(userBin, process.platform === 'win32' ? 'crw2.cmd' : 'crw2');
+    fs.writeFileSync(
+      userScript,
+      process.platform === 'win32' ? '@echo off\r\necho user tool\r\n' : '#!/bin/sh\necho user tool\n',
+      'utf8',
+    );
+    const result = await invokeCli(['uninstall'], {
+      appHome: fx.appHome,
+      homeDir: fx.homeDir,
+      cwd: fx.cwd,
+      envExtra: { PATH: userBin },
+      io: {
+        platform: process.platform,
+        pathEntries: [userBin],
+        readLineAnswers: ['y', 'y'],
+      },
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('未检测到');
+    expect(fs.existsSync(userScript)).toBe(true);
+    expect(result.state.removedPathEntries).toEqual([]);
+  });
+
+  it('removes every managed profile block atomically and preserves CRLF line endings', () => {
+    const ws = makeWorkspace();
+    const bashrc = path.join(ws.homeDir, '.bashrc');
+    const original = [
+      '# user setup',
+      '# >>> crw2 managed env >>>',
+      "export CRW2_A='one'",
+      "export CRW2_B='two'",
+      '# <<< crw2 managed env <<<',
+      'middle line',
+      '# >>> crw2 managed env >>>',
+      "export CRW2_A='three'",
+      '# <<< crw2 managed env <<<',
+      'tail line',
+      '',
+    ].join('\r\n');
+    fs.writeFileSync(bashrc, original, 'utf8');
+    const zshrc = path.join(ws.homeDir, '.zshrc');
+    const pathEntry = '/opt/crw2/bin';
+    fs.writeFileSync(
+      zshrc,
+      [
+        '# zsh',
+        '# >>> crw2 managed path >>>',
+        `export PATH='${pathEntry}:$PATH'`,
+        "export PATH='/other/bin:$PATH'",
+        '# <<< crw2 managed path <<<',
+        'keep',
+        '# >>> crw2 managed path >>>',
+        `export PATH='${pathEntry}:$PATH'`,
+        '# <<< crw2 managed path <<<',
+        'end',
+        '',
+      ].join('\r\n'),
+      'utf8',
+    );
+    const renameSpy = vi.spyOn(fs, 'renameSync');
+    try {
+      const userEnv = createOsUserEnv({}, ws.homeDir, 'linux');
+      expect(userEnv.removeEnvVar('CRW2_A')).toBe(true);
+      const afterBash = fs.readFileSync(bashrc, 'utf8');
+      expect(afterBash).toContain("\r\n");
+      expect(afterBash.replace(/\r\n/g, '')).not.toContain('\n');
+      expect(afterBash).not.toContain('CRW2_A');
+      expect(afterBash).toContain("export CRW2_B='two'");
+      expect(afterBash).toContain('middle line');
+      expect(afterBash).toContain('tail line');
+      expect(afterBash.match(/crw2 managed env/g)).toHaveLength(2);
+
+      expect(() => userEnv.removePathEntries([pathEntry])).not.toThrow();
+      const afterZsh = fs.readFileSync(zshrc, 'utf8');
+      expect(afterZsh).toContain("\r\n");
+      expect(afterZsh.replace(/\r\n/g, '')).not.toContain('\n');
+      expect(afterZsh).not.toContain(pathEntry);
+      expect(afterZsh).toContain("export PATH='/other/bin:$PATH'");
+      expect(afterZsh).toContain('keep');
+      expect(afterZsh).toContain('end');
+      expect(afterZsh.match(/crw2 managed path/g)).toHaveLength(2);
+      expect(renameSpy).toHaveBeenCalled();
+      expect(
+        fs.readdirSync(ws.homeDir).filter((name) => name.includes('.crw2-tmp-')),
+      ).toEqual([]);
+    } finally {
+      renameSpy.mockRestore();
+    }
   });
 
   it('refuses data directories overlapping any registered workspace in either direction', async () => {

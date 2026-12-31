@@ -6,6 +6,7 @@ import { CliError, CliUsageError, formatErrorMessage } from '../errors.js';
 import type { CliRuntime } from '../runtime.js';
 import { withServerContext } from '../runtime.js';
 import {
+  CLI_MAX_SEED_FILE_BYTES,
   applySpecOverrides,
   buildSeedFileVersion,
   collectSeedFiles,
@@ -226,8 +227,14 @@ export async function runReview(argv: readonly string[], runtime: CliRuntime): P
   let tasks: ReviewTaskInput[];
   let mode: ReviewReport['mode'];
   if (usesStdin) {
-    const stdinText = await io.readStdin();
+    const stdinText = await io.readStdin(CLI_MAX_SEED_FILE_BYTES);
     const content = Buffer.from(stdinText, 'utf8');
+    if (content.length > CLI_MAX_SEED_FILE_BYTES) {
+      throw new CliError(
+        `标准输入过大（${content.length} 字节，上限 ${CLI_MAX_SEED_FILE_BYTES} 字节）`,
+        2,
+      );
+    }
     tasks = [
       {
         displayName: '<stdin>',
@@ -335,6 +342,7 @@ export async function runReview(argv: readonly string[], runtime: CliRuntime): P
           ...files.map((file) => `- ${file.path}`),
         ].join('\n');
       }
+      let runId: string | undefined;
       try {
         const started = await ctx.startRun({
           spec,
@@ -349,45 +357,34 @@ export async function runReview(argv: readonly string[], runtime: CliRuntime): P
           ...(modelRef !== undefined ? { modelRef } : {}),
           ...(noExec ? { disableExec: true } : {}),
         });
+        runId = started.runId;
         const result = await started.promise;
-        const outcome = sanitizeCliValue(toOutcome(started.runId, result), runtime);
-        runs.push(
-          sanitizeCliValue(
-            {
-              ...outcome,
-              ...(mode === 'per-file' ? { file: task.displayName } : {}),
-            },
-            runtime,
-          ),
-        );
+        runs.push({
+          ...toOutcome(runId, result),
+          ...(mode === 'per-file' ? { file: task.displayName } : {}),
+        });
       } catch (error) {
-        runs.push(
-          sanitizeCliValue(
-            {
-              runId: '(failed)',
-              status: 'failed',
-              summary: '',
-              findings: [],
-              severeCount: 0,
-              error: formatErrorMessage(error),
-              ...(mode === 'per-file' ? { file: task.displayName } : {}),
-            },
-            runtime,
-          ),
-        );
+        runs.push({
+          runId: runId ?? '(failed)',
+          status: 'failed',
+          summary: '',
+          findings: [],
+          severeCount: 0,
+          error: formatErrorMessage(error),
+          ...(mode === 'per-file' ? { file: task.displayName } : {}),
+        });
       }
     }
     const allFindings = runs.flatMap((run) => run.findings);
     const severeCount = allFindings.filter((finding) => finding.severity === '严重').length;
     const status: ReviewReport['status'] =
       runs.length > 0 && runs.every((run) => run.status === 'completed') ? 'completed' : 'failed';
-    const report: ReviewReport = {
-      mode,
-      status,
-      severeCount,
-      findings: allFindings,
-      runs,
-    };
+    // Sanitize the assembled report exactly once (previously outcomes were
+    // sanitized once in the loop and then again when pushed).
+    const report: ReviewReport = sanitizeCliValue(
+      { mode, status, severeCount, findings: allFindings, runs },
+      runtime,
+    );
     const rendered = jsonMode ? renderJsonReport(report) : renderMarkdownReport(report);
     if (outPath !== undefined) {
       const absolute = path.resolve(io.cwd, outPath);
@@ -406,9 +403,9 @@ export async function runReview(argv: readonly string[], runtime: CliRuntime): P
     } else {
       io.writeOut(rendered);
     }
-    const failedRun = runs.find((run) => run.status !== 'completed');
+    const failedRun = report.runs.find((run) => run.status !== 'completed');
     if (failedRun?.error !== undefined) {
-      io.writeErr(`错误：${sanitizeCliText(failedRun.error, runtime)}\n`);
+      io.writeErr(`错误：${failedRun.error}\n`);
     }
     return resolveReviewExitCode({ status, severeCount, jsonMode });
   });

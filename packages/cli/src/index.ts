@@ -42,7 +42,7 @@ export const CLI_HELP = `crw2 — code-review-workflow2 多 Agent 审查工作�
   continue <runId>          续跑被中断/崩溃的同一 run
   restart-from-version <runId>  从旧版本新建 run（兼容别名 resume）
   graph                     导出 mermaid 图
-  config [test|set|import]  配置/自检/设置/旧 ~/.crw 配置导入
+  config [show|test|set|import]  配置快照/自检/设置/旧 ~/.crw 配置导入
   eval                      运行确定性评测并生成报告
   uninstall                 分级确认卸载（数据目录护栏；永不触碰工作区）
   --version                 显示版本

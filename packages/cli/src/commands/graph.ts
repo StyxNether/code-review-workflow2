@@ -4,7 +4,7 @@ import { exportWorkflowMermaid } from '@crw2/workflow';
 import { flagSet, optionValue, parseArgs, type FlagSpec } from '../args.js';
 import { CliError, CliUsageError, formatErrorMessage } from '../errors.js';
 import type { CliRuntime } from '../runtime.js';
-import { resolveWorkflowChoice, sanitizeCliText } from './shared.js';
+import { resolveWorkflowChoiceReadOnly, sanitizeCliText } from './shared.js';
 
 export const GRAPH_HELP = `用法：crw2 graph [选项]
 
@@ -44,7 +44,12 @@ export async function runGraphCommand(
     throw new CliUsageError('--spec 与 --workflow 不能同时使用');
   }
   try {
-    const resolved = resolveWorkflowChoice(runtime, specArg ?? workflowArg ?? 'review-fix-loop');
+    // Resolve read-only so `graph` never migrates, reconciles or rewrites data;
+    // custom workflow ids still use the same approved Spec revision as `run`.
+    const resolved = resolveWorkflowChoiceReadOnly(
+      runtime,
+      specArg ?? workflowArg ?? 'review-fix-loop',
+    );
     const mermaid = resolved.spec.id === undefined ? '' : renderMermaid(resolved);
     const outPath = optionValue(parsed, 'out');
     if (outPath !== undefined) {

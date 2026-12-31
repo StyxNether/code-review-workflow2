@@ -2,6 +2,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { CliError } from './errors.js';
 
 /** Persistent user-environment operations used by `crw2 uninstall`. */
 export interface UserEnvAdapter {
@@ -13,7 +14,8 @@ export interface UserEnvAdapter {
 export interface CliIo {
   writeOut(text: string): void;
   writeErr(text: string): void;
-  readStdin(): Promise<string>;
+  /** Reads stdin; when `maxBytes` is set, fails closed once the limit is exceeded. */
+  readStdin(maxBytes?: number): Promise<string>;
   /** Reads one interactive answer; returns null on EOF. */
   readLine(prompt: string): Promise<string | null>;
   readonly interactive: boolean;
@@ -29,7 +31,7 @@ export interface CliIo {
 export interface CliIoOverrides {
   writeOut?: (text: string) => void;
   writeErr?: (text: string) => void;
-  readStdin?: () => Promise<string>;
+  readStdin?: (maxBytes?: number) => Promise<string>;
   readLine?: (prompt: string) => Promise<string | null>;
   interactive?: boolean;
   env?: Record<string, string | undefined>;
@@ -56,18 +58,66 @@ function filterManagedBlock(
   endMarker: string,
   shouldRemoveLine: (line: string) => boolean,
 ): { readonly lines: string[]; readonly changed: boolean } {
-  const start = lines.findIndex((line) => line.trim() === beginMarker);
-  if (start < 0) return { lines: [...lines], changed: false };
-  const end = lines.findIndex((line, index) => index > start && line.trim() === endMarker);
-  if (end < 0) return { lines: [...lines], changed: false };
-  const inner = lines.slice(start + 1, end);
-  const keptInner = inner.filter((line) => !shouldRemoveLine(line));
-  if (keptInner.length === inner.length) return { lines: [...lines], changed: false };
-  const next =
-    keptInner.length === 0
-      ? [...lines.slice(0, start), ...lines.slice(end + 1)]
-      : [...lines.slice(0, start + 1), ...keptInner, ...lines.slice(end)];
-  return { lines: next, changed: true };
+  const result: string[] = [];
+  let changed = false;
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index]!;
+    if (line.trim() === beginMarker) {
+      const end = lines.findIndex((item, i) => i > index && item.trim() === endMarker);
+      if (end >= 0) {
+        const inner = lines.slice(index + 1, end);
+        const keptInner = inner.filter((item) => !shouldRemoveLine(item));
+        if (keptInner.length !== inner.length) {
+          changed = true;
+          if (keptInner.length > 0) {
+            result.push(line, ...keptInner, lines[end]!);
+          }
+          index = end + 1;
+          continue;
+        }
+        result.push(...lines.slice(index, end + 1));
+        index = end + 1;
+        continue;
+      }
+    }
+    result.push(line);
+    index += 1;
+  }
+  return { lines: result, changed };
+}
+
+function profileEol(text: string): string {
+  return text.includes('\r\n') ? '\r\n' : '\n';
+}
+
+/** Atomically replaces a profile file in the same directory (temp + rename). */
+function writeFileAtomicPreservingMode(file: string, content: string): void {
+  let mode: number | undefined;
+  try {
+    mode = fs.statSync(file).mode & 0o777;
+  } catch {
+    mode = undefined;
+  }
+  const temp = path.join(
+    path.dirname(file),
+    `.${path.basename(file)}.crw2-tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(16).slice(2, 8)}`,
+  );
+  try {
+    if (mode !== undefined) {
+      fs.writeFileSync(temp, content, { encoding: 'utf8', mode });
+    } else {
+      fs.writeFileSync(temp, content, 'utf8');
+    }
+    fs.renameSync(temp, file);
+  } catch (error) {
+    try {
+      if (fs.existsSync(temp)) fs.unlinkSync(temp);
+    } catch {
+      // best-effort temp cleanup
+    }
+    throw error;
+  }
 }
 
 function removeManagedEnvVars(homeDir: string, names: ReadonlySet<string>): boolean {
@@ -89,7 +139,7 @@ function removeManagedEnvVars(homeDir: string, names: ReadonlySet<string>): bool
       },
     );
     if (result.changed) {
-      fs.writeFileSync(file, result.lines.join('\n'), 'utf8');
+      writeFileAtomicPreservingMode(file, result.lines.join(profileEol(text)));
       removedAny = true;
     }
   }
@@ -173,7 +223,7 @@ export function createOsUserEnv(
           return match?.[1] !== undefined && target.has(match[1]);
         });
         if (result.changed) {
-          fs.writeFileSync(file, result.lines.join('\n'), 'utf8');
+          writeFileAtomicPreservingMode(file, result.lines.join(profileEol(text)));
           changed = true;
         }
       }
@@ -211,10 +261,16 @@ function defaultOpenBrowser(url: string): void {
   }
 }
 
-async function readAllStdin(): Promise<string> {
+async function readAllStdin(maxBytes?: number): Promise<string> {
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer));
+    const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer);
+    total += buffer.length;
+    if (maxBytes !== undefined && total > maxBytes) {
+      throw new CliError(`标准输入过大（超过 ${maxBytes} 字节上限）`, 2);
+    }
+    chunks.push(buffer);
   }
   return Buffer.concat(chunks).toString('utf8');
 }
@@ -309,7 +365,13 @@ export function createMemoryIo(options: MemoryIoOptions = {}): { io: CliIo; stat
       }),
     readStdin:
       options.readStdin ??
-      (async () => options.stdinText ?? ''),
+      (async (maxBytes?: number) => {
+        const text = options.stdinText ?? '';
+        if (maxBytes !== undefined && Buffer.byteLength(text, 'utf8') > maxBytes) {
+          throw new CliError(`标准输入过大（超过 ${maxBytes} 字节上限）`, 2);
+        }
+        return text;
+      }),
     readLine:
       options.readLine ??
       (async (prompt) => {

@@ -60,7 +60,7 @@ const TrajectoryExpectationSchema = z.strictObject({
   minToolEvents: z.number().int().nonnegative().optional(),
   nodeWorkLogs: z.record(z.string(), z.number().int().nonnegative()).optional(),
   maxAttemptsPerNode: z.number().int().nonnegative().optional(),
-  noDuplicateConsecutiveModelCalls: z.boolean().optional(),
+  noDuplicateConsecutiveModelCalls: z.literal(true).optional(),
   deniedApprovalDecisions: z.number().int().nonnegative().optional(),
 });
 
@@ -82,7 +82,7 @@ const UsageExpectationSchema = z.strictObject({
 });
 
 export const EvalExpectSchema = z.strictObject({
-  status: z.enum(['completed', 'failed', 'cancelled', 'interrupted', 'running']).optional(),
+  status: z.enum(['completed', 'failed', 'cancelled', 'interrupted', 'running']),
   blockingCount: z.number().int().nonnegative().optional(),
   state: z.record(z.string(), z.unknown()).optional(),
   versions: z.array(z.string().min(1)).optional(),

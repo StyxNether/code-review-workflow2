@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   ApprovalService,
   ScriptedChatModel,
+  appendRunEvent,
   closeSqliteOwner,
   createFakeCoreRuntime,
   createRunRecord,
@@ -12,6 +13,7 @@ import {
   readStateSnapshotSafe,
   runWorkflow,
   writeJsonAtomic,
+  type CoreRuntimePort,
   type ScriptedModelEntry,
 } from '@crw2/workflow';
 import {
@@ -328,6 +330,121 @@ describe('CLI control commands: continue/restart-from-version/resume', () => {
         readJson(path.join(dir, 'run.json')).parentRunId === noExecParentId,
     )!;
     expect(readJson(path.join(resumedDir, 'run.json')).disableExec).toBe(false);
+  });
+
+  it('restart streams only the new run events and documents child-run exclusion', async () => {
+    const ws = makeWorkspace();
+    const parentRun = await invokeCli(['run', '实现 add'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, CLEAN_ENCODE_SCRIPT).core,
+    });
+    expect(parentRun.code).toBe(0);
+    const parentId = path.basename(runDirs(ws.appHome)[0]!);
+
+    const owner = getSqliteOwner(path.join(ws.base, 'external-restart-events.db'));
+    migrateSqliteSchema(owner);
+    const externalRunDir = path.join(ws.base, 'external-restart-run');
+    fs.mkdirSync(externalRunDir, { recursive: true });
+    let injected = false;
+    const base = fakeCore(ws.appHome, EXISTING_RESTART_SCRIPT);
+    const core: CoreRuntimePort = {
+      ...base.core,
+      llm: {
+        ...base.core.llm,
+        createModel(input) {
+          if (!injected) {
+            injected = true;
+            appendRunEvent(owner, {
+              runDir: externalRunDir,
+              runId: 'r-20260101-dddd',
+              type: 'node.started',
+              data: { nodeId: 'FOREIGN_RESTART_MARKER' },
+            });
+          }
+          return base.core.llm.createModel(input);
+        },
+      },
+    };
+    const restarted = await invokeCli(['restart-from-version', parentId], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core,
+    });
+    expect(restarted.code).toBe(0);
+    expect(injected).toBe(true);
+    expect(restarted.stdout).toContain('run.started');
+    expect(restarted.stdout).not.toContain('FOREIGN_RESTART_MARKER');
+    expect(restarted.stdout).not.toContain('run.restarted');
+
+    const restartHelp = await invokeCli(['restart-from-version', '--help'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(restartHelp.code).toBe(0);
+    expect(restartHelp.stdout).toContain('不含子 run');
+    expect(restartHelp.stdout).toContain('--permission-mode');
+    const runHelp = await invokeCli(['run', '--help'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(runHelp.stdout).toContain('不含子 run');
+  });
+
+  it('restart-from-version --model overrides restarted Spec roles/agent nodes and run.modelRef', async () => {
+    const ws = makeWorkspace();
+    const parentRun = await invokeCli(['run', '实现 add', '--model', 'old/model'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, CLEAN_ENCODE_SCRIPT).core,
+    });
+    expect(parentRun.code).toBe(0);
+    const parentDir = runDirs(ws.appHome)[0]!;
+    const parentId = path.basename(parentDir);
+    const parentSpec = readJson(path.join(parentDir, 'spec.json')) as {
+      roles: Array<{ model?: string }>;
+    };
+    expect(parentSpec.roles.every((role) => role.model === 'old/model')).toBe(true);
+
+    const childFake = fakeCore(ws.appHome, EXISTING_RESTART_SCRIPT);
+    const seenModelRefs: string[] = [];
+    const childCore = {
+      ...childFake.core,
+      llm: {
+        ...childFake.core.llm,
+        createModel: (resolved: Parameters<typeof childFake.core.llm.createModel>[0]) => {
+          seenModelRefs.push(resolved.modelRef);
+          return childFake.core.llm.createModel(resolved);
+        },
+      },
+    };
+    const restarted = await invokeCli(
+      ['restart-from-version', parentId, '--model', 'new/model'],
+      {
+        appHome: ws.appHome,
+        homeDir: ws.homeDir,
+        cwd: ws.cwd,
+        core: childCore,
+      },
+    );
+    expect(restarted.code).toBe(0);
+    const childDir = runDirs(ws.appHome).find((dir) => path.basename(dir) !== parentId)!;
+    const childSpec = readJson(path.join(childDir, 'spec.json')) as {
+      roles: Array<{ model?: string }>;
+      nodes: Array<{ type: string; config?: { model?: string } }>;
+    };
+    expect(childSpec.roles.every((role) => role.model === 'new/model')).toBe(true);
+    const agentNodes = childSpec.nodes.filter((node) => node.type === 'agent');
+    expect(agentNodes.length).toBeGreaterThan(0);
+    expect(agentNodes.every((node) => node.config?.model === 'new/model')).toBe(true);
+    expect(readJson(path.join(childDir, 'run.json')).modelRef).toBe('new/model');
+    expect(seenModelRefs.length).toBeGreaterThan(0);
+    expect(seenModelRefs.every((ref) => ref === 'new/model')).toBe(true);
   });
 
   it('inherits parallel-review flavour and rejects invalid/missing versions', async () => {

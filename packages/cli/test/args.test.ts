@@ -44,6 +44,28 @@ describe('CLI arg parser', () => {
     expect(() => parseArgs(['-x'], [])).toThrow(/未知选项/);
   });
 
+  it('rejects unknown short tokens, supports -x=value aliases, and keeps values after --', () => {
+    const withValue = parseArgs(['-f=notes.txt', '需求'], [
+      { name: 'file', alias: 'f', takesValue: true },
+    ]);
+    expect(optionValue(withValue, 'file')).toBe('notes.txt');
+    expect(withValue.positionals).toEqual(['需求']);
+
+    expect(() => parseArgs(['-abc'], [])).toThrow(CliUsageError);
+    expect(() => parseArgs(['-abc'], [])).toThrow(/未知选项：-abc/);
+    expect(() => parseArgs(['-f=notes.txt'], [])).toThrow(/未知选项：-f/);
+    expect(() => parseArgs(['-f='], [{ name: 'file', alias: 'f', takesValue: true }])).toThrow(
+      /不能为空/,
+    );
+    expect(() => parseArgs(['-h=1'], [{ name: 'help', alias: 'h' }])).toThrow(/不接受值/);
+    expect(() => parseArgs(['-fvalue'], [{ name: 'file', alias: 'f', takesValue: true }])).toThrow(
+      /未知选项/,
+    );
+
+    const literal = parseArgs(['--', '-abc', '-'], []);
+    expect(literal.positionals).toEqual(['-abc', '-']);
+  });
+
   it('validates positional counts', () => {
     const parsed = parseArgs(['a', 'b'], []);
     expect(() => requirePositionals(parsed, 1, 1, 'cmd')).toThrow(/参数数量不正确/);

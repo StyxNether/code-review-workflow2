@@ -2,12 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { flagSet, optionValue, parseArgs, type FlagSpec } from '../args.js';
 import { CliError, CliUsageError, formatErrorMessage } from '../errors.js';
-import { defaultEvalCasesDir } from '../paths.js';
+import { defaultEvalCasesDir, resolveRepoRoot } from '../paths.js';
 import type { CliRuntime } from '../runtime.js';
 import { parseEvalCase, type EvalCaseDefinition } from '../eval/types.js';
 import { runEvalCases } from '../eval/runner.js';
 import { renderEvalJson, renderEvalMarkdown } from '../eval/report.js';
-import { sanitizeCliText, sanitizeCliValue } from './shared.js';
+import { loadSpecFile, sanitizeCliText, sanitizeCliValue } from './shared.js';
 
 export const EVAL_HELP = `用法：crw2 eval [选项]
 
@@ -32,25 +32,58 @@ const EVAL_FLAGS: readonly FlagSpec[] = [
   { name: 'help', alias: 'h' },
 ];
 
-function readCaseFile(filePath: string): EvalCaseDefinition {
+function isInsideBase(base: string, target: string): boolean {
+  const relative = path.relative(path.resolve(base), path.resolve(target));
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+/** Resolves symlinks when the target exists; falls back to the lexical path. */
+function resolveRealPath(target: string): string {
+  try {
+    return fs.realpathSync.native(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+function isInsideBaseReal(base: string, target: string): boolean {
+  return isInsideBase(resolveRealPath(base), resolveRealPath(target));
+}
+
+function isInsideAnyReal(target: string, roots: readonly string[]): boolean {
+  return roots.some((root) => isInsideBaseReal(root, target));
+}
+
+function readCaseFile(filePath: string, specRoots: readonly string[]): EvalCaseDefinition {
   let raw: unknown;
   try {
     raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
   } catch (error) {
     throw new CliError(`无法读取评测用例 ${filePath}：${formatErrorMessage(error)}`, 2);
   }
+  let definition: EvalCaseDefinition;
   try {
-    const definition = parseEvalCase(raw, path.basename(filePath));
-    if (definition.spec !== undefined && !path.isAbsolute(definition.spec)) {
-      return { ...definition, spec: path.resolve(path.dirname(filePath), definition.spec) };
-    }
-    return definition;
+    definition = parseEvalCase(raw, path.basename(filePath));
   } catch (error) {
     throw new CliError(formatErrorMessage(error), 2);
   }
+  if (definition.spec === undefined) return definition;
+  const specPath = path.isAbsolute(definition.spec)
+    ? path.resolve(definition.spec)
+    : path.resolve(path.dirname(filePath), definition.spec);
+  if (!isInsideAnyReal(specPath, specRoots)) {
+    throw new CliError(
+      `Spec 文件路径必须位于当前目录、用例目录或仓库内：${definition.spec}`,
+      2,
+    );
+  }
+  // Validate existence/parse/semantics up front so missing or invalid case
+  // Specs are case-file errors (exit 2), not failed eval cases (exit 1).
+  loadSpecFile(specPath, path.dirname(specPath));
+  return { ...definition, spec: specPath };
 }
 
-function loadAllCases(casesDir: string): EvalCaseDefinition[] {
+function loadAllCases(casesDir: string, specRoots: readonly string[]): EvalCaseDefinition[] {
   if (!fs.existsSync(casesDir)) {
     throw new CliError(`评测用例目录不存在：${casesDir}`, 2);
   }
@@ -62,7 +95,7 @@ function loadAllCases(casesDir: string): EvalCaseDefinition[] {
   const definitions: EvalCaseDefinition[] = [];
   for (const name of files) {
     const file = path.join(casesDir, name);
-    const definition = readCaseFile(file);
+    const definition = readCaseFile(file, specRoots);
     const duplicate = seen.get(definition.id);
     if (duplicate !== undefined) {
       throw new CliError(`评测用例 id 重复：${definition.id}（${duplicate} 与 ${name}）`, 2);
@@ -73,16 +106,12 @@ function loadAllCases(casesDir: string): EvalCaseDefinition[] {
   return definitions;
 }
 
-function isInsideBase(base: string, target: string): boolean {
-  const relative = path.relative(path.resolve(base), path.resolve(target));
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
-}
-
 function selectCases(
   casesDir: string,
   fixture: string | undefined,
   cwd: string,
 ): EvalCaseDefinition[] {
+  const specRoots = [cwd, casesDir, resolveRepoRoot()];
   if (fixture !== undefined && fixture.trim().length > 0) {
     const trimmed = fixture.trim();
     const candidates = [
@@ -92,21 +121,24 @@ function selectCases(
     ];
     const looksLikePath =
       path.isAbsolute(trimmed) || trimmed.includes('/') || trimmed.includes(String.fromCharCode(92)) || trimmed.endsWith('.json');
-    const allowed = candidates.filter(
-      (candidate) => isInsideBase(cwd, candidate) || isInsideBase(casesDir, candidate),
-    );
-    if (looksLikePath && allowed.length === 0) {
-      throw new CliError('--fixture 文件路径必须位于当前目录或用例目录内', 2);
-    }
-    for (const candidate of allowed) {
+    const fixtureRoots = [cwd, casesDir];
+    let rejectedExisting = false;
+    for (const candidate of candidates) {
+      if (!isInsideAnyReal(candidate, fixtureRoots)) {
+        if (fs.existsSync(candidate)) rejectedExisting = true;
+        continue;
+      }
       if (fs.existsSync(candidate) && candidate.endsWith('.json')) {
-        return [readCaseFile(candidate)];
+        return [readCaseFile(candidate, specRoots)];
       }
     }
     if (looksLikePath) {
+      if (rejectedExisting) {
+        throw new CliError('--fixture 文件路径必须位于当前目录或用例目录内', 2);
+      }
       throw new CliError(`未找到评测用例文件：${trimmed}`, 2);
     }
-    const all = loadAllCases(casesDir);
+    const all = loadAllCases(casesDir, specRoots);
     const matched = all.filter(
       (item) => item.id === trimmed || path.basename(trimmed, '.json') === item.id,
     );
@@ -118,7 +150,7 @@ function selectCases(
     }
     return matched;
   }
-  return loadAllCases(casesDir);
+  return loadAllCases(casesDir, specRoots);
 }
 
 export async function runEvalCommand(

@@ -1,9 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createServerContext } from '@crw2/server';
 import {
+  appendRunEvent,
   getBuiltinTemplate,
+  getSqliteOwner,
+  migrateSqliteSchema,
   readStateSnapshotSafe,
+  type CoreRuntimePort,
   type ScriptedModelEntry,
 } from '@crw2/workflow';
 import {
@@ -64,6 +69,44 @@ describe('CLI run command', () => {
     expect(run2.code).toBe(0);
     expect(run2.stdout).not.toMatch(/\[\d+\] (run|node|tool)\./);
     expect(run2.stdout).toContain('阻塞 findings：0');
+  });
+
+  it('streams only events belonging to the started run (no foreign/child run leakage)', async () => {
+    const ws = makeWorkspace();
+    const owner = getSqliteOwner(path.join(ws.base, 'external-events.db'));
+    migrateSqliteSchema(owner);
+    const externalRunDir = path.join(ws.base, 'external-run');
+    fs.mkdirSync(externalRunDir, { recursive: true });
+    let injected = false;
+    const base = fakeCore(ws.appHome, CLEAN_ENCODE_SCRIPT);
+    const core: CoreRuntimePort = {
+      ...base.core,
+      llm: {
+        ...base.core.llm,
+        createModel(input) {
+          if (!injected) {
+            injected = true;
+            appendRunEvent(owner, {
+              runDir: externalRunDir,
+              runId: 'r-20260101-eeee',
+              type: 'node.started',
+              data: { nodeId: 'FOREIGN_RUN_MARKER' },
+            });
+          }
+          return base.core.llm.createModel(input);
+        },
+      },
+    };
+    const run = await invokeCli(['run', '实现 add'], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core,
+    });
+    expect(run.code).toBe(0);
+    expect(injected).toBe(true);
+    expect(run.stdout).toContain('[0] run.started');
+    expect(run.stdout).not.toContain('FOREIGN_RUN_MARKER');
   });
 
   it('exits 1 when blocked findings remain at the round limit and honours --severe-only', async () => {
@@ -584,5 +627,143 @@ describe('CLI run command', () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain('运行');
     expect(result.stdout).toContain('结束：completed');
+  });
+
+  it('validates --spec against approved custom revisions and reports shared registry errors', async () => {
+    const ws = makeWorkspace();
+    const workflowsDir = path.join(ws.appHome, 'workflows');
+    fs.mkdirSync(workflowsDir, { recursive: true });
+    const templateSpec = {
+      specVersion: 1,
+      id: 'patch-template',
+      name: '可补丁模板',
+      roles: [],
+      state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+      nodes: [
+        { id: 'review', type: 'agent', role: 'reviewer', task: '执行', outputs: ['out'] },
+      ],
+      edges: [],
+      entry: 'review',
+      limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 5, maxTotalTokens: 10_000 },
+    };
+    fs.writeFileSync(
+      path.join(workflowsDir, 'patch-template.json'),
+      JSON.stringify(templateSpec, null, 2),
+      'utf8',
+    );
+    const seed = await createServerContext({
+      appHome: ws.appHome,
+      logger: { info: () => undefined, error: () => undefined },
+      interactionMode: 'interactive',
+      core: fakeCore(ws.appHome, []).core,
+    });
+    try {
+      seed.refreshWorkflows();
+      const base = seed.specPatches.latestApproved('patch-template');
+      expect(base).toBeDefined();
+      const proposed = await seed.specPatches.propose({
+        workflowId: 'patch-template',
+        baseRevisionId: base!.id,
+        patch: [
+          { op: 'replace', path: '/nodes/0/id', value: 'patched' },
+          { op: 'replace', path: '/entry', value: 'patched' },
+        ],
+        rationale: '改节点 id',
+      });
+      expect(proposed.status).toBe('proposed');
+      const decided = seed.specPatches.decide(proposed.revisionId, {
+        decision: 'approve',
+        actor: 'user',
+      });
+      expect(decided.status).toBe('approved');
+    } finally {
+      await seed.close();
+    }
+
+    const parentSpec = {
+      specVersion: 1,
+      id: 'parent-orch',
+      name: '父编排',
+      roles: [],
+      state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+      nodes: [
+        { id: 'work', type: 'agent', role: 'reviewer', task: '执行', outputs: ['out'] },
+      ],
+      edges: [],
+      entry: 'work',
+      limits: {
+        maxNodeExecutions: 5,
+        maxDepth: 2,
+        maxSteps: 10,
+        maxToolRounds: 5,
+        maxTotalTokens: 10_000,
+      },
+      orchestration: {
+        allowedTemplates: ['patch-template'],
+        allowedNodeTypes: [],
+        allowedNodes: [{ ref: 'patch-template:patched', type: 'agent', role: 'reviewer' }],
+        maxSteps: 4,
+        maxDepth: 1,
+        maxPlanBudget: {},
+      },
+    };
+    const parentFile = path.join(ws.cwd, 'parent.json');
+    fs.writeFileSync(parentFile, JSON.stringify(parentSpec), 'utf8');
+    const run = await invokeCli(['run', '--spec', parentFile], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+      core: fakeCore(ws.appHome, [{ content: 'OK_PARENT' }]).core,
+    });
+    expect(run.code).toBe(0);
+    expect(run.stdout).toContain('结束：completed');
+
+    const simple = (id: string) => ({
+      specVersion: 1,
+      id,
+      name: `工作流 ${id}`,
+      roles: [{ id: 'worker', prompt: '执行任务', tools: [], permissions: 'auto' }],
+      state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+      nodes: [{ id: 'review', type: 'agent', role: 'worker', task: '执行', outputs: ['out'] }],
+      edges: [],
+      entry: 'review',
+      limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 5, maxTotalTokens: 10_000 },
+    });
+    fs.writeFileSync(path.join(workflowsDir, 'a-dup.json'), JSON.stringify(simple('dup')), 'utf8');
+    fs.writeFileSync(path.join(workflowsDir, 'b-dup.json'), JSON.stringify(simple('dup')), 'utf8');
+    fs.writeFileSync(
+      path.join(workflowsDir, 'bad-child.json'),
+      JSON.stringify({ ...simple('bad-child'), edges: [{ from: 'review', to: 'ghost' }] }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(workflowsDir, 'parent-dep.json'),
+      JSON.stringify({
+        specVersion: 1,
+        id: 'parent-dep',
+        name: '依赖坏模板',
+        roles: [],
+        state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+        nodes: [{ id: 'sub', type: 'subworkflow', specRef: 'bad-child', outputs: ['out'] }],
+        edges: [],
+        entry: 'sub',
+        limits: { maxNodeExecutions: 5, maxSubworkflowDepth: 2 },
+      }),
+      'utf8',
+    );
+    const dupRun = await invokeCli(['run', '--spec', path.join(workflowsDir, 'b-dup.json')], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(dupRun.code).toBe(2);
+    expect(dupRun.stderr).toContain('工作流 id "dup" 与已注册工作流冲突');
+    const depRun = await invokeCli(['run', '--spec', path.join(workflowsDir, 'parent-dep.json')], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(depRun.code).toBe(2);
+    expect(depRun.stderr).toContain('bad-child');
   });
 });

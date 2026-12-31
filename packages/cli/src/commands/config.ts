@@ -21,10 +21,11 @@ import {
 export const CONFIG_HELP = `用法：crw2 config [子命令] [选项]
 
 子命令：
-  （无子命令）            显示当前设置快照
-  test                    配置/模型连通性自检（退出码 0 正常 / 1 失败 / 2 配置或参数错误）
+  show | （无子命令）     显示当前设置快照（支持 --json）
+  test                    配置/模型连通性自检（退出码 0 正常 / 1 失败 / 2 配置或参数错误；
+                          支持 --model-ref <ref> / --json）
   set <key> <value>       更新设置（共享 Web/CLI 校验语义）
-  import                  幂等导入旧 ~/.crw 的 models/settings（冲突保留目标值并列清单；
+  import                  幂等导入旧 ~/.crw 的 models/settings（支持 --json；冲突保留目标值并列清单；
                           不复制旧目录、不导入旧 runs/sessions）
 
 config set 支持：
@@ -36,7 +37,9 @@ config set 支持：
   选项：    --model-ref <ref> / --provider <p> --model <m> / --thinking <level> /
             --permission-mode <m> / --rounds-default <n> / --rounds-limit <n> /
             --disable-exec <true|false> / --parallel-review <true|false> /
-            --severe-only <true|false> / --context-token-budget <n> / --json
+            --severe-only <true|false> / --context-token-budget <n> /
+            --memory-enabled <true|false> / --compaction-threshold <0<f<=1> /
+            --command-timeout-ms <n> / --json
 
 rounds 校验：0 ≤ default ≤ limit ≤ 20（违规=配置错误，不静默夹取）。`;
 
@@ -261,7 +264,19 @@ function applyFlagSettings(patch: Record<string, unknown>, parsed: ParsedArgs, c
   }
 }
 
-function probeResultSummary(result: unknown): { ok: boolean; message: string } {
+function describeUnknownProbe(result: unknown): string {
+  if (result === undefined) return 'undefined';
+  if (result === null) return 'null';
+  if (Array.isArray(result)) return 'array';
+  try {
+    const encoded = JSON.stringify(result);
+    return encoded === undefined ? typeof result : encoded.slice(0, 120);
+  } catch {
+    return typeof result;
+  }
+}
+
+function probeResultSummary(result: unknown): { ok: boolean; message: string; unknown?: boolean } {
   if (isRecord(result)) {
     if (typeof result.ok === 'boolean') {
       return {
@@ -289,7 +304,12 @@ function probeResultSummary(result: unknown): { ok: boolean; message: string } {
       };
     }
   }
-  return { ok: true, message: '模型连通性正常' };
+  // Fail closed: an unrecognized probe payload must never be reported as ok.
+  return {
+    ok: false,
+    unknown: true,
+    message: `无法识别的自检结果（fail-closed）：${describeUnknownProbe(result)}`,
+  };
 }
 
 async function runConfigTest(
@@ -347,6 +367,8 @@ async function runConfigTest(
     } else {
       io.writeErr(`配置自检失败（modelRef=${modelRef}）：${message}\n`);
     }
+    // Unrecognized probe results are configuration/protocol errors (exit 2).
+    if (summary.unknown === true) return 2;
     return summary.ok ? 0 : 1;
   } catch (error) {
     const message = sanitizeCliText(formatErrorMessage(error), runtime);

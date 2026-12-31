@@ -14,7 +14,7 @@ export const UNINSTALL_HELP = `用法：crw2 uninstall
   4. 数据目录（CRW2_HOME 或 ~/.crw2）
 
 数据目录护栏（任何删除前校验，违规直接退出码 2）：
-  拒绝文件系统根、Git 仓库、用户主目录、当前目录上级、符号链接/联接点、
+  拒绝文件系统根、Git 仓库、用户主目录、当前目录及其内部与上级、符号链接/联接点、
   以及任何工作区目录（数据目录与工作区互相包含均拒绝）；永不触碰工作区。
 不复制/不导入旧目录；旧 ~/.crw 仅由 crw2 config import 只读导入配置。
 
@@ -107,6 +107,12 @@ function resolveSafeDataDir(runtime: CliRuntime): string {
       2,
     );
   }
+  if (isSameOrInside(io.cwd, target, io.platform)) {
+    throw new CliError(
+      `拒绝操作：数据目录（${target}）位于当前工作目录（${io.cwd}）内；删除会波及工作区目录，已拒绝卸载。`,
+      2,
+    );
+  }
   if (isSameOrInside(target, io.homeDir, io.platform)) {
     throw new CliError(
       `拒绝操作：数据目录（${target}）等于或包含用户主目录（${io.homeDir}）；不会删除主目录。`,
@@ -177,7 +183,9 @@ function collectShimCandidates(runtime: CliRuntime, workspacePaths: readonly str
     } catch {
       return;
     }
-    if (!/crw2|code-review-workflow2/i.test(content) && !/crw2/i.test(path.basename(resolved))) {
+    // Require the script content itself to reference crw2; matching only the
+    // file name would treat any unrelated user script named `crw2` as ours.
+    if (!/crw2|code-review-workflow2/i.test(content)) {
       return;
     }
     if (/node_modules/.test(resolved) && resolved.split(/[\/]+/).includes('node_modules')) return;

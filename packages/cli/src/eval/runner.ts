@@ -53,6 +53,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+interface ContractStateKeys {
+  readonly findingsKey?: string;
+  readonly fixesKey?: string;
+}
+
+/** Resolves the final findings/fixes state keys declared by the Spec. */
+function resolveContractStateKeys(spec: WorkflowSpec): ContractStateKeys {
+  const declarations = [...resolveStateDeclarations(spec).values()];
+  const findingsKeys = declarations.filter((item) => item.type === 'findings').map((item) => item.key);
+  const fixesKeys = declarations.filter((item) => item.type === 'fixes').map((item) => item.key);
+  const pick = (keys: readonly string[], preferred: readonly string[]): string | undefined => {
+    for (const key of preferred) {
+      if (keys.includes(key)) return key;
+    }
+    return keys.length === 1 ? keys[0] : undefined;
+  };
+  return {
+    findingsKey: pick(findingsKeys, ['review_result', 'review', 'merged_review']),
+    fixesKey: pick(fixesKeys, ['fixes', 'fix_result']),
+  };
+}
+
 /** Returns an error detail when `actual` does not contain expected subset, else undefined. */
 function matchSubset(actual: unknown, expected: unknown, where: string): string | undefined {
   if (Array.isArray(expected)) {
@@ -169,11 +191,13 @@ function evaluateCaseChecks(
   result: RunWorkflowResult,
   model: ScriptedChatModel,
   owner: ReturnType<typeof getSqliteOwner>,
+  spec: WorkflowSpec,
 ): { checks: EvalCheckResult[]; usage: EvalUsageSummary; trace: EvalTraceSummary } {
   const checks: EvalCheckResult[] = [];
   const expect = definition.expect;
   const state = result.state as Record<string, unknown>;
   const workLogs = result.workLogs;
+  const contractKeys = resolveContractStateKeys(spec);
 
   if (expect.status !== undefined) {
     addCheck(
@@ -184,12 +208,12 @@ function evaluateCaseChecks(
     );
   }
   if (expect.blockingCount !== undefined) {
-    const actual = typeof state.blockingCount === 'number' ? state.blockingCount : 0;
+    const actual = typeof state.blockingCount === 'number' ? state.blockingCount : undefined;
     addCheck(
       checks,
       'blockingCount',
       actual === expect.blockingCount,
-      `期望 ${String(expect.blockingCount)}，实际 ${String(actual)}`,
+      `期望 ${String(expect.blockingCount)}，实际 ${actual === undefined ? '缺失' : String(actual)}`,
     );
   }
   if (expect.state !== undefined) {
@@ -218,25 +242,31 @@ function evaluateCaseChecks(
     );
   }
   if (expect.findingsCount !== undefined) {
-    const review = state.review_result;
+    const findingsKey = contractKeys.findingsKey;
+    const review = findingsKey !== undefined ? state[findingsKey] : undefined;
     const findings =
-      isRecord(review) && Array.isArray(review.findings) ? review.findings.length : 0;
+      isRecord(review) && Array.isArray(review.findings) ? review.findings.length : undefined;
     addCheck(
       checks,
       'findingsCount',
       findings === expect.findingsCount,
-      `期望 ${String(expect.findingsCount)}，实际 ${String(findings)}`,
+      findings === undefined
+        ? `期望 ${String(expect.findingsCount)}，实际缺失（${findingsKey !== undefined ? `state.${findingsKey}` : '未声明 findings 状态键'}）`
+        : `期望 ${String(expect.findingsCount)}，实际 ${String(findings)}`,
     );
   }
   if (expect.fixesCount !== undefined) {
-    const fixesState = state.fixes;
+    const fixesKey = contractKeys.fixesKey;
+    const fixesState = fixesKey !== undefined ? state[fixesKey] : undefined;
     const fixes =
-      isRecord(fixesState) && Array.isArray(fixesState.fixes) ? fixesState.fixes.length : 0;
+      isRecord(fixesState) && Array.isArray(fixesState.fixes) ? fixesState.fixes.length : undefined;
     addCheck(
       checks,
       'fixesCount',
       fixes === expect.fixesCount,
-      `期望 ${String(expect.fixesCount)}，实际 ${String(fixes)}`,
+      fixes === undefined
+        ? `期望 ${String(expect.fixesCount)}，实际缺失（${fixesKey !== undefined ? `state.${fixesKey}` : '未声明 fixes 状态键'}）`
+        : `期望 ${String(expect.fixesCount)}，实际 ${String(fixes)}`,
     );
   }
 
@@ -325,31 +355,51 @@ function evaluateCaseChecks(
   }
 
   if (expect.contracts !== undefined) {
-    if (expect.contracts.reviewResult === true) {
-      if (!('review_result' in state)) {
-        addCheck(checks, 'contracts.reviewResult', false, 'state.review_result 缺失');
-      } else {
-        const validation = validateReviewResult(state.review_result);
-        addCheck(
-          checks,
-          'contracts.reviewResult',
-          validation.ok,
-          validation.ok ? 'review_result 契约有效' : validation.errors.join('; '),
-        );
-      }
+    if (expect.contracts.reviewResult !== undefined) {
+      const findingsKey = contractKeys.findingsKey;
+      const present = findingsKey !== undefined && findingsKey in state;
+      const validation = present
+        ? validateReviewResult(state[findingsKey!])
+        : {
+            ok: false,
+            errors: [findingsKey !== undefined ? `state.${findingsKey} 缺失` : '未声明 findings 状态键'],
+          };
+      const expectValid = expect.contracts.reviewResult;
+      const contractValid = present && validation.ok;
+      const detail = validation.ok ? 'review_result 契约有效' : validation.errors.join('; ');
+      addCheck(
+        checks,
+        'contracts.reviewResult',
+        expectValid ? contractValid : !contractValid,
+        expectValid
+          ? detail
+          : contractValid
+            ? `期望 review_result 契约无效，但 state.${findingsKey ?? ''} 契约有效`
+            : 'review_result 契约无效（符合期望）',
+      );
     }
-    if (expect.contracts.fixResult === true) {
-      if (!('fixes' in state)) {
-        addCheck(checks, 'contracts.fixResult', false, 'state.fixes 缺失');
-      } else {
-        const validation = validateFixResult(state.fixes);
-        addCheck(
-          checks,
-          'contracts.fixResult',
-          validation.ok,
-          validation.ok ? 'fix_result 契约有效' : validation.errors.join('; '),
-        );
-      }
+    if (expect.contracts.fixResult !== undefined) {
+      const fixesKey = contractKeys.fixesKey;
+      const present = fixesKey !== undefined && fixesKey in state;
+      const validation = present
+        ? validateFixResult(state[fixesKey!])
+        : {
+            ok: false,
+            errors: [fixesKey !== undefined ? `state.${fixesKey} 缺失` : '未声明 fixes 状态键'],
+          };
+      const expectValid = expect.contracts.fixResult;
+      const contractValid = present && validation.ok;
+      const detail = validation.ok ? 'fix_result 契约有效' : validation.errors.join('; ');
+      addCheck(
+        checks,
+        'contracts.fixResult',
+        expectValid ? contractValid : !contractValid,
+        expectValid
+          ? detail
+          : contractValid
+            ? `期望 fix_result 契约无效，但 state.${fixesKey ?? ''} 契约有效`
+            : 'fix_result 契约无效（符合期望）',
+      );
     }
     if (expect.contracts.stateKeys !== undefined) {
       for (const key of expect.contracts.stateKeys) {
@@ -472,20 +522,25 @@ function evaluateCaseChecks(
           : `超过上限：${offenders.map(([key, attempts]) => `${key}=${String(attempts.size)}`).join(', ')}`,
       );
     }
-    if (trajectory.noDuplicateConsecutiveModelCalls === true) {
+    if (trajectory.noDuplicateConsecutiveModelCalls !== undefined) {
       const duplicates: number[] = [];
       for (let index = 1; index < model.requests.length; index += 1) {
         if (JSON.stringify(model.requests[index]) === JSON.stringify(model.requests[index - 1])) {
           duplicates.push(index);
         }
       }
+      const expectNoDuplicates = trajectory.noDuplicateConsecutiveModelCalls === true;
       addCheck(
         checks,
         'trajectory.noDuplicateConsecutiveModelCalls',
-        duplicates.length === 0,
-        duplicates.length === 0
-          ? '无相邻重复模型请求'
-          : `存在相邻重复请求索引：${duplicates.map(String).join(', ')}`,
+        expectNoDuplicates ? duplicates.length === 0 : duplicates.length > 0,
+        expectNoDuplicates
+          ? duplicates.length === 0
+            ? '无相邻重复模型请求'
+            : `存在相邻重复请求索引：${duplicates.map(String).join(', ')}`
+          : duplicates.length > 0
+            ? `存在相邻重复请求索引：${duplicates.map(String).join(', ')}`
+            : '期望存在相邻重复模型请求，实际没有',
       );
     }
     if (trajectory.deniedApprovalDecisions !== undefined) {
@@ -500,6 +555,7 @@ function evaluateCaseChecks(
 
   if (expect.usage !== undefined) {
     const usageExpect = expect.usage;
+    const cachedUnknown = usageTotals.cachedUnknownCases;
     const compareExact = (name: string, expected: number | undefined, actual: number | undefined): void => {
       if (expected === undefined) return;
       addCheck(
@@ -536,7 +592,21 @@ function evaluateCaseChecks(
     compareExact('outputTokens', usageExpect.outputTokens, usage.outputTokens);
     compareMin('minOutputTokens', usageExpect.minOutputTokens, usage.outputTokens);
     compareMax('maxOutputTokens', usageExpect.maxOutputTokens, usage.outputTokens);
-    compareExact('cachedTokens', usageExpect.cachedTokens, usage.cachedTokens);
+    if (usageExpect.cachedTokens !== undefined) {
+      // Exact cached-token assertions must not pass on a partial sum when some
+      // calls lacked cache metadata.
+      const actualDetail =
+        usage.cachedTokens === undefined ? '未知' : String(usage.cachedTokens);
+      const pass = cachedUnknown === 0 && usage.cachedTokens === usageExpect.cachedTokens;
+      addCheck(
+        checks,
+        'usage.cachedTokens',
+        pass,
+        cachedUnknown > 0
+          ? `期望 ${String(usageExpect.cachedTokens)}，实际部分和 ${actualDetail}；${String(cachedUnknown)} 次调用缺少 cachedTokens 元数据（未知），无法精确断言`
+          : `期望 ${String(usageExpect.cachedTokens)}，实际 ${actualDetail}`,
+      );
+    }
     compareMin('minCachedTokens', usageExpect.minCachedTokens, usage.cachedTokens);
     compareMax('maxCachedTokens', usageExpect.maxCachedTokens, usage.cachedTokens);
     compareMin('minCacheHitRate', usageExpect.minCacheHitRate, usage.cacheHitRate);
@@ -668,7 +738,7 @@ async function runOneCase(
           );
         }
       }
-      const evaluated = evaluateCaseChecks(definition, result, model, owner);
+      const evaluated = evaluateCaseChecks(definition, result, model, owner, spec);
       checks = evaluated.checks;
       usage = evaluated.usage;
       traces = evaluated.trace;
@@ -684,7 +754,7 @@ async function runOneCase(
       // best-effort temp cleanup
     }
   }
-  const passed = error === undefined && checks.every((check) => check.passed);
+  const passed = error === undefined && checks.length > 0 && checks.every((check) => check.passed);
   return {
     id: definition.id,
     title: definition.title,

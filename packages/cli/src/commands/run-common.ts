@@ -54,7 +54,11 @@ export function formatRunEvent(event: PersistedRunEvent, runtime: CliRuntime): s
   return sanitizeCliText(`${prefix} ${event.type}${parts.length > 0 ? ` ${parts.join(' ')}` : ''}`, runtime);
 }
 
-/** Subscribes to run events and prints them to stdout; returns an unsubscribe function. */
+/**
+ * Subscribes to run events and prints them to stdout; returns an unsubscribe
+ * function. When `filterRunId` is set only that run's own events are printed
+ * (child/sub-run events are excluded).
+ */
 export function startEventPrinter(
   runtime: CliRuntime,
   io: CliIo,
@@ -64,6 +68,46 @@ export function startEventPrinter(
     if (filterRunId !== undefined && event.runId !== filterRunId) return;
     io.writeOut(`${formatRunEvent(event, runtime)}\n`);
   });
+}
+
+export interface DeferredEventPrinter {
+  /** Selects the target runId; buffered events matching it are flushed. */
+  selectRunId(runId: string): void;
+  readonly unsubscribe: () => void;
+}
+
+/**
+ * Event printer for commands that only learn the target runId after starting
+ * execution (`run`/`restart`). Events arriving before the runId is known are
+ * buffered so synchronous start events are not lost; once selected, only the
+ * target run's own events are printed (child/sub-run and concurrent runs are
+ * filtered out).
+ */
+export function startDeferredEventPrinter(runtime: CliRuntime, io: CliIo): DeferredEventPrinter {
+  let targetRunId: string | undefined;
+  const pending: PersistedRunEvent[] = [];
+  const print = (event: PersistedRunEvent): void => {
+    io.writeOut(`${formatRunEvent(event, runtime)}\n`);
+  };
+  const unsubscribe = subscribeRunEvents((event) => {
+    if (targetRunId === undefined) {
+      pending.push(event);
+      return;
+    }
+    if (event.runId !== targetRunId) return;
+    print(event);
+  });
+  return {
+    selectRunId(runId: string): void {
+      if (targetRunId !== undefined) return;
+      targetRunId = runId;
+      for (const event of pending) {
+        if (event.runId === targetRunId) print(event);
+      }
+      pending.length = 0;
+    },
+    unsubscribe,
+  };
 }
 
 export function blockingCountFromState(state: WorkflowState | Record<string, unknown>): number {

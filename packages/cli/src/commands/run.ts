@@ -27,7 +27,7 @@ import {
   blockingCountFromState,
   exportRunOut,
   printWorkflowResult,
-  startEventPrinter,
+  startDeferredEventPrinter,
 } from './run-common.js';
 
 export const RUN_HELP = `用法：crw2 run [需求...] [选项]
@@ -50,7 +50,7 @@ export const RUN_HELP = `用法：crw2 run [需求...] [选项]
       --permission-mode <m>  ask | auto | full
       --workspace <dir>      绑定工作区（登记到 workspaces.json，作为项目级角色记忆 projectId）
       --out <dir>            成对导出 code_final + report.md（重名 _2/_3）
-      --no-stream            关闭增量事件输出
+      --no-stream            关闭增量事件输出（默认仅输出本 run 自身事件，不含子 run）
   -h, --help                 显示本帮助
 
 退出码：0 完成且无阻塞；1 完成但达限仍有阻塞；2 运行/参数/配置错误。`;
@@ -178,7 +178,7 @@ export async function runRun(argv: readonly string[], runtime: CliRuntime): Prom
     validateInputForSpec(spec, input);
 
     const streaming = !flagSet(parsed, 'no-stream');
-    const unsubscribe = streaming ? startEventPrinter(runtime, io) : () => undefined;
+    const printer = streaming ? startDeferredEventPrinter(runtime, io) : undefined;
     try {
       const started = await ctx.startRun({
         spec,
@@ -190,8 +190,9 @@ export async function runRun(argv: readonly string[], runtime: CliRuntime): Prom
         ...(modelRefFlag !== undefined ? { modelRef: modelRefFlag } : {}),
         ...(flagSet(parsed, 'no-exec') ? { disableExec: true } : {}),
       });
+      printer?.selectRunId(started.runId);
       const result = await started.promise;
-      unsubscribe();
+      printer?.unsubscribe();
       printWorkflowResult(io, runtime, result);
       const exitCode = resolveRunExitCode({
         status: result.status,
@@ -203,7 +204,7 @@ export async function runRun(argv: readonly string[], runtime: CliRuntime): Prom
       }
       return exitCode;
     } catch (error) {
-      unsubscribe();
+      printer?.unsubscribe();
       throw error;
     }
   });

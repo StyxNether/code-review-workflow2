@@ -2,20 +2,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   BUILTIN_STATE_KEYS,
+  closeSqliteOwner,
   computeSpecHash,
   createInitialState,
   exportWorkflowMermaid,
   getBuiltinTemplate,
-  listBuiltinTemplateIds,
-  parseWorkflowDocument,
+  getLatestApprovedSpecRevision,
+  getSqliteOwner,
+  loadWorkflowRegistry,
   parseWorkflowSpec,
   parseWorkflowSpecYaml,
+  applySpecOverrides as applyWorkflowSpecOverrides,
   redactSecrets,
+  sanitizePathText,
   resolveStateDeclarations,
   validateCliRoundRounds,
   validateThinkingSelector,
   validateWorkflowSpec,
-  WorkflowSpecSchema,
   type PermissionMode,
   type RoundsMode,
   type SeedFileVersion,
@@ -169,54 +172,20 @@ export function resolveModelRefOption(options: {
   return undefined;
 }
 
-/** Collects builtin + app-home custom workflow templates for cross-workflow references. */
-function knownWorkflowTemplates(
-  appHome: string,
-  extra: readonly WorkflowSpec[] = [],
-): Record<string, WorkflowSpec> {
-  const known: Record<string, WorkflowSpec> = {};
-  for (const id of listBuiltinTemplateIds()) {
-    const spec = getBuiltinTemplate(id);
-    if (spec !== undefined) known[id] = spec;
-  }
-  const workflowsDir = path.join(appHome, 'workflows');
-  const candidates: Record<string, WorkflowSpec> = {};
-  try {
-    for (const entry of fs.readdirSync(workflowsDir, { withFileTypes: true })) {
-      if (!entry.isFile() || !/\.(json|ya?ml)$/i.test(entry.name)) continue;
-      try {
-        const raw = parseWorkflowDocument(
-          fs.readFileSync(path.join(workflowsDir, entry.name), 'utf8'),
-          entry.name,
-        );
-        const parsed = WorkflowSpecSchema.safeParse(raw);
-        if (parsed.success && !Object.hasOwn(known, parsed.data.id) && !Object.hasOwn(candidates, parsed.data.id)) {
-          candidates[parsed.data.id] = parsed.data;
-        }
-      } catch {
-        // invalid custom files are reported when selected or by server refreshWorkflows
-      }
-    }
-  } catch {
-    // workflows directory may not exist
-  }
-  // Iteratively drop custom files that fail semantic validation or depend on
-  // another dropped custom workflow; registry mirrors the server two-pass load.
-  for (const [id, spec] of Object.entries(candidates)) known[id] = spec;
-  let pruned = true;
-  while (pruned) {
-    pruned = false;
-    for (const [id, spec] of Object.entries(candidates)) {
-      if (validateWorkflowSpec(spec, { knownTemplates: known }).valid) continue;
-      delete known[id];
-      delete candidates[id];
-      pruned = true;
+/** Loads builtin + custom workflow registry with effective approved revisions. */
+function loadCliWorkflowRegistry(runtime: CliRuntime, ctx?: ServerContext) {
+  const effective: Record<string, WorkflowSpec> = {};
+  if (ctx !== undefined) {
+    for (const entry of ctx.listWorkflows()) {
+      const latest = ctx.specPatches.latestApproved(entry.id);
+      if (latest !== undefined) effective[entry.id] = latest.spec;
     }
   }
-  for (const spec of extra) {
-    if (!Object.hasOwn(known, spec.id)) known[spec.id] = spec;
-  }
-  return known;
+  return loadWorkflowRegistry({
+    workflowsDir: path.join(runtime.appHome, 'workflows'),
+    effective,
+    sanitize: (message) => sanitizeCliText(message, runtime),
+  });
 }
 
 /** Reads a JSON/YAML workflow spec file and validates it. */
@@ -274,11 +243,15 @@ export function resolveWorkflowChoice(
   const looksLikeFile =
     /\.(json|ya?ml)$/i.test(value) || value.includes('/') || value.includes('\\') || fs.existsSync(absolute);
   if (looksLikeFile && fs.existsSync(absolute)) {
-    const known = knownWorkflowTemplates(
-      runtime.appHome,
-      ctx?.listWorkflows().map((entry) => ctx.specPatches.latestApproved(entry.id)?.spec ?? entry.spec) ?? [],
-    );
-    const spec = loadSpecFile(absolute, runtime.io.cwd, known);
+    const registry = loadCliWorkflowRegistry(runtime, ctx);
+    const workflowsDir = path.resolve(runtime.appHome, 'workflows');
+    if (path.resolve(path.dirname(absolute)) === workflowsDir) {
+      const issue = registry.errors.find((item) => item.file === path.basename(absolute));
+      if (issue !== undefined) {
+        throw new CliError(`Spec 文件无效 ${value}：${issue.errors.join('; ')}`, 2);
+      }
+    }
+    const spec = loadSpecFile(absolute, runtime.io.cwd, registry.knownTemplates);
     return { spec, specHash: computeSpecHash(spec), sourceLabel: `Spec 文件 ${value}` };
   }
   if (ctx !== undefined) {
@@ -291,6 +264,16 @@ export function resolveWorkflowChoice(
         sourceLabel: effective.source === 'builtin' ? `内置模板 ${value}` : `自定义工作流 ${value}`,
       };
     }
+    const candidateFiles = ['json', 'yaml', 'yml'].map((ext) => `${value}.${ext}`);
+    const issues = ctx
+      .getWorkflowFileErrors()
+      .filter((issue) => candidateFiles.includes(issue.file));
+    if (issues.length > 0) {
+      throw new CliError(
+        `工作流无效 ${value}：${issues.flatMap((issue) => issue.errors).join('; ')}`,
+        2,
+      );
+    }
   } else {
     const builtin = getBuiltinTemplate(value);
     if (builtin !== undefined) {
@@ -299,11 +282,147 @@ export function resolveWorkflowChoice(
     for (const ext of ['json', 'yaml', 'yml']) {
       const candidate = path.join(runtime.appHome, 'workflows', `${value}.${ext}`);
       if (fs.existsSync(candidate)) {
-        const known = knownWorkflowTemplates(runtime.appHome);
-        const spec = loadSpecFile(candidate, runtime.io.cwd, known);
+        const registry = loadCliWorkflowRegistry(runtime);
+        const issue = registry.errors.find((item) => item.file === `${value}.${ext}`);
+        if (issue !== undefined) {
+          throw new CliError(
+            `工作流文件无效 ${value}.${ext}：${issue.errors.join('; ')}`,
+            2,
+          );
+        }
+        const spec = loadSpecFile(candidate, runtime.io.cwd, registry.knownTemplates);
         return { spec, specHash: computeSpecHash(spec), sourceLabel: `自定义工作流 ${value}` };
       }
     }
+  }
+  throw new CliError(`工作流不存在：${value}`, 2);
+}
+
+/**
+ * Loads the workflow registry (`knownTemplates`, validation errors) without
+ * creating a server context: no directory creation, no DB migration, no
+ * startup reconciliation and no author-state writes. Approved Spec revisions
+ * are read from an existing `db.sqlite` with a read-only connection.
+ */
+function loadReadOnlyWorkflowRegistry(runtime: CliRuntime): {
+  readonly registry: ReturnType<typeof loadWorkflowRegistry>;
+  readonly sources: ReadonlyMap<string, 'builtin' | 'custom'>;
+} {
+  const dbPath = path.join(runtime.appHome, 'db.sqlite');
+  const approvedSpecs: Record<string, WorkflowSpec> = {};
+  const approvedHashes = new Map<string, Set<string>>();
+  let owner: ReturnType<typeof getSqliteOwner> | undefined;
+  if (fs.existsSync(dbPath)) {
+    try {
+      owner = getSqliteOwner(dbPath, { readonly: true, fileMustExist: true });
+    } catch {
+      owner = undefined;
+    }
+  }
+  try {
+    if (owner !== undefined) {
+      try {
+        const table = owner
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'spec_revisions'")
+          .get() as { name: string } | undefined;
+        if (table !== undefined) {
+          const rows = owner
+            .prepare("SELECT workflow_id, spec_hash FROM spec_revisions WHERE status = 'approved'")
+            .all() as Array<{ workflow_id: string; spec_hash: string }>;
+          for (const row of rows) {
+            const hashes = approvedHashes.get(row.workflow_id) ?? new Set<string>();
+            hashes.add(row.spec_hash);
+            approvedHashes.set(row.workflow_id, hashes);
+          }
+          const ids = owner
+            .prepare('SELECT DISTINCT workflow_id FROM spec_revisions')
+            .all() as Array<{ workflow_id: string }>;
+          for (const { workflow_id: id } of ids) {
+            const latest = getLatestApprovedSpecRevision(owner, id);
+            if (latest !== undefined) approvedSpecs[id] = latest.spec;
+          }
+        }
+      } catch {
+        // Missing/corrupt revision table falls back to raw workflow files.
+      }
+    }
+  } finally {
+    if (owner !== undefined) closeSqliteOwner(dbPath);
+  }
+
+  const authorStatePath = path.join(runtime.appHome, 'workflow-author-state.json');
+  const observed = new Map<string, string>();
+  let hadAuthorState = false;
+  try {
+    const raw: unknown = JSON.parse(fs.readFileSync(authorStatePath, 'utf8')) as unknown;
+    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+      hadAuthorState = true;
+      for (const [id, hash] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof hash === 'string') observed.set(id, hash);
+      }
+    }
+  } catch {
+    // Missing/corrupt author state behaves like a fresh read-only scan.
+  }
+
+  const registry = loadWorkflowRegistry({
+    workflowsDir: path.join(runtime.appHome, 'workflows'),
+    effective: approvedSpecs,
+    sanitize: (message) => sanitizeCliText(message, runtime),
+    rawOverridesEffective: (entry) => {
+      const previous = observed.get(entry.id);
+      if (previous !== undefined) return previous !== entry.specHash;
+      if (entry.source === 'custom' && hadAuthorState) return true;
+      return approvedHashes.get(entry.id)?.has(entry.specHash) !== true;
+    },
+  });
+  const sources = new Map<string, 'builtin' | 'custom'>();
+  for (const entry of registry.entries) sources.set(entry.id, entry.source);
+  return { registry, sources };
+}
+
+/** Resolves `--workflow/--spec` selectors read-only (used by `crw2 graph`). */
+export function resolveWorkflowChoiceReadOnly(
+  runtime: CliRuntime,
+  selector: string | undefined,
+): ResolvedWorkflow {
+  const value = selector?.trim();
+  if (value === undefined || value.length === 0) {
+    const spec = getBuiltinTemplate('review-fix-loop');
+    if (spec === undefined) throw new CliError('内置工作流 review-fix-loop 不存在', 2);
+    return { spec, specHash: computeSpecHash(spec), sourceLabel: '内置模板 review-fix-loop' };
+  }
+  const absolute = path.resolve(runtime.io.cwd, value);
+  const looksLikeFile =
+    /\.(json|ya?ml)$/i.test(value) || value.includes('/') || value.includes('\\') || fs.existsSync(absolute);
+  const { registry, sources } = loadReadOnlyWorkflowRegistry(runtime);
+  if (looksLikeFile && fs.existsSync(absolute)) {
+    const workflowsDir = path.resolve(runtime.appHome, 'workflows');
+    if (path.resolve(path.dirname(absolute)) === workflowsDir) {
+      const issue = registry.errors.find((item) => item.file === path.basename(absolute));
+      if (issue !== undefined) {
+        throw new CliError(`Spec 文件无效 ${value}：${issue.errors.join('; ')}`, 2);
+      }
+    }
+    const spec = loadSpecFile(absolute, runtime.io.cwd, registry.knownTemplates);
+    return { spec, specHash: computeSpecHash(spec), sourceLabel: `Spec 文件 ${value}` };
+  }
+  const spec = registry.knownTemplates[value];
+  const source = sources.get(value);
+  if (spec !== undefined && source !== undefined) {
+    return {
+      spec,
+      specHash: computeSpecHash(spec),
+      sourceLabel: source === 'builtin' ? `内置模板 ${value}` : `自定义工作流 ${value}`,
+    };
+  }
+  const candidateFiles = ['json', 'yaml', 'yml'].map((ext) => `${value}.${ext}`);
+  const issues = registry.errors.filter((issue) => candidateFiles.includes(issue.file));
+  if (issues.length > 0) {
+    throw new CliError(
+      `工作流无效 ${value}：${issues.flatMap((issue) => issue.errors).join('; ')}`,
+      2,
+    );
   }
   throw new CliError(`工作流不存在：${value}`, 2);
 }
@@ -321,22 +440,8 @@ export interface SpecOverrideOptions {
  * keep their specHash when no explicit CLI override is requested.
  */
 export function applySpecOverrides(spec: WorkflowSpec, options: SpecOverrideOptions): WorkflowSpec {
-  const clone = JSON.parse(JSON.stringify(spec)) as WorkflowSpec;
-  for (const role of clone.roles) {
-    if (options.modelRef !== undefined) role.model = options.modelRef;
-    if (options.thinking !== undefined) role.thinking = options.thinking;
-    if (options.permissionMode !== undefined) role.permissions = options.permissionMode;
-  }
-  for (const node of clone.nodes) {
-    if (node.type !== 'agent') continue;
-    const config = { ...(node.config ?? {}) };
-    if (options.modelRef !== undefined) config.model = options.modelRef;
-    if (options.thinking !== undefined) config.thinking = options.thinking;
-    if (Object.keys(config).length > 0) node.config = config;
-  }
   try {
-    // Shape-normalize only; cross-workflow template references are validated with the registry at run time.
-    return WorkflowSpecSchema.parse(clone);
+    return applyWorkflowSpecOverrides(spec, options);
   } catch (error) {
     throw new CliError(`应用 CLI 覆盖后 Spec 无效：${error instanceof Error ? error.message : String(error)}`, 2);
   }
@@ -372,6 +477,9 @@ export function collectTargets(inputs: readonly string[], cwd: string): Collecte
   return targets;
 }
 
+/** Bytes sampled from each candidate file to detect binary content. */
+const BINARY_HEADER_BYTES = 8192;
+
 const SKIP_DIRS = new Set([
   'node_modules',
   '.git',
@@ -390,11 +498,35 @@ const SKIP_DIRS = new Set([
 ]);
 
 function isBinarySample(buffer: Buffer): boolean {
-  const sample = buffer.subarray(0, Math.min(buffer.length, 8192));
+  const sample = buffer.subarray(0, Math.min(buffer.length, BINARY_HEADER_BYTES));
   for (const byte of sample) {
     if (byte === 0) return true;
   }
   return false;
+}
+
+/**
+ * Reads only the leading header bytes so binary detection never loads a large
+ * file into memory. Returns undefined when the file cannot be opened/read.
+ */
+function readHeaderSample(absolute: string): Buffer | undefined {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(absolute, 'r');
+    const header = Buffer.alloc(BINARY_HEADER_BYTES);
+    const bytesRead = fs.readSync(fd, header, 0, BINARY_HEADER_BYTES, 0);
+    return header.subarray(0, bytesRead);
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // best-effort close
+      }
+    }
+  }
 }
 
 /**
@@ -419,6 +551,34 @@ export function collectSeedFiles(
     if (files.some((file) => file.path.toLowerCase() === normalized.toLowerCase())) {
       throw new CliError(`重复的输入文件路径：${normalized}`, 2);
     }
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(absolute);
+    } catch (error) {
+      throw new CliError(
+        `无法读取文件 ${absolute}：${error instanceof Error ? error.message : String(error)}`,
+        2,
+      );
+    }
+    if (!stat.isFile()) {
+      throw new CliError(`不支持的路径类型：${relPath}`, 2);
+    }
+    // Reject oversize/max-count inputs before reading their bytes.
+    if (stat.size > CLI_MAX_SEED_FILE_BYTES) {
+      throw new CliError(
+        `文件过大（${stat.size} 字节，上限 ${CLI_MAX_SEED_FILE_BYTES} 字节）：${relPath}`,
+        2,
+      );
+    }
+    if (files.length + 1 > maxFiles) {
+      throw new CliError(`输入文件数超过上限 ${maxFiles}；请使用 --per-file 或缩小审查范围`, 2);
+    }
+    if (totalBytes + stat.size > maxTotalBytes) {
+      throw new CliError(
+        `输入文件总量超过上限 ${maxTotalBytes} 字节；请缩小范围或使用 --per-file`,
+        2,
+      );
+    }
     let buffer: Buffer;
     try {
       buffer = fs.readFileSync(absolute);
@@ -428,6 +588,7 @@ export function collectSeedFiles(
         2,
       );
     }
+    // Re-check after reading in case the file grew between stat and read.
     if (buffer.length > CLI_MAX_SEED_FILE_BYTES) {
       throw new CliError(
         `文件过大（${buffer.length} 字节，上限 ${CLI_MAX_SEED_FILE_BYTES} 字节）：${relPath}`,
@@ -435,9 +596,6 @@ export function collectSeedFiles(
       );
     }
     totalBytes += buffer.length;
-    if (files.length + 1 > maxFiles) {
-      throw new CliError(`输入文件数超过上限 ${maxFiles}；请使用 --per-file 或缩小审查范围`, 2);
-    }
     if (totalBytes > maxTotalBytes) {
       throw new CliError(
         `输入文件总量超过上限 ${maxTotalBytes} 字节；请缩小范围或使用 --per-file`,
@@ -458,9 +616,12 @@ export function collectSeedFiles(
     }
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
-      if (entry.name.startsWith('.crw2-') || entry.name === 'manifest.json') continue;
+      // Version directories reserve only their root manifest.json; nested
+      // manifest.json files belong to user sources and must be kept.
+      if (entry.name.startsWith('.crw2-') || (prefix === '' && entry.name === 'manifest.json')) {
+        continue;
+      }
       if (entry.name.startsWith('.') && options.includeHidden !== true) {
-        if (entry.isDirectory() && SKIP_DIRS.has(entry.name)) continue;
         continue;
       }
       if (entry.isDirectory() && SKIP_DIRS.has(entry.name)) continue;
@@ -469,13 +630,15 @@ export function collectSeedFiles(
       if (entry.isDirectory()) {
         walk(full, rel);
       } else if (entry.isFile()) {
-        let buffer: Buffer;
+        let stat: fs.Stats;
         try {
-          buffer = fs.readFileSync(full);
+          stat = fs.statSync(full);
         } catch {
           continue;
         }
-        if (isBinarySample(buffer)) continue;
+        if (!stat.isFile()) continue;
+        const header = readHeaderSample(full);
+        if (header === undefined || isBinarySample(header)) continue;
         pushFile(full, rel);
       }
     }
@@ -537,15 +700,8 @@ export function sanitizeCliValue<T>(value: T, runtime: CliRuntime): T {
 }
 
 export function sanitizeCliText(text: string, runtime: CliRuntime): string {
-  let result = redactSecrets(text);
-  const home = runtime.io.homeDir;
-  if (home.length > 3) {
-    result = result.split(home).join('~');
-    result = result.split(home.replace(/\\/g, '/')).join('~');
-  }
-  if (runtime.appHome.length > 3) {
-    result = result.split(runtime.appHome).join('<data>');
-    result = result.split(runtime.appHome.replace(/\\/g, '/')).join('<data>');
-  }
-  return result;
+  return sanitizePathText(redactSecrets(text), {
+    home: runtime.io.homeDir,
+    appHome: runtime.appHome,
+  });
 }
