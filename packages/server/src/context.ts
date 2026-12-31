@@ -10,58 +10,27 @@ import {
   RoleMemoryService,
   RunLockService,
   isRunLockOwnerDead,
-  RunRecordSchema,
   SessionService,
   SettingsStore,
-  SpecPatchError,
   SpecPatchService,
-  VersionStore,
   closeSqliteOwner,
-  computeSpecHash,
   continueWorkflow,
   createCoreRuntimePort,
-  createEventEnvelope,
-  exportWorkflowMermaid,
   generateRunId,
-  getBuiltinTemplate,
-  getLatestApprovedSpecRevision,
   getSqliteOwner,
   isTerminalStatus,
-  isValidRunId,
-  listBuiltinTemplateIds,
-  listIndexedWorkLogs,
-  listPlanRecords,
-  listRunEventsForRun,
   migrateSqliteSchema,
-  parseWorkflowDocument,
-  parseWorkflowSpec,
-  parseWorkLogRecord,
-  readIndexedRunRecord,
   readJsonFileSafe,
-  readStateSnapshotSafe,
   reconcileRunsOnStartup,
-  registerSpecRevision,
   restartFromVersion,
   resumeWorkflow,
   runWorkflow,
-  subscribeRunEvents,
-  validateWorkflowSpec,
-  WorkflowSpecSchema,
   writeJsonAtomic,
   type ApprovalDto,
-  type ApprovalRow,
   type ContinueWorkflowResult,
   type CoreRuntimePort,
-  type DeletionApprovalRow,
+  type EffectiveSettings,
   type EventEnvelopeV1,
-  type Finding,
-  type FixItem,
-  type GraphEdgeDto,
-  type GraphNodeDto,
-  type NodeGraphStatus,
-  type NodeType,
-  type PersistedRunEvent,
-  type PlanRecord,
   type RestartFromVersionResult,
   type RunDetailDto,
   type RunRecord,
@@ -72,26 +41,35 @@ import {
   type SeedFileVersion,
   type SeededVersionSpec,
   type SessionRoundResult,
+  type SessionServiceOptions,
   type SettingsSnapshotDto,
   type SqliteConnectionOwner,
   type UserApprovalDecision,
   type UserApprovalProvider,
   type UserApprovalRequest,
-  type VersionSummaryDto,
-  type WorkLogRecord,
   type WorkflowFileIssueDto,
   type WorkflowSpec,
 } from '@crw2/workflow';
 import { ApiError, sanitizeText } from './errors.js';
-import type { ServerLogger, ServerOptions } from './types.js';
+import { isPlainObject } from './guards.js';
+import {
+  bridgeRunEvents,
+  createRunDetailService,
+  toApprovalDtoFromApproval,
+  toApprovalDtoFromDeletion,
+  type RunEventRow,
+} from './run-detail.js';
+import type { EffectiveWorkflowSpec, ServerLogger, ServerOptions, WorkflowEntry } from './types.js';
+import { createWorkflowsRegistry } from './workflows-registry.js';
 import { RunEventBroker } from './sse.js';
+
+export type { EffectiveWorkflowSpec, WorkflowEntry } from './types.js';
 
 const DEFAULT_LOGGER: ServerLogger = {
   info: () => undefined,
   error: () => undefined,
 };
 
-const STALE_RUNNING_MS = 30 * 60 * 1000;
 const WORKSPACE_ID_PATTERN = /^ws_[a-f0-9]{8}$/;
 
 const WorkspaceRecordSchema = z.strictObject({
@@ -105,20 +83,6 @@ export interface WorkspaceRecordDto {
   name: string;
   path: string;
   createdAt: string;
-}
-
-export interface WorkflowEntry {
-  readonly id: string;
-  readonly spec: WorkflowSpec;
-  readonly source: 'builtin' | 'custom';
-  readonly specHash: string;
-}
-
-export interface EffectiveWorkflowSpec {
-  readonly spec: WorkflowSpec;
-  readonly specHash: string;
-  readonly revisionId?: string;
-  readonly source: 'builtin' | 'custom';
 }
 
 export interface ApprovalDecisionOutcome {
@@ -152,7 +116,12 @@ interface ApprovalWaiter {
 }
 
 interface SpecPatchWaiter {
-  readonly resolve: (answer: { decision: 'approve' | 'deny'; reason?: string; actor?: string }) => void;
+  readonly resolve: (answer: {
+    decision: 'approve' | 'deny';
+    reason?: string;
+    actor?: string;
+    preserveRevision?: boolean;
+  }) => void;
   readonly runId: string;
 }
 
@@ -208,11 +177,14 @@ export interface ServerContext {
   trackSse(close: () => void): () => void;
 
   settingsSnapshot(): SettingsSnapshotDto;
+  refreshSessionSettings(): void;
+  sessionRoleMemoryAttached(): boolean;
   refreshWorkflows(): void;
   getWorkflowFileErrors(): WorkflowFileIssueDto[];
   getWorkflow(workflowId: string): WorkflowEntry | undefined;
   listWorkflows(): WorkflowEntry[];
   getEffectiveWorkflowSpec(workflowId: string): EffectiveWorkflowSpec | undefined;
+  getKnownTemplates(): Readonly<Record<string, WorkflowSpec>>;
 
   listWorkspaces(): WorkspaceRecordDto[];
   addWorkspace(input: { path: string; name?: string }): WorkspaceRecordDto;
@@ -228,7 +200,7 @@ export interface ServerContext {
     readonly cliRound?: number;
     readonly cliRoundsMode?: 'up-to' | 'exact';
     readonly severeOnly?: boolean;
-  }): StartedSessionRound;
+  }): Promise<StartedSessionRound>;
   continueRun(runId: string): Promise<ContinueWorkflowResult>;
   restartRun(parentRunId: string, request: RunRestartRequestDto): Promise<RestartFromVersionResult>;
   cancelRun(runId: string): Promise<CancelRunOutcome>;
@@ -252,15 +224,11 @@ export interface ServerContext {
   }): RunSummaryDto[];
   getRunDetail(runId: string): RunDetailDto;
   readRunSpec(runId: string): RunSpecResponseDto;
-  listRunEvents(runId: string, after?: number): EventEnvelopeV1[];
-  envelopeForRow(runId: string, row: ReturnType<typeof listRunEventsForRun>[number]): EventEnvelopeV1;
+  listRunEvents(runId: string, after?: number, limit?: number): EventEnvelopeV1[];
+  envelopeForRow(runId: string, row: RunEventRow): EventEnvelopeV1;
   isPossiblyInterrupted(record: RunRecord, updatedAt?: string): boolean;
 
   close(): Promise<void>;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function createUnavailableCore(message: string): CoreRuntimePort {
@@ -270,80 +238,6 @@ function createUnavailableCore(message: string): CoreRuntimePort {
   return new Proxy({} as CoreRuntimePort, {
     get: (_target, _property) => fail(),
   });
-}
-
-function approvalPrompt(payload: unknown): string | undefined {
-  if (isPlainObject(payload) && typeof payload.prompt === 'string') return payload.prompt;
-  return undefined;
-}
-
-function findingsFromState(state: Record<string, unknown>): Finding[] {
-  const review = state.review_result;
-  if (isPlainObject(review) && Array.isArray(review.findings)) {
-    return review.findings as unknown as Finding[];
-  }
-  return [];
-}
-
-function fixesFromState(state: Record<string, unknown>): FixItem[] {
-  const fixes = state.fixes;
-  if (isPlainObject(fixes) && Array.isArray(fixes.fixes)) {
-    return fixes.fixes as unknown as FixItem[];
-  }
-  return [];
-}
-
-function toApprovalDtoFromApproval(row: ApprovalRow): ApprovalDto {
-  const payload = row.payload;
-  return {
-    id: row.id,
-    source: 'approval',
-    runId: row.runId,
-    nodeId: row.nodeId,
-    kind: row.kind,
-    status: row.status,
-    payload,
-    ...(approvalPrompt(payload) !== undefined ? { prompt: approvalPrompt(payload) } : {}),
-    ...(row.decision !== undefined ? { decision: row.decision } : {}),
-    ...(row.consumedAt !== undefined ? { consumedAt: row.consumedAt } : {}),
-    createdAt: row.createdAt,
-  };
-}
-
-function toApprovalDtoFromDeletion(row: DeletionApprovalRow): ApprovalDto {
-  return {
-    id: row.id,
-    source: 'deletion',
-    runId: row.runId,
-    nodeId: row.nodeId,
-    kind: 'deletion',
-    status: row.status,
-    payload: {
-      path: row.path,
-      sha256: row.sha256,
-      size: row.size,
-      reason: row.reason,
-      ...(row.findingId !== undefined ? { findingId: row.findingId } : {}),
-    },
-    prompt: `批准删除 ${row.path}？`,
-    path: row.path,
-    sha256: row.sha256,
-    size: row.size,
-    reason: row.reason,
-    ...(row.findingId !== undefined ? { findingId: row.findingId } : {}),
-    ...(row.decision !== undefined ? { decision: row.decision } : {}),
-    ...(row.appliedAt !== undefined ? { appliedAt: row.appliedAt } : {}),
-    ...(row.appliedVersion !== undefined ? { appliedVersion: row.appliedVersion } : {}),
-    createdAt: row.createdAt,
-  };
-}
-
-function workflowDocumentFromDisk(filePath: string): unknown {
-  return parseWorkflowDocument(fs.readFileSync(filePath, 'utf8'), filePath);
-}
-
-function nodeLabel(node: WorkflowSpec['nodes'][number]): string {
-  return node.id;
 }
 
 /**
@@ -389,6 +283,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     logger.error('启动对账失败（服务继续启动）', error);
   }
 
+  const sanitize = (text: string): string => sanitizeText(text, appHome);
   const settings = new SettingsStore({
     rootDir: appHome,
     ...(options.legacyHome !== undefined ? { legacyHome: options.legacyHome } : {}),
@@ -400,7 +295,8 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
       roundsConfigured: snapshot.roundsConfigured,
       exists: snapshot.exists,
       valid: snapshot.valid,
-      errors: [...snapshot.errors],
+      // readJsonFileSafe errors may embed absolute data-dir/home paths; mask them.
+      errors: snapshot.errors.map((message) => sanitize(message)),
       defaults: {
         rounds: snapshot.defaults.rounds,
         permissionMode: snapshot.defaults.permissionMode,
@@ -409,10 +305,6 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
         disableExec: snapshot.defaults.disableExec,
       },
     };
-  };
-  const safeSettings = () => {
-    const snapshot = settings.snapshot();
-    return snapshot.valid ? snapshot.settings : DEFAULT_EFFECTIVE_SETTINGS;
   };
 
   let core: CoreRuntimePort | undefined = options.core;
@@ -451,12 +343,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
   const specPatchWaiters = new Map<string, SpecPatchWaiter[]>();
   const sseClosers = new Set<() => void>();
 
-  const sanitize = (text: string): string => sanitizeText(text, appHome);
   const runDirOf = (runId: string): string => path.join(runsRoot, runId);
-
-  function safeSettingsForRun(): ReturnType<typeof safeSettings> {
-    return safeSettings();
-  }
 
   function waitForApprovalDecision(request: UserApprovalRequest): Promise<UserApprovalDecision> {
     if (request.kind === 'spec_patch') {
@@ -489,12 +376,19 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
       waiter.resolve({ decision: 'deny', reason, actor: 'system' });
     }
     for (const [revisionId, waiters] of [...specPatchWaiters.entries()]) {
+      const remaining = waiters.filter((waiter) => waiter.runId !== runId);
       for (const waiter of waiters) {
         if (waiter.runId === runId) {
-          waiter.resolve({ decision: 'deny', reason, actor: 'system' });
+          waiter.resolve({
+            decision: 'deny',
+            reason,
+            actor: 'system',
+            ...(remaining.length > 0 ? { preserveRevision: true } : {}),
+          });
         }
       }
-      specPatchWaiters.delete(revisionId);
+      if (remaining.length === 0) specPatchWaiters.delete(revisionId);
+      else specPatchWaiters.set(revisionId, remaining);
     }
   }
 
@@ -524,14 +418,39 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     for (const treeRunId of tree) resolveWaitersForRun(treeRunId, reason);
   }
 
-  const sessionSettings = safeSettings();
+  // Workflow registry. Workflow files are the author-mode source of truth:
+  // direct file edits register/promote an approved base revision (actor
+  // "author") and take effect immediately; agents/users still change specs
+  // through the propose_spec_patch lifecycle.
+  const workflowsRegistry = createWorkflowsRegistry({
+    owner,
+    now,
+    logger,
+    workflowsDir,
+    authorStatePath: path.join(appHome, 'workflow-author-state.json'),
+    sanitize,
+    knownTemplates: knownTemplateRegistry,
+  });
+  const {
+    refreshWorkflows,
+    getWorkflowFileErrors,
+    getWorkflow,
+    listWorkflows,
+    getEffectiveWorkflowSpec,
+    getKnownTemplates,
+    resolveWorkflowTemplate,
+  } = workflowsRegistry;
+
   const interactionMode = options.interactionMode ?? 'interactive';
-  const sessionService = new SessionService({
+  // SessionService reads its options on every round; mutate this object from
+  // the latest settings before each round instead of freezing startup values.
+  const sessionServiceOptions: {
+    -readonly [K in keyof SessionServiceOptions]: SessionServiceOptions[K];
+  } = {
     owner,
     core: corePort,
     runsRoot,
     sessionsRoot,
-    ...(sessionSettings.memory.enabled ? { roleMemory } : {}),
     interactionMode,
     approvalProvider,
     planApprovalPolicy: 'explicit',
@@ -540,258 +459,44 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     autoApproveSpecPatches: false,
     resolveTemplate: resolveWorkflowTemplate,
     knownTemplates: knownTemplateRegistry,
-    roundsConfig: sessionSettings.rounds,
-    defaultModelRef: options.defaultModelRef ?? sessionSettings.modelRef,
-    ...(sessionSettings.thinking !== undefined ? { defaultThinking: sessionSettings.thinking } : {}),
-    defaultPermissionMode: sessionSettings.permissionMode,
-    defaultCompactionThreshold: sessionSettings.compaction.threshold,
-    defaultCommandTimeoutMs: sessionSettings.command.timeoutMs,
-    disableExec: sessionSettings.disableExec,
     now,
-  });
+  };
+  function applySessionSettings(effective: EffectiveSettings): void {
+    sessionServiceOptions.roundsConfig = effective.rounds;
+    const defaultModelRef = effective.modelRef ?? options.defaultModelRef;
+    if (defaultModelRef !== undefined) sessionServiceOptions.defaultModelRef = defaultModelRef;
+    else delete sessionServiceOptions.defaultModelRef;
+    if (effective.thinking !== undefined) sessionServiceOptions.defaultThinking = effective.thinking;
+    else delete sessionServiceOptions.defaultThinking;
+    sessionServiceOptions.defaultPermissionMode = effective.permissionMode;
+    sessionServiceOptions.defaultCompactionThreshold = effective.compaction.threshold;
+    sessionServiceOptions.defaultCommandTimeoutMs = effective.command.timeoutMs;
+    if (effective.contextTokenBudget !== undefined) {
+      sessionServiceOptions.contextTokenBudget = effective.contextTokenBudget;
+    } else {
+      delete sessionServiceOptions.contextTokenBudget;
+    }
+    if (effective.memory.enabled) sessionServiceOptions.roleMemory = roleMemory;
+    else delete sessionServiceOptions.roleMemory;
+    sessionServiceOptions.disableExec = effective.disableExec;
+  }
+  const initialSettingsSnapshot = settings.snapshot();
+  applySessionSettings(
+    initialSettingsSnapshot.valid ? initialSettingsSnapshot.settings : DEFAULT_EFFECTIVE_SETTINGS,
+  );
+  const sessionService = new SessionService(sessionServiceOptions);
+  function refreshSessionSettings(): void {
+    const snapshot = settings.snapshot();
+    applySessionSettings(snapshot.valid ? snapshot.settings : DEFAULT_EFFECTIVE_SETTINGS);
+  }
+  function sessionRoleMemoryAttached(): boolean {
+    return sessionServiceOptions.roleMemory !== undefined;
+  }
 
   // -------------------------------------------------------------------------
   // SSE bridge
   // -------------------------------------------------------------------------
-  const unsubscribeRunEvents = subscribeRunEvents((event: PersistedRunEvent) => {
-    try {
-      const envelope = createEventEnvelope({
-        runId: event.runId,
-        ...(event.sessionId !== undefined ? { sessionId: event.sessionId } : {}),
-        seq: event.seq,
-        ts: event.ts,
-        type: event.type,
-        data: event.data,
-      });
-      broker.publish(envelope);
-    } catch (error) {
-      logger.error('构建事件信封失败', error);
-    }
-  });
-
-  // Workflow registry. Workflow files are the author-mode source of truth:
-  // direct file edits register/promote an approved base revision (actor
-  // "author") and take effect immediately; agents/users still change specs
-  // through the propose_spec_patch lifecycle.
-  const workflows = new Map<string, WorkflowEntry>();
-  const observedWorkflowHashes = new Map<string, string>();
-  const workflowFileErrors: Array<{ file: string; errors: string[] }> = [];
-  const authorStatePath = path.join(appHome, 'workflow-author-state.json');
-  let authorStateDirty = false;
-  const persistedAuthorState = readJsonFileSafe<unknown>(authorStatePath);
-  const hadAuthorState = persistedAuthorState.ok && isPlainObject(persistedAuthorState.data);
-  if (hadAuthorState) {
-    for (const [id, hash] of Object.entries(persistedAuthorState.data as Record<string, unknown>)) {
-      if (typeof hash === 'string') observedWorkflowHashes.set(id, hash);
-    }
-  }
-
-  function addWorkflowFileError(file: string, message: string): void {
-    const cleaned = sanitize(message);
-    let entry = workflowFileErrors.find((item) => item.file === file);
-    if (entry === undefined) {
-      entry = { file, errors: [] };
-      workflowFileErrors.push(entry);
-    }
-    if (!entry.errors.includes(cleaned)) entry.errors.push(cleaned);
-  }
-
-  /** Records the current author-file hash; true when it changed since the last observation. */
-  function observeWorkflowHash(entry: WorkflowEntry): boolean {
-    const previous = observedWorkflowHashes.get(entry.id);
-    if (previous === entry.specHash) return false;
-    observedWorkflowHashes.set(entry.id, entry.specHash);
-    authorStateDirty = true;
-    return previous !== undefined;
-  }
-
-  function persistAuthorState(): void {
-    if (!authorStateDirty) return;
-    try {
-      const sorted = [...observedWorkflowHashes.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-      writeJsonAtomic(authorStatePath, Object.fromEntries(sorted));
-      authorStateDirty = false;
-    } catch (error) {
-      logger.error('写入工作流作者状态失败', error);
-    }
-  }
-
-  /** Resolves builtin or registered custom workflows for subworkflow / plan child runs. */
-  function resolveWorkflowTemplate(id: string): WorkflowSpec | undefined {
-    const effective = getEffectiveWorkflowSpec(id);
-    return effective?.spec ?? getBuiltinTemplate(id);
-  }
-
-  function registerBase(
-    entry: WorkflowEntry,
-    options: { readonly promote?: boolean; readonly file?: string } = {},
-  ): void {
-    try {
-      registerSpecRevision(owner, {
-        workflowId: entry.id,
-        spec: entry.spec,
-        actor: 'author',
-        rationale:
-          entry.source === 'builtin'
-            ? 'author-mode: builtin template source'
-            : 'author-mode: workflow file content',
-        knownTemplates: knownTemplateRegistry,
-        ...(options.promote === true ? { promote: true } : {}),
-        now,
-      });
-    } catch (error) {
-      if (error instanceof SpecPatchError) {
-        logger.error(`注册工作流基础修订失败：${entry.id}`, error);
-        if (options.file !== undefined) addWorkflowFileError(options.file, error.message);
-      } else {
-        throw error;
-      }
-    }
-  }
-
-  function refreshWorkflows(): void {
-    workflows.clear();
-    workflowFileErrors.length = 0;
-    for (const key of Object.keys(knownTemplateRegistry)) delete knownTemplateRegistry[key];
-    for (const id of listBuiltinTemplateIds()) {
-      const spec = getBuiltinTemplate(id);
-      if (spec === undefined) continue;
-      knownTemplateRegistry[id] = spec;
-      const entry: WorkflowEntry = {
-        id: spec.id,
-        spec,
-        source: 'builtin',
-        specHash: computeSpecHash(spec),
-      };
-      workflows.set(entry.id, entry);
-      const changed = observeWorkflowHash(entry);
-      registerBase(entry, changed ? { promote: true } : {});
-    }
-    if (fs.existsSync(workflowsDir)) {
-      let entries: fs.Dirent[] = [];
-      try {
-        entries = fs.readdirSync(workflowsDir, { withFileTypes: true });
-      } catch (error) {
-        logger.error('读取自定义工作流目录失败', error);
-        addWorkflowFileError('(workflows)', error instanceof Error ? error.message : String(error));
-      }
-      const rawEntries: Array<{ entryName: string; filePath: string; raw: unknown }> = [];
-      for (const entry of entries) {
-        if (!entry.isFile()) continue;
-        if (!/\.(json|ya?ml)$/i.test(entry.name)) continue;
-        const filePath = path.join(workflowsDir, entry.name);
-        try {
-          rawEntries.push({ entryName: entry.name, filePath, raw: workflowDocumentFromDisk(filePath) });
-        } catch (error) {
-          const message = sanitize(error instanceof Error ? error.message : String(error));
-          logger.error(`自定义工作流无效：${entry.name}`, message);
-          addWorkflowFileError(entry.name, message);
-        }
-      }
-      // Two-pass validation so custom workflows may compose other custom workflows.
-      const firstPassIds = new Set<string>();
-      for (const item of rawEntries) {
-        const schemaParsed = WorkflowSpecSchema.safeParse(item.raw);
-        if (schemaParsed.success && !Object.hasOwn(knownTemplateRegistry, schemaParsed.data.id)) {
-          knownTemplateRegistry[schemaParsed.data.id] = schemaParsed.data;
-          firstPassIds.add(schemaParsed.data.id);
-        }
-      }
-      const candidates = new Map<string, { entry: WorkflowEntry; file: string }>();
-      for (const item of rawEntries) {
-        const schemaParsed = WorkflowSpecSchema.safeParse(item.raw);
-        const firstPassId = schemaParsed.success ? schemaParsed.data.id : undefined;
-        try {
-          const spec = parseWorkflowSpec(item.raw, { knownTemplates: knownTemplateRegistry });
-          if (workflows.has(spec.id) || candidates.has(spec.id)) {
-            logger.error(`自定义工作流 id 冲突（已存在）：${spec.id}`, item.filePath);
-            addWorkflowFileError(item.entryName, `工作流 id "${spec.id}" 与已注册工作流冲突`);
-            continue;
-          }
-          candidates.set(spec.id, {
-            entry: { id: spec.id, spec, source: 'custom', specHash: computeSpecHash(spec) },
-            file: item.entryName,
-          });
-        } catch (error) {
-          if (firstPassId !== undefined && firstPassIds.has(firstPassId)) {
-            delete knownTemplateRegistry[firstPassId];
-            firstPassIds.delete(firstPassId);
-          }
-          const message = sanitize(error instanceof Error ? error.message : String(error));
-          logger.error(`自定义工作流无效：${item.entryName}`, message);
-          addWorkflowFileError(item.entryName, message);
-        }
-      }
-      // Drop candidates whose dependencies failed validation (cascade until stable).
-      let pruned = true;
-      while (pruned) {
-        pruned = false;
-        for (const [id, candidate] of [...candidates.entries()]) {
-          const validation = validateWorkflowSpec(candidate.entry.spec, {
-            knownTemplates: knownTemplateRegistry,
-          });
-          if (validation.valid) continue;
-          candidates.delete(id);
-          if (Object.hasOwn(knownTemplateRegistry, id)) delete knownTemplateRegistry[id];
-          const message = sanitize(validation.errors.join('; '));
-          logger.error(`自定义工作流无效：${candidate.file}`, message);
-          addWorkflowFileError(candidate.file, message);
-          pruned = true;
-        }
-      }
-      for (const candidate of candidates.values()) {
-        const workflowEntry = candidate.entry;
-        workflows.set(workflowEntry.id, workflowEntry);
-        const previous = observedWorkflowHashes.get(workflowEntry.id);
-        const changed = observeWorkflowHash(workflowEntry);
-        // With a persisted scan state, a file that reappears after removal is
-        // also author intent and re-promotes its existing base revision.
-        const reAdded = previous === undefined && hadAuthorState;
-        registerBase(workflowEntry, {
-          ...(changed || reAdded ? { promote: true } : {}),
-          file: candidate.file,
-        });
-      }
-    }
-    for (const id of [...observedWorkflowHashes.keys()]) {
-      if (!workflows.has(id)) {
-        observedWorkflowHashes.delete(id);
-        authorStateDirty = true;
-      }
-    }
-    persistAuthorState();
-  }
-
-  function getWorkflowFileErrors(): WorkflowFileIssueDto[] {
-    return workflowFileErrors.map((item) => ({ file: item.file, errors: [...item.errors] }));
-  }
-
-  function getWorkflow(workflowId: string): WorkflowEntry | undefined {
-    if (!workflows.has(workflowId) && workflows.size === 0) refreshWorkflows();
-    return workflows.get(workflowId);
-  }
-
-  function listWorkflows(): WorkflowEntry[] {
-    refreshWorkflows();
-    return [...workflows.values()];
-  }
-
-  function getEffectiveWorkflowSpec(workflowId: string): EffectiveWorkflowSpec | undefined {
-    // Rescan before resolving so direct author edits are visible to detail/run APIs.
-    refreshWorkflows();
-    const current = workflows.get(workflowId);
-    if (current === undefined) return undefined;
-    const latest = getLatestApprovedSpecRevision(owner, workflowId);
-    if (latest !== undefined) {
-      return {
-        spec: latest.spec,
-        specHash: latest.specHash,
-        revisionId: latest.id,
-        source: current.source,
-      };
-    }
-    return { spec: current.spec, specHash: current.specHash, source: current.source };
-  }
+  const unsubscribeRunEvents = bridgeRunEvents({ broker, logger });
 
   refreshWorkflows();
 
@@ -853,285 +558,27 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
   // -------------------------------------------------------------------------
   // Run records / details
   // -------------------------------------------------------------------------
-  function sanitizeRunRecord(record: RunRecord): RunRecord {
-    if (record.error === undefined) return record;
-    const cleanMessage = sanitize(record.error.message);
-    if (cleanMessage === record.error.message) return record;
-    return { ...record, error: { ...record.error, message: cleanMessage } };
-  }
-
-  function readRunRecord(runId: string): RunRecord | undefined {
-    if (!isValidRunId(runId)) return undefined;
-    const indexed = readIndexedRunRecord(owner, runId);
-    if (indexed !== undefined) return indexed;
-    const read = readJsonFileSafe<unknown>(path.join(runDirOf(runId), 'run.json'));
-    if (!read.ok) return undefined;
-    const parsed = RunRecordSchema.safeParse(read.data);
-    return parsed.success ? (parsed.data as RunRecord) : undefined;
-  }
-
-  function isPossiblyInterrupted(record: RunRecord, updatedAt?: string): boolean {
-    if (record.status !== 'running') return false;
-    if (activeRuns.has(record.id)) return false;
-    const reference = updatedAt ?? record.startedAt;
-    const timestamp = Date.parse(reference);
-    if (!Number.isFinite(timestamp)) return false;
-    return now().getTime() - timestamp > STALE_RUNNING_MS;
-  }
-
-  function listRunSummaries(filter?: {
-    search?: string;
-    status?: string;
-    sessionId?: string;
-  }): RunSummaryDto[] {
-    const rows = owner
-      .prepare('SELECT id, record_json, updated_at FROM runs ORDER BY updated_at DESC, id DESC')
-      .all() as Array<{ id: string; record_json: string; updated_at: string }>;
-    const result: RunSummaryDto[] = [];
-    const search = filter?.search?.trim().toLowerCase();
-    for (const row of rows) {
-      let record: RunRecord;
-      try {
-        const parsed = RunRecordSchema.safeParse(JSON.parse(row.record_json));
-        if (!parsed.success) continue;
-        record = parsed.data as RunRecord;
-      } catch {
-        continue;
-      }
-      if (filter?.status !== undefined && filter.status !== '' && record.status !== filter.status) {
-        continue;
-      }
-      if (filter?.sessionId !== undefined && record.sessionId !== filter.sessionId) {
-        continue;
-      }
-      if (search !== undefined && search.length > 0) {
-        const haystack = [record.id, record.specId, record.status, record.sessionId ?? '', record.modelRef ?? '']
-          .join(' ')
-          .toLowerCase();
-        if (!haystack.includes(search)) continue;
-      }
-      result.push({
-        record: sanitizeRunRecord(record),
-        possiblyInterrupted: isPossiblyInterrupted(record, row.updated_at),
-      });
-    }
-    return result;
-  }
-
-  function readRunSpec(runId: string): RunSpecResponseDto {
-    const record = readRunRecord(runId);
-    if (record === undefined) {
-      throw new ApiError(404, 'not_found', `运行不存在：${runId}`);
-    }
-    const read = readJsonFileSafe<unknown>(path.join(runDirOf(runId), 'spec.json'));
-    if (!read.ok) {
-      throw new ApiError(500, 'internal', `运行 ${runId} 的 Spec 快照缺失或损坏`);
-    }
-    const spec = parseWorkflowSpec(read.data, { knownTemplates: knownTemplateRegistry });
-    const specHash = computeSpecHash(spec);
-    return {
-      runId,
-      specId: spec.id,
-      ...(record.specRevision !== undefined ? { specRevision: record.specRevision } : {}),
-      specHash,
-      spec,
-      mermaid: exportWorkflowMermaid(spec, specHash),
-      source: 'snapshot',
-    };
-  }
-
-  function getRunDetail(runId: string): RunDetailDto {
-    const record = readRunRecord(runId);
-    if (record === undefined) {
-      throw new ApiError(404, 'not_found', `运行不存在：${runId}`);
-    }
-    const runDir = runDirOf(runId);
-    const stateRead = readStateSnapshotSafe(runDir);
-    const state = stateRead.ok && stateRead.data !== undefined ? stateRead.data.state : {};
-    const specRead = readJsonFileSafe<unknown>(path.join(runDir, 'spec.json'));
-    let spec: WorkflowSpec;
-    let specSnapshotWarning: string | undefined;
-    if (specRead.ok) {
-      spec = parseWorkflowSpec(specRead.data, { knownTemplates: knownTemplateRegistry });
-    } else {
-      const effective = getEffectiveWorkflowSpec(record.specId);
-      if (effective === undefined) {
-        throw new ApiError(500, 'internal', `运行 ${runId} 的 Spec 快照不可读`);
-      }
-      spec = effective.spec;
-      specSnapshotWarning = 'Spec 快照缺失或损坏，当前展示为工作流最新定义，可能与本次运行不一致';
-    }
-    const specHash = computeSpecHash(spec);
-    const mermaid = exportWorkflowMermaid(spec, specHash);
-
-    let versions: VersionSummaryDto[] = [];
-    try {
-      const store = new VersionStore({ runDir, runId, owner, now });
-      versions = store.listVersions().map((row) => ({
-        versionName: row.versionName,
-        versionNo: row.versionNo,
-        fingerprint: row.fingerprint,
-        createdAt: row.createdAt,
-        manifest: row.manifest,
-      }));
-    } catch (error) {
-      logger.error(`读取版本列表失败：${runId}`, error);
-    }
-
-    const workLogs: WorkLogRecord[] = [];
-    for (const row of listIndexedWorkLogs(owner, runId)) {
-      try {
-        const log = parseWorkLogRecord(JSON.parse(row.recordJson));
-        if (log.error !== undefined) {
-          const cleanMessage = sanitize(log.error.message);
-          workLogs.push(
-            cleanMessage === log.error.message
-              ? log
-              : { ...log, error: { ...log.error, message: cleanMessage } },
-          );
-        } else {
-          workLogs.push(log);
-        }
-      } catch {
-        // Skip corrupt work log rows; the report degrades gracefully.
-      }
-    }
-
-    const approvalRows = approvals.listByRun(runId).map(toApprovalDtoFromApproval);
-    const deletionRows = deletions.listByRun(runId).map(toApprovalDtoFromDeletion);
-
-    let plans: PlanRecord[] = [];
-    try {
-      plans = listPlanRecords(owner, runId);
-    } catch (error) {
-      logger.error(`读取计划记录失败：${runId}`, error);
-    }
-
-    const childRows = owner
-      .prepare('SELECT record_json FROM runs WHERE parent_run_id = ? ORDER BY updated_at ASC, id ASC')
-      .all(runId) as Array<{ record_json: string }>;
-    const children: RunRecord[] = [];
-    for (const row of childRows) {
-      try {
-        const parsed = RunRecordSchema.safeParse(JSON.parse(row.record_json));
-        if (parsed.success) children.push(sanitizeRunRecord(parsed.data as RunRecord));
-      } catch {
-        // ignore corrupt child record
-      }
-    }
-
-    const events = listRunEventsForRun(owner, runId);
-    const eventStatus = new Map<string, NodeGraphStatus>();
-    for (const event of events) {
-      if (!isPlainObject(event.data)) continue;
-      const nodeId = typeof event.data.nodeId === 'string' ? event.data.nodeId : undefined;
-      if (nodeId === undefined) continue;
-      if (event.type === 'node.started') eventStatus.set(nodeId, 'running');
-      else if (event.type === 'node.completed') eventStatus.set(nodeId, 'completed');
-      else if (event.type === 'node.failed') eventStatus.set(nodeId, 'failed');
-      else if (event.type === 'node.retried') eventStatus.set(nodeId, 'retried');
-      else if (event.type === 'node.abandoned') eventStatus.set(nodeId, 'abandoned');
-    }
-
-    const nodes: GraphNodeDto[] = spec.nodes.map((node) => {
-      const logs = workLogs.filter((log) => log.nodeId === node.id);
-      const lastLog = logs[logs.length - 1];
-      const executions = new Set(logs.map((log) => log.executionKey)).size;
-      let status: NodeGraphStatus = eventStatus.get(node.id) ?? 'idle';
-      if (!eventStatus.has(node.id) && lastLog !== undefined) {
-        status =
-          lastLog.outcome === 'completed'
-            ? 'completed'
-            : lastLog.outcome === 'abandoned'
-              ? 'abandoned'
-              : lastLog.outcome === 'failed'
-                ? 'failed'
-                : lastLog.outcome === 'cancelled'
-                  ? 'failed'
-                  : lastLog.outcome === 'budget_exhausted'
-                    ? 'failed'
-                    : 'completed';
-      }
-      return {
-        id: node.id,
-        type: node.type as NodeType,
-        ...('role' in node && typeof node.role === 'string' ? { role: node.role } : {}),
-        label: nodeLabel(node),
-        entry: spec.entry === node.id,
-        status,
-        executions,
-        attempts: new Set(logs.map((log) => log.attemptKey)).size,
-        ...(lastLog !== undefined
-          ? {
-              lastOutcome: lastLog.outcome,
-              lastDurationMs: lastLog.durationMs,
-              context: {
-                contextKey: lastLog.contextKey,
-                executionKey: lastLog.executionKey,
-                attemptKey: lastLog.attemptKey,
-                attempt: lastLog.attempt,
-              },
-            }
-          : {}),
-      };
-    });
-    const edges: GraphEdgeDto[] = spec.edges.map((edge) => ({
-      from: edge.from,
-      to: edge.to,
-      ...(edge.when !== undefined ? { when: edge.when } : {}),
-      ...(edge.label !== undefined ? { label: edge.label } : {}),
-    }));
-
-    return {
-      record: sanitizeRunRecord(record),
-      possiblyInterrupted: isPossiblyInterrupted(record),
-      state,
-      spec,
-      specHash,
-      ...(record.specRevision !== undefined ? { specRevision: record.specRevision } : {}),
-      graph: { nodes, edges, mermaid },
-      versions,
-      workLogs,
-      approvals: approvalRows,
-      deletionApprovals: deletionRows,
-      plans,
-      children,
-      findings: findingsFromState(state),
-      fixes: fixesFromState(state),
-      reportAvailable: fs.existsSync(runDir),
-      eventsCount: events.length,
-      ...(specSnapshotWarning !== undefined ? { specSnapshotWarning } : {}),
-    };
-  }
-
-  function envelopeForRow(
-    runId: string,
-    row: ReturnType<typeof listRunEventsForRun>[number],
-  ): EventEnvelopeV1 {
-    const record = readIndexedRunRecord(owner, runId);
-    return createEventEnvelope({
-      runId,
-      ...(record?.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
-      seq: row.seq,
-      ts: row.createdAt,
-      type: row.type,
-      data: row.data,
-    });
-  }
-
-  function listRunEvents(runId: string, after = -1): EventEnvelopeV1[] {
-    const record = readIndexedRunRecord(owner, runId);
-    return listRunEventsForRun(owner, runId, { afterSeq: after }).map((row) =>
-      createEventEnvelope({
-        runId,
-        ...(record?.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
-        seq: row.seq,
-        ts: row.createdAt,
-        type: row.type,
-        data: row.data,
-      }),
-    );
-  }
+  const runDetail = createRunDetailService({
+    owner,
+    now,
+    logger,
+    sanitize,
+    approvals,
+    deletions,
+    knownTemplates: knownTemplateRegistry,
+    runDirOf,
+    getEffectiveWorkflowSpec,
+    isActiveRun: (runId) => activeRuns.has(runId),
+  });
+  const {
+    readRunRecord,
+    isPossiblyInterrupted,
+    listRunSummaries,
+    readRunSpec,
+    getRunDetail,
+    envelopeForRow,
+    listRunEvents,
+  } = runDetail;
 
   // -------------------------------------------------------------------------
   // Run control helpers
@@ -1154,7 +601,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     resolveTemplate: (id: string) => WorkflowSpec | undefined;
     knownTemplates: Readonly<Record<string, WorkflowSpec>>;
   } {
-    const runtimeSettings = safeSettings();
+    const runtimeSettings = settings.readStrict();
     return {
       owner,
       core: corePort,
@@ -1181,7 +628,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     controller: AbortController,
     promise: Promise<unknown>,
     sessionId?: string,
-  ): void {
+  ): ActiveTask {
     const task: ActiveTask = {
       runId,
       kind,
@@ -1198,6 +645,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
         logger.error(`后台任务失败（${kind} ${runId}）`, sanitize(error instanceof Error ? error.message : String(error)));
       },
     );
+    return task;
   }
 
   function cleanupTask(task: ActiveTask): void {
@@ -1217,7 +665,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
   }
 
   async function startRun(params: StartRunParams): Promise<StartedRun> {
-    const effectiveSettings = safeSettingsForRun();
+    const effectiveSettings = settings.readStrict();
     const runId = uniqueRunId();
     const controller = new AbortController();
     const modelRef =
@@ -1251,13 +699,13 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     return { runId, promise };
   }
 
-  function startSessionRound(input: {
+  async function startSessionRound(input: {
     readonly sessionId: string;
     readonly message: string;
     readonly cliRound?: number;
     readonly cliRoundsMode?: 'up-to' | 'exact';
     readonly severeOnly?: boolean;
-  }): StartedSessionRound {
+  }): Promise<StartedSessionRound> {
     const session = sessionService.readSession(input.sessionId);
     if (session === undefined) {
       throw new ApiError(404, 'not_found', `会话不存在：${input.sessionId}`);
@@ -1276,7 +724,8 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
         throw new ApiError(409, 'conflict', `会话 ${input.sessionId} 正在运行另一轮`);
       }
     }
-    const activeSettings = safeSettingsForRun();
+    const activeSettings = settings.readStrict();
+    applySessionSettings(activeSettings);
     // Validate the version seed before answering 202; seed hash mismatches
     // would otherwise only reject asynchronously in the background task.
     sessionService.resumeSession(input.sessionId);
@@ -1299,7 +748,31 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
       runId,
       signal: controller.signal,
     });
-    registerTask(runId, 'session_round', controller, promise, input.sessionId);
+    const task = registerTask(runId, 'session_round', controller, promise, input.sessionId);
+    // Only answer 202 once the round has been accepted (run record persisted or
+    // still running). Immediate pre-acceptance failures (lock/validation/hash)
+    // reject before any run exists; surface them as a 4xx/5xx error envelope
+    // instead of returning a runId that can never be fetched.
+    let failure: { readonly error: unknown } | undefined;
+    const settled = promise.then(
+      () => undefined,
+      (error) => {
+        failure = { error };
+      },
+    );
+    await Promise.race([
+      settled,
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 0);
+        const handle = timer as { unref?: () => void };
+        handle.unref?.();
+      }),
+    ]);
+    if (failure !== undefined && readRunRecord(runId) === undefined) {
+      cleanupTask(task);
+      throw failure.error;
+    }
+    void promise.catch(() => undefined);
     return { runId, roundNo, promise };
   }
 
@@ -1333,7 +806,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     if (readRunRecord(parentRunId) === undefined) {
       throw new ApiError(404, 'not_found', `运行不存在：${parentRunId}`);
     }
-    const effectiveSettings = safeSettings();
+    const effectiveSettings = settings.readStrict();
     const newRunId = uniqueRunId();
     const controller = new AbortController();
     const promise = restartFromVersion({
@@ -1351,6 +824,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
       ...(request.disableExec !== undefined ? { disableExec: request.disableExec } : {}),
       ...(request.thinking !== undefined ? { thinking: request.thinking } : {}),
       ...(request.permissionMode !== undefined ? { permissionMode: request.permissionMode } : {}),
+      ...(request.modelRef !== undefined ? { modelRef: request.modelRef } : {}),
       defaultModelRef:
         request.modelRef ?? effectiveSettings.modelRef ?? options.defaultModelRef ?? 'default',
       signal: controller.signal,
@@ -1476,9 +950,9 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
   ): boolean {
     if (activeRuns.has(runId)) return false;
     const controller = new AbortController();
-    const effectiveSettings = safeSettings();
     let promise: Promise<RunWorkflowResult>;
     try {
+      const effectiveSettings = settings.readStrict();
       promise = resumeWorkflow({
         ...commonRunOptions(),
         runId,
@@ -1488,7 +962,10 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
         now,
       });
     } catch (error) {
-      logger.error(`恢复运行失败：${runId}`, error);
+      logger.error(
+        `恢复运行失败：${runId}`,
+        sanitize(error instanceof Error ? error.message : String(error)),
+      );
       return false;
     }
     registerTask(runId, 'resume', controller, promise);
@@ -1631,11 +1108,14 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     sanitize,
     trackSse,
     settingsSnapshot: settingsDto,
+    refreshSessionSettings,
+    sessionRoleMemoryAttached,
     refreshWorkflows,
     getWorkflowFileErrors,
     getWorkflow,
     listWorkflows,
     getEffectiveWorkflowSpec,
+    getKnownTemplates,
     listWorkspaces: readWorkspaces,
     addWorkspace,
     removeWorkspace,

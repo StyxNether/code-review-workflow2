@@ -1,6 +1,8 @@
 import path from 'node:path';
 import type { Context, Hono } from 'hono';
 import {
+  FindingSchema,
+  FixItemSchema,
   readStateSnapshotSafe,
   type Finding,
   type FixItem,
@@ -10,24 +12,41 @@ import {
   type UsageRunSummaryDto,
 } from '@crw2/workflow';
 import type { ServerContext } from '../context.js';
+import { ApiError } from '../errors.js';
+import { parseQueryInt } from '../http.js';
+
+const DEFAULT_REVIEWS_LIMIT = 50;
+const MAX_REVIEWS_LIMIT = 200;
 
 function stateFindings(state: Record<string, unknown>): { findings: Finding[]; fixes: FixItem[] } {
   const review = state.review_result;
-  const findings =
+  const rawFindings =
     review !== null &&
     typeof review === 'object' &&
     !Array.isArray(review) &&
     Array.isArray((review as { findings?: unknown }).findings)
-      ? ((review as { findings: Finding[] }).findings ?? [])
+      ? ((review as { findings: unknown[] }).findings ?? [])
       : [];
+  // Validate stored findings/fixes: malformed rows (e.g. non-string location)
+  // must not crash sorting or leak unvalidated fields through the API.
+  const findings: Finding[] = [];
+  for (const item of rawFindings) {
+    const parsed = FindingSchema.safeParse(item);
+    if (parsed.success) findings.push(parsed.data);
+  }
   const fixesState = state.fixes;
-  const fixes =
+  const rawFixes =
     fixesState !== null &&
     typeof fixesState === 'object' &&
     !Array.isArray(fixesState) &&
     Array.isArray((fixesState as { fixes?: unknown }).fixes)
-      ? ((fixesState as { fixes: FixItem[] }).fixes ?? [])
+      ? ((fixesState as { fixes: unknown[] }).fixes ?? [])
       : [];
+  const fixes: FixItem[] = [];
+  for (const item of rawFixes) {
+    const parsed = FixItemSchema.safeParse(item);
+    if (parsed.success) fixes.push(parsed.data);
+  }
   return { findings, fixes };
 }
 
@@ -35,14 +54,27 @@ function stateFindings(state: Record<string, unknown>): { findings: Finding[]; f
 export function registerReviewsAndUsageRoutes(app: Hono, ctx: ServerContext): void {
   app.get('/api/reviews', (c: Context) => {
     const runIdFilter = c.req.query('runId');
+    const limitRaw = parseQueryInt(c.req.query('limit'), 'limit');
+    const offsetRaw = parseQueryInt(c.req.query('offset'), 'offset');
+    const limit = limitRaw ?? DEFAULT_REVIEWS_LIMIT;
+    const offset = offsetRaw ?? 0;
+    if (limit < 1 || limit > MAX_REVIEWS_LIMIT) {
+      throw new ApiError(
+        422,
+        'validation_failed',
+        `limit 必须是 1–${MAX_REVIEWS_LIMIT} 的整数`,
+      );
+    }
     const summaries = ctx
       .listRunSummaries()
       .filter(
         (item) =>
           runIdFilter === undefined || runIdFilter === '' || item.record.id === runIdFilter,
       );
+    const total = summaries.length;
+    const page = summaries.slice(offset, offset + limit);
     const reviews: ReviewSummaryDto[] = [];
-    for (const item of summaries.slice(0, 200)) {
+    for (const item of page) {
       const record = item.record;
       const snapshot = readStateSnapshotSafe(path.join(ctx.runsRoot, record.id));
       const state = snapshot.ok && snapshot.data !== undefined ? snapshot.data.state : {};
@@ -68,7 +100,7 @@ export function registerReviewsAndUsageRoutes(app: Hono, ctx: ServerContext): vo
         versions: versionRows.map((row) => row.version_name),
       });
     }
-    const response: ReviewsResponseDto = { reviews };
+    const response: ReviewsResponseDto = { reviews, total, limit, offset };
     return c.json(response);
   });
 

@@ -117,7 +117,7 @@ export async function createServerApp(options: ServerOptions): Promise<ServerApp
   registerMemoryRoutes(app, ctx);
   registerReviewsAndUsageRoutes(app, ctx);
 
-  app.notFound((c: Context) => {
+  app.notFound(async (c: Context) => {
     if (c.req.path.startsWith('/api/')) {
       const mapped = mapError(
         new ApiError(404, 'not_found', `接口不存在：${c.req.path}`),
@@ -127,9 +127,19 @@ export async function createServerApp(options: ServerOptions): Promise<ServerApp
     }
     const method = c.req.method;
     if (method === 'GET' || method === 'HEAD') {
-      const asset = serveWebAsset(ctx.webDistDir, c.req.path);
+      let asset: Response | undefined;
+      try {
+        asset = await serveWebAsset(ctx.webDistDir, c.req.path);
+      } catch {
+        asset = undefined;
+      }
       if (asset !== undefined) return asset;
-      const hasDist = serveWebAsset(ctx.webDistDir, '/') !== undefined;
+      let hasDist = false;
+      try {
+        hasDist = (await serveWebAsset(ctx.webDistDir, '/')) !== undefined;
+      } catch {
+        hasDist = false;
+      }
       if (!hasDist) {
         return new Response(
           'Web 前端构建产物不存在：请先运行 pnpm --filter @crw2/web build 后重启服务。',

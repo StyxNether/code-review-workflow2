@@ -5,10 +5,12 @@ import {
   ScriptedChatModel,
   closeAllSqliteOwners,
   computeSpecHash,
+  createFakeCoreRuntime,
   parseWorkflowSpec,
 } from '@crw2/workflow';
 import {
   cleanupTestResources,
+  createBlockingChatModel,
   fence,
   makeTempDir,
   startTestServer,
@@ -365,11 +367,14 @@ describe('M5 server sessions: create, run round, resume, workspace binding, revi
   });
 
   it('cancels an active session round and reports the cancelled round', async () => {
-    const slowModel = new ScriptedChatModel(
-      [{ content: fence({ intent: 'ask', reply: '迟到的回复' }) }],
-      { delayMs: 200 },
-    );
-    const server = await startTestServer({ model: slowModel });
+    const dir = makeTempDir();
+    const gate = createBlockingChatModel([
+      { content: fence({ intent: 'ask', reply: '迟到的回复' }) },
+    ]);
+    const server = await startTestServer({
+      dir,
+      core: createFakeCoreRuntime({ llm: gate.model, appHome: dir }),
+    });
     const created = await server.json<{ session: { id: string } }>('/api/sessions', {
       method: 'POST',
       body: {},
@@ -380,13 +385,16 @@ describe('M5 server sessions: create, run round, resume, workspace binding, revi
       body: { message: '慢任务' },
     });
     expect(start.status).toBe(202);
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    const cancel = await server.json<{
+    await gate.entered;
+    const cancelPromise = server.json<{
       sessionId: string;
       cancelled: boolean;
       runId?: string;
       status?: string;
     }>(`/api/sessions/${sessionId}/cancel`, { method: 'POST', body: {} });
+    await gate.aborted;
+    gate.release();
+    const cancel = await cancelPromise;
     expect(cancel.status).toBe(200);
     expect(cancel.body).toMatchObject({ sessionId, cancelled: true, runId: start.body.runId });
     const after = await waitUntil(async () => {
@@ -412,6 +420,61 @@ describe('M5 server sessions: create, run round, resume, workspace binding, revi
     expect(cancelMissing.body.error.code).toBe('not_found');
   });
 });
+
+function writeSpecPatchDemoWorkflow(dir: string): { baseRevisionId: string } {
+  const specRaw = {
+    specVersion: 1,
+    id: 'spec-patch-demo',
+    name: '运行时补丁演示',
+    description: 'original description',
+    roles: [
+      {
+        id: 'patcher',
+        prompt: '提案者',
+        tools: ['propose_spec_patch', 'read_file'],
+        permissions: 'auto',
+      },
+    ],
+    state: {
+      result: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+    },
+    nodes: [
+      { id: 'propose', type: 'agent', role: 'patcher', task: '提出 Spec 补丁', outputs: ['result'] },
+    ],
+    edges: [],
+    entry: 'propose',
+    limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 5, maxTotalTokens: 100_000 },
+  };
+  const specHash = computeSpecHash(parseWorkflowSpec(specRaw));
+  const baseRevisionId = `rev_base_${specHash.replace(/^sha256:/, '').slice(0, 12)}`;
+  fs.mkdirSync(path.join(dir, 'workflows'), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, 'workflows', 'spec-patch-demo.json'),
+    JSON.stringify(specRaw, null, 2),
+  );
+  return { baseRevisionId };
+}
+
+function proposeThenCompleteModel(baseRevisionId: string): ScriptedChatModel {
+  return new ScriptedChatModel((callIndex, messages) => {
+    if (messages.some((message) => message.role === 'tool' && message.name === 'propose_spec_patch')) {
+      return { content: '补丁提案完成' };
+    }
+    return {
+      toolCalls: [
+        {
+          id: `p-${callIndex + 1}`,
+          name: 'propose_spec_patch',
+          arguments: {
+            baseRevisionId,
+            patch: [{ op: 'replace', path: '/description', value: '运行中批准的新描述' }],
+            rationale: '运行中提出补丁',
+          },
+        },
+      ],
+    };
+  });
+}
 
 describe('M5 server workflows: runtime spec patch proposal waiter', () => {
   it('approves an agent-proposed patch through the workflows patch endpoint to resume the waiting run', async () => {
@@ -514,5 +577,125 @@ describe('M5 server workflows: runtime spec patch proposal waiter', () => {
     expect(types).toContain('spec.patch_proposed');
     expect(types).toContain('spec.patch_approved');
     expect(types[types.length - 1]).toBe('run.completed');
+  });
+
+  it('keeps a waiting spec patch alive when an unrelated run completes', async () => {
+    const dir = makeTempDir();
+    const { baseRevisionId } = writeSpecPatchDemoWorkflow(dir);
+    fs.writeFileSync(
+      path.join(dir, 'workflows', 'quick-demo.json'),
+      JSON.stringify({
+        specVersion: 1,
+        id: 'quick-demo',
+        name: '快速工作流',
+        roles: [],
+        state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+        nodes: [{ id: 'start', type: 'gate', condition: 'always' }],
+        edges: [],
+        entry: 'start',
+        limits: { maxNodeExecutions: 5, maxSteps: 10 },
+      }),
+    );
+    const model = proposeThenCompleteModel(baseRevisionId);
+    const server = await startTestServer({ dir, model });
+
+    const startA = await server.json<{ runId: string }>('/api/runs', {
+      method: 'POST',
+      body: { workflowId: 'spec-patch-demo' },
+    });
+    expect(startA.status).toBe(202);
+    const proposed = await waitUntil(async () => {
+      const res = await server.json<{
+        patches: Array<{ id: string; status: string }>;
+      }>('/api/workflows/spec-patch-demo/patches');
+      return res.body.patches.find((item) => item.status === 'proposed');
+    });
+
+    // An unrelated run finishes while A waits on the spec patch approval.
+    const startB = await server.json<{ runId: string }>('/api/runs', {
+      method: 'POST',
+      body: { workflowId: 'quick-demo' },
+    });
+    expect(startB.status).toBe(202);
+    await waitUntil(async () => {
+      const res = await server.json<{ record: { status: string } }>(
+        `/api/runs/${startB.body.runId}`,
+      );
+      return res.body.record.status === 'completed' ? true : undefined;
+    });
+
+    const approved = await server.json<{ status: string }>(
+      `/api/workflows/spec-patch-demo/patches/${proposed.id}/approve`,
+      { method: 'POST', body: { reason: '批准运行时补丁' } },
+    );
+    expect(approved.status).toBe(200);
+    expect(approved.body.status).toBe('approved');
+
+    const completed = await waitUntil(async () => {
+      const res = await server.json<{
+        record: { status: string };
+        state: { result?: string };
+      }>(`/api/runs/${startA.body.runId}`);
+      return res.body.record.status === 'completed' ? res.body : undefined;
+    });
+    expect(completed.state.result).toBe('补丁提案完成');
+  });
+
+  it('cancelling one run sharing a revision waiter keeps the sibling run resumable', async () => {
+    const dir = makeTempDir();
+    const { baseRevisionId } = writeSpecPatchDemoWorkflow(dir);
+    const model = proposeThenCompleteModel(baseRevisionId);
+    const server = await startTestServer({ dir, model });
+
+    const startA = await server.json<{ runId: string }>('/api/runs', {
+      method: 'POST',
+      body: { workflowId: 'spec-patch-demo' },
+    });
+    expect(startA.status).toBe(202);
+    const proposed = await waitUntil(async () => {
+      const res = await server.json<{
+        patches: Array<{ id: string; status: string }>;
+      }>('/api/workflows/spec-patch-demo/patches');
+      return res.body.patches.find((item) => item.status === 'proposed');
+    });
+
+    const startB = await server.json<{ runId: string }>('/api/runs', {
+      method: 'POST',
+      body: { workflowId: 'spec-patch-demo' },
+    });
+    expect(startB.status).toBe(202);
+    // tool.started is emitted right before the tool registers its approval waiter.
+    await waitUntil(async () => {
+      const res = await server.json<{
+        events: Array<{ type: string; data?: { name?: string } }>;
+      }>(`/api/runs/${startB.body.runId}/events`);
+      return res.body.events.some(
+        (event) => event.type === 'tool.started' && event.data?.name === 'propose_spec_patch',
+      )
+        ? true
+        : undefined;
+    });
+
+    const cancelled = await server.json<{ status: string; alreadyTerminal: boolean }>(
+      `/api/runs/${startB.body.runId}/cancel`,
+      { method: 'POST', body: {} },
+    );
+    expect(cancelled.status).toBe(200);
+    expect(cancelled.body).toMatchObject({ status: 'cancelled', alreadyTerminal: false });
+
+    const approved = await server.json<{ status: string }>(
+      `/api/workflows/spec-patch-demo/patches/${proposed.id}/approve`,
+      { method: 'POST', body: { reason: '批准运行时补丁' } },
+    );
+    expect(approved.status).toBe(200);
+    expect(approved.body.status).toBe('approved');
+
+    const completed = await waitUntil(async () => {
+      const res = await server.json<{ record: { status: string }; state: { result?: string } }>(
+        `/api/runs/${startA.body.runId}`,
+      );
+      return res.body.record.status === 'completed' ? res.body : undefined;
+    });
+    expect(completed.state.result).toBe('补丁提案完成');
   });
 });

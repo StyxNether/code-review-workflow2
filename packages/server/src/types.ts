@@ -1,4 +1,18 @@
-import type { CoreRuntimePort } from '@crw2/workflow';
+import type { CoreRuntimePort, WorkflowSpec } from '@crw2/workflow';
+
+export interface WorkflowEntry {
+  readonly id: string;
+  readonly spec: WorkflowSpec;
+  readonly source: 'builtin' | 'custom';
+  readonly specHash: string;
+}
+
+export interface EffectiveWorkflowSpec {
+  readonly spec: WorkflowSpec;
+  readonly specHash: string;
+  readonly revisionId?: string;
+  readonly source: 'builtin' | 'custom';
+}
 
 export interface ServerLogger {
   info(message: string): void;

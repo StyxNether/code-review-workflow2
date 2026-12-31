@@ -23,6 +23,7 @@ import {
   requireParam,
   setSessionCookie,
 } from '../http.js';
+import { workflowCatalogSummary } from './workflows.js';
 
 const APP_NAME = 'code-review-workflow2';
 const APP_VERSION = '0.1.0';
@@ -82,21 +83,7 @@ export function registerSystemRoutes(app: Hono, ctx: ServerContext): void {
   });
 
   app.get('/api/bootstrap', (c: Context) => {
-    const workflows = ctx.listWorkflows().map((entry) => {
-      const latest = ctx.specPatches.latestApproved(entry.id);
-      const revisions = ctx.specPatches.list(entry.id);
-      return {
-        id: entry.id,
-        name: entry.spec.name,
-        ...(entry.spec.description !== undefined ? { description: entry.spec.description } : {}),
-        tags: entry.spec.metadata?.tags ?? [],
-        source: entry.source,
-        specHash: latest?.specHash ?? entry.specHash,
-        ...(latest !== undefined ? { latestRevisionId: latest.id } : {}),
-        revisionCount: revisions.length,
-        pendingPatches: revisions.filter((revision) => revision.status === 'proposed').length,
-      };
-    });
+    const workflows = ctx.listWorkflows().map((entry) => workflowCatalogSummary(ctx, entry));
     const config = ctx.settingsSnapshot();
     const body: BootstrapDto = {
       app: {
@@ -123,6 +110,7 @@ export function registerSystemRoutes(app: Hono, ctx: ServerContext): void {
     const raw = await readJsonBody(c);
     const patch = parseWith(ConfigUpdateRequestSchema, raw, '配置更新校验失败');
     ctx.settings.update(patch);
+    ctx.refreshSessionSettings();
     const snapshot: SettingsSnapshotDto = ctx.settingsSnapshot();
     return c.json(snapshot);
   });
@@ -130,7 +118,7 @@ export function registerSystemRoutes(app: Hono, ctx: ServerContext): void {
   app.post('/api/config/test', async (c: Context) => {
     const raw = await readJsonBody(c, { allowEmpty: true });
     const body = parseWith(ConfigTestRequestSchema, raw, '连通性测试参数不正确');
-    const settings = ctx.settingsSnapshot().settings;
+    const settings = ctx.settings.readStrict();
     const modelRef = body.modelRef ?? settings.modelRef ?? 'default';
     if (!ctx.coreAvailable) {
       throw new ApiError(503, 'core_unavailable', '核心运行时不可用：请先同步并启用真实 core');
@@ -159,6 +147,7 @@ export function registerSystemRoutes(app: Hono, ctx: ServerContext): void {
 
   app.post('/api/config/import-legacy', (c: Context) => {
     const result = ctx.settings.importLegacy();
+    ctx.refreshSessionSettings();
     const response: LegacyImportResponseDto = result;
     return c.json(response);
   });

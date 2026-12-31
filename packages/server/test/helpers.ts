@@ -4,7 +4,13 @@ import path from 'node:path';
 import {
   createFakeCoreRuntime,
   ScriptedChatModel,
+  ScriptedModelError,
+  type ChatMessage,
+  type ChatModelInvokeOptions,
+  type ChatModelPort,
+  type ChatModelResponse,
   type CoreRuntimePort,
+  type ScriptedModelEntry,
 } from '@crw2/workflow';
 import { createServerApp, type ServerAppHandle, type ServerOptions } from '../src/index.js';
 
@@ -59,6 +65,98 @@ export async function cleanupTestResources(): Promise<void> {
       // best-effort temp cleanup
     }
   }
+}
+
+export interface BlockingChatModelHandle {
+  readonly model: ChatModelPort;
+  /** Resolves once the blocked invocation starts. */
+  readonly entered: Promise<void>;
+  /** Resolves once the blocked invocation observes cancellation. */
+  readonly aborted: Promise<void>;
+  readonly base: ScriptedChatModel;
+  release(): void;
+}
+
+/**
+ * Wraps ScriptedChatModel so one invocation blocks until release() or the
+ * runtime aborts its signal. Tests use `entered` as a deterministic fence
+ * before cancelling instead of relying on fixed sleeps.
+ */
+export function createBlockingChatModel(
+  script: readonly ScriptedModelEntry[],
+  options: { readonly blockCallIndex?: number } = {},
+): BlockingChatModelHandle {
+  const blockCallIndex = options.blockCallIndex ?? 0;
+  const inner = new ScriptedChatModel(script);
+  let invocationCount = 0;
+  let released = false;
+  let pendingFinish: (() => void) | undefined;
+  let enteredResolve!: () => void;
+  let abortedResolve!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    enteredResolve = resolve;
+  });
+  const aborted = new Promise<void>((resolve) => {
+    abortedResolve = resolve;
+  });
+  const model: ChatModelPort = {
+    modelRef: inner.modelRef,
+    model: inner.model,
+    invoke(messages: readonly ChatMessage[], invokeOptions: ChatModelInvokeOptions = {}) {
+      const index = invocationCount;
+      invocationCount += 1;
+      if (index !== blockCallIndex) return inner.invoke(messages, invokeOptions);
+      enteredResolve();
+      return new Promise<ChatModelResponse>((resolve, reject) => {
+        const signal = invokeOptions.signal;
+        let settled = false;
+        function cleanup(): void {
+          signal?.removeEventListener('abort', onAbort);
+          if (pendingFinish === finish) pendingFinish = undefined;
+        }
+        function failCancelled(): void {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new ScriptedModelError('cancelled', '模型调用已取消', false));
+        }
+        function onAbort(): void {
+          abortedResolve();
+          failCancelled();
+        }
+        function finish(): void {
+          if (settled) return;
+          if (signal?.aborted === true) {
+            failCancelled();
+            return;
+          }
+          settled = true;
+          cleanup();
+          void inner.invoke(messages, invokeOptions).then(resolve, reject);
+        }
+        if (signal?.aborted === true) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort, { once: true });
+        if (released) finish();
+        else pendingFinish = finish;
+      });
+    },
+    stream(messages, invokeOptions) {
+      return inner.stream(messages, invokeOptions);
+    },
+  };
+  return {
+    model,
+    entered,
+    aborted,
+    base: inner,
+    release() {
+      released = true;
+      pendingFinish?.();
+    },
+  };
 }
 
 export async function startTestServer(options: {
@@ -141,6 +239,11 @@ export async function waitUntil<T>(
   }
 }
 
+/** Deterministic event-loop barrier (replaces fixed sleeps in async side-effect checks). */
+export function flushEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 export function startSseReader(res: Response): {
   readUntil(predicate: (text: string) => boolean, timeoutMs?: number): Promise<string>;
   close(): Promise<void>;
@@ -158,12 +261,15 @@ export function startSseReader(res: Response): {
         if (remaining <= 0) {
           throw new Error(`SSE 等待超时；已收到：${buffer.slice(-600)}`);
         }
-        const result = await Promise.race([
-          reader.read(),
-          new Promise<{ timeout: true }>((resolve) => {
-            setTimeout(() => resolve({ timeout: true }), remaining);
-          }),
-        ]);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<{ timeout: true }>((resolve) => {
+          timer = setTimeout(() => resolve({ timeout: true }), remaining);
+        });
+        const result = await Promise.race([reader.read(), timeout]);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
         if ('timeout' in result) {
           throw new Error(`SSE 等待超时；已收到：${buffer.slice(-600)}`);
         }

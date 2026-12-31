@@ -68,24 +68,49 @@ export interface SseStreamOptions {
  * SQLite, sends 15s heartbeat comments, and disconnects slow consumers so they
  * reconnect with `Last-Event-ID` and replay from the durable event table
  * instead of losing events.
+ *
+ * Buffer accounting tracks frames that have not been consumed yet: frames are
+ * held in our own pending queue and pumped into the stream only when the
+ * consumer is ready (desiredSize > 0). This avoids counting the stream's
+ * internal queue baselines and keeps heartbeats from buffering unbounded on a
+ * stuck consumer.
  */
 export function createSseResponse(options: SseStreamOptions): { response: Response; close(): void } {
   const encoder = new TextEncoder();
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
   let closed = false;
   let lastSent = options.initialAfter;
-  let queuedFrames = 0;
+  const pending: string[] = [];
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let unsubscribe: () => void = () => undefined;
   let replaying = false;
+  // When a replay is truncated by replayBudget, the remaining pending frames
+  // must still reach the client before the stream closes; live events stop
+  // being accepted (the client reconnects with Last-Event-ID for the rest).
+  let finishWhenDrained = false;
 
   const cleanup = (): void => {
     if (closed) return;
     closed = true;
-    if (heartbeat !== undefined) clearInterval(heartbeat);
-    unsubscribe();
-    options.signal?.removeEventListener('abort', onAbort);
-    options.onClose?.();
+    if (heartbeat !== undefined) {
+      clearInterval(heartbeat);
+      heartbeat = undefined;
+    }
+    try {
+      unsubscribe();
+    } catch {
+      // A failing unsubscribe must not prevent the remaining teardown.
+    }
+    try {
+      options.signal?.removeEventListener('abort', onAbort);
+    } catch {
+      // Best-effort listener removal.
+    }
+    try {
+      options.onClose?.();
+    } catch {
+      // Subscriber cleanup must not prevent stream teardown.
+    }
   };
 
   const closeController = (): void => {
@@ -100,7 +125,9 @@ export function createSseResponse(options: SseStreamOptions): { response: Respon
   };
 
   const terminate = (): void => {
+    finishWhenDrained = false;
     cleanup();
+    pending.length = 0;
     closeController();
   };
 
@@ -113,35 +140,68 @@ export function createSseResponse(options: SseStreamOptions): { response: Respon
     }
   }
 
-  const stream = new ReadableStream<Uint8Array>({
-    start(ctrl) {
-      controller = ctrl;
-    },
-    pull() {
-      if (queuedFrames > 0) queuedFrames -= 1;
-    },
-    cancel() {
-      cleanup();
-    },
-  });
+  /**
+   * Number of frames not yet consumed: our pending queue plus the single frame
+   * that may already sit in the stream's internal buffer (highWaterMark = 1).
+   */
+  const queuedFrames = (): number => {
+    if (controller === undefined) return pending.length;
+    const desired = controller.desiredSize;
+    const inStream = desired !== null && desired <= 0 ? 1 : 0;
+    return pending.length + inStream;
+  };
 
-  const enqueueText = (text: string, skipLimit = false): void => {
+  const pump = (): void => {
     if (closed || controller === undefined) return;
-    try {
-      controller.enqueue(encoder.encode(text));
-      if (skipLimit) return;
-      queuedFrames += 1;
-      // Slow consumer: drop the connection; durable replay recovers on reconnect.
-      if (queuedFrames > options.bufferLimit) {
+    while (pending.length > 0) {
+      const desired = controller.desiredSize;
+      if (desired === null || desired <= 0) return;
+      const text = pending.shift()!;
+      try {
+        controller.enqueue(encoder.encode(text));
+      } catch {
         terminate();
+        return;
       }
-    } catch {
-      terminate();
+    }
+    if (finishWhenDrained) {
+      finishWhenDrained = false;
+      cleanup();
+      closeController();
     }
   };
 
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(ctrl) {
+        controller = ctrl;
+      },
+      pull() {
+        pump();
+      },
+      cancel() {
+        finishWhenDrained = false;
+        cleanup();
+        controller = undefined;
+        pending.length = 0;
+      },
+    },
+    { highWaterMark: 1 },
+  );
+
+  const enqueueText = (text: string, skipLimit = false): void => {
+    if (closed || controller === undefined) return;
+    pending.push(text);
+    if (!skipLimit && queuedFrames() > options.bufferLimit) {
+      // Slow consumer: drop the connection; durable replay recovers on reconnect.
+      terminate();
+      return;
+    }
+    pump();
+  };
+
   const sendEnvelope = (event: EventEnvelopeV1): void => {
-    if (closed || replaying) return;
+    if (closed || replaying || finishWhenDrained) return;
     if (event.runId !== options.runId) return;
     if (event.seq <= lastSent) return;
     lastSent = event.seq;
@@ -149,15 +209,15 @@ export function createSseResponse(options: SseStreamOptions): { response: Respon
   };
 
   if (!closed && !(options.signal?.aborted === true)) {
-    unsubscribe = options.subscribe(sendEnvelope);
-    // Replay after subscribing so events published during replay are not lost;
-    // monotonic `lastSent` skips duplicates. Replay bursts bypass the slow
-    // consumer limit so a reconnect catches up in one pass.
-    replaying = true;
-    const replayBudget = Math.max(1000, options.bufferLimit * 4);
-    let replayed = 0;
     let replayTruncated = false;
     try {
+      unsubscribe = options.subscribe(sendEnvelope);
+      // Replay after subscribing so events published during replay are not lost;
+      // monotonic `lastSent` skips duplicates. Replay bursts bypass the slow
+      // consumer limit so a reconnect catches up in one pass, bounded by budget.
+      replaying = true;
+      const replayBudget = Math.max(1000, options.bufferLimit * 4);
+      let replayed = 0;
       for (const event of options.replay()) {
         if (closed) break;
         if (event.runId !== options.runId) continue;
@@ -170,19 +230,39 @@ export function createSseResponse(options: SseStreamOptions): { response: Respon
         enqueueText(formatDurableSse(event), true);
         replayed += 1;
       }
+    } catch (error) {
+      replaying = false;
+      terminate();
+      throw error;
     } finally {
       replaying = false;
     }
     if (replayTruncated) {
       // Large histories page via reconnect + Last-Event-ID so a single replay
-      // never buffers unbounded frames in memory.
-      terminate();
+      // never buffers unbounded frames in memory. Deliver every frame already
+      // queued for this page before closing, then let the client reconnect
+      // from the last delivered seq.
+      finishWhenDrained = true;
+      try {
+        unsubscribe();
+      } catch {
+        // A failing unsubscribe must not prevent draining the queued replay.
+      }
+      unsubscribe = () => undefined;
+      pump();
     } else if (!closed) {
       heartbeat = setInterval(() => {
-        enqueueText(': heartbeat\n\n', true);
+        if (closed || controller === undefined) return;
+        const desired = controller.desiredSize;
+        // Only emit heartbeats when the consumer is ready for the next frame;
+        // a stuck consumer must not accumulate unbounded heartbeat chunks.
+        if (desired === null || desired <= 0) return;
+        enqueueText(': heartbeat\n\n');
       }, options.heartbeatMs);
       const timer = heartbeat as { unref?: () => void };
       timer.unref?.();
+    } else {
+      terminate();
     }
   } else {
     terminate();

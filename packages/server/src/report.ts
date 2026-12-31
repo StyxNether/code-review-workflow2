@@ -3,7 +3,6 @@ import {
   StagingError,
   VersionStore,
   assertVersionName,
-  redactSecrets,
   type ApprovalDto,
   type FixItem,
   type Finding,
@@ -16,6 +15,7 @@ import {
   type WorkflowSpec,
   type SqliteConnectionOwner,
 } from '@crw2/workflow';
+import { sanitizeText } from './errors.js';
 
 export interface ReportInput {
   readonly record: RunRecord;
@@ -27,12 +27,25 @@ export interface ReportInput {
   readonly plans: readonly PlanRecord[];
   readonly children: readonly RunRecord[];
   readonly generatedAt: string;
+  /** Route-level sanitizer (secrets + home/app data paths); defaults to sanitizeText. */
+  readonly sanitize?: (text: string) => string;
 }
 
-function safe(text: unknown, max = 2000): string {
+type Sanitizer = (text: string) => string;
+
+function sanitizerFor(input: ReportInput): Sanitizer {
+  return input.sanitize ?? ((text: string) => sanitizeText(text));
+}
+
+function safeText(text: unknown, clean: Sanitizer, max = 2000): string {
   const value = typeof text === 'string' ? text : JSON.stringify(text);
-  const cleaned = redactSecrets(value ?? '').replace(/\r/g, '');
+  const cleaned = clean(value ?? '').replace(/\r/g, '');
   return cleaned.length > max ? `${cleaned.slice(0, max)}…` : cleaned;
+}
+
+/** Escapes Markdown table cell delimiters/newlines after sanitization. */
+function tableCell(text: unknown, clean: Sanitizer, max = 2000): string {
+  return safeText(text, clean, max).replace(/\|/g, '\\|').replace(/\n/g, '<br>');
 }
 
 function findingsFromState(state: Record<string, unknown>): Finding[] {
@@ -54,22 +67,25 @@ function fixesFromState(state: Record<string, unknown>): FixItem[] {
 /** Renders a human-readable Markdown report for a run (exportable from Web/CLI). */
 export function buildRunReportMarkdown(input: ReportInput): string {
   const { record, state } = input;
+  const clean = sanitizerFor(input);
+  const fmt = (value: unknown, max = 2000): string => safeText(value, clean, max);
+  const cell = (value: unknown, max = 2000): string => tableCell(value, clean, max);
   const findings = findingsFromState(state);
   const fixes = fixesFromState(state);
   const lines: string[] = [
-    `# 运行报告 ${record.id}`,
+    `# 运行报告 ${fmt(record.id)}`,
     '',
-    `- 生成时间：${input.generatedAt}`,
-    `- 状态：${record.status}`,
-    `- 工作流：${record.specId}（specHash: ${record.specHash}）`,
-    ...(record.specRevision !== undefined ? [`- Spec 修订：${record.specRevision}`] : []),
-    ...(record.sessionId !== undefined ? [`- 会话：${record.sessionId}`] : []),
-    ...(record.parentRunId !== undefined ? [`- 父运行：${record.parentRunId}`] : []),
-    `- 开始：${record.startedAt}`,
-    ...(record.finishedAt !== undefined ? [`- 完成：${record.finishedAt}`] : []),
-    ...(record.modelRef !== undefined ? [`- 模型：${record.modelRef}`] : []),
+    `- 生成时间：${fmt(input.generatedAt)}`,
+    `- 状态：${fmt(record.status)}`,
+    `- 工作流：${fmt(record.specId)}（specHash: ${fmt(record.specHash)}）`,
+    ...(record.specRevision !== undefined ? [`- Spec 修订：${fmt(record.specRevision)}`] : []),
+    ...(record.sessionId !== undefined ? [`- 会话：${fmt(record.sessionId)}`] : []),
+    ...(record.parentRunId !== undefined ? [`- 父运行：${fmt(record.parentRunId)}`] : []),
+    `- 开始：${fmt(record.startedAt)}`,
+    ...(record.finishedAt !== undefined ? [`- 完成：${fmt(record.finishedAt)}`] : []),
+    ...(record.modelRef !== undefined ? [`- 模型：${fmt(record.modelRef)}`] : []),
     ...(record.error !== undefined
-      ? [`- 错误：${safe(record.error.code)}：${safe(record.error.message)}`]
+      ? [`- 错误：${fmt(record.error.code)}：${fmt(record.error.message)}`]
       : []),
     '',
     '## 用量与缓存',
@@ -103,7 +119,7 @@ export function buildRunReportMarkdown(input: ReportInput): string {
   lines.push('', '## 审查结论', '');
   const review = state.review_result as { summary?: string } | undefined;
   if (review !== undefined && typeof review.summary === 'string' && review.summary.length > 0) {
-    lines.push(`摘要：${safe(review.summary)}`, '');
+    lines.push(`摘要：${fmt(review.summary)}`, '');
   }
   if (findings.length === 0) {
     lines.push('- 无 findings');
@@ -111,7 +127,7 @@ export function buildRunReportMarkdown(input: ReportInput): string {
     lines.push('| ID | 严重度 | 位置 | 问题 | 建议 |', '|----|--------|------|------|------|');
     for (const finding of findings) {
       lines.push(
-        `| ${safe(finding.id ?? '', 40)} | ${safe(finding.severity, 20)} | ${safe(finding.location, 160)} | ${safe(finding.issue, 300)} | ${safe(finding.suggestion ?? '', 300)} |`,
+        `| ${cell(finding.id ?? '', 40)} | ${cell(finding.severity, 20)} | ${cell(finding.location, 160)} | ${cell(finding.issue, 300)} | ${cell(finding.suggestion ?? '', 300)} |`,
       );
     }
   }
@@ -121,7 +137,7 @@ export function buildRunReportMarkdown(input: ReportInput): string {
   } else {
     for (const fix of fixes) {
       lines.push(
-        `- ${safe(fix.finding_id, 40)}：${safe(fix.status, 20)} — ${safe(fix.note, 300)}`,
+        `- ${fmt(fix.finding_id, 40)}：${fmt(fix.status, 20)} — ${fmt(fix.note, 300)}`,
       );
     }
   }
@@ -131,7 +147,7 @@ export function buildRunReportMarkdown(input: ReportInput): string {
   } else {
     for (const version of input.versions) {
       lines.push(
-        `- ${version.versionName}：${version.manifest.files.length} 个文件，${version.manifest.totalBytes} 字节，fingerprint=${version.fingerprint}`,
+        `- ${fmt(version.versionName)}：${version.manifest.files.length} 个文件，${version.manifest.totalBytes} 字节，fingerprint=${fmt(version.fingerprint)}`,
       );
     }
   }
@@ -142,7 +158,7 @@ export function buildRunReportMarkdown(input: ReportInput): string {
     lines.push('| 节点 | 尝试 | 状态 | 耗时(ms) | 工具 | 说明 |', '|------|------|------|----------|------|------|');
     for (const log of input.workLogs) {
       lines.push(
-        `| ${safe(log.nodeId, 60)} | ${log.attemptKey} | ${log.outcome} | ${Math.round(log.durationMs)} | ${log.toolEvents.map((event) => `${event.name}:${event.status}`).join(', ')} | ${safe(log.error?.message ?? '', 200)} |`,
+        `| ${cell(log.nodeId, 60)} | ${cell(log.attemptKey)} | ${cell(log.outcome)} | ${Math.round(log.durationMs)} | ${cell(log.toolEvents.map((event) => `${event.name}:${event.status}`).join(', '))} | ${cell(log.error?.message ?? '', 200)} |`,
       );
     }
   }
@@ -152,9 +168,11 @@ export function buildRunReportMarkdown(input: ReportInput): string {
   } else {
     for (const approval of input.approvals) {
       lines.push(
-        `- [${approval.kind}] ${approval.id}：${approval.status}${
-          approval.path !== undefined ? `（${approval.path}，${approval.size ?? 0} 字节，sha256=${approval.sha256 ?? ''}）` : ''
-        }${approval.decision?.reason !== undefined ? `，理由：${safe(approval.decision.reason, 200)}` : ''}`,
+        `- [${fmt(approval.kind)}] ${fmt(approval.id)}：${fmt(approval.status)}${
+          approval.path !== undefined
+            ? `（${fmt(approval.path)}，${approval.size ?? 0} 字节，sha256=${fmt(approval.sha256 ?? '')}）`
+            : ''
+        }${approval.decision?.reason !== undefined ? `，理由：${fmt(approval.decision.reason, 200)}` : ''}`,
       );
     }
   }
@@ -162,61 +180,72 @@ export function buildRunReportMarkdown(input: ReportInput): string {
     lines.push('', '## 动态计划', '');
     for (const plan of input.plans) {
       lines.push(
-        `- ${plan.id}（${plan.kind}）状态：${plan.status}${plan.reason !== undefined ? `，原因：${safe(plan.reason, 200)}` : ''}${plan.childRunId !== undefined ? `，子运行：${plan.childRunId}` : ''}`,
+        `- ${fmt(plan.id)}（${fmt(plan.kind)}）状态：${fmt(plan.status)}${plan.reason !== undefined ? `，原因：${fmt(plan.reason, 200)}` : ''}${plan.childRunId !== undefined ? `，子运行：${fmt(plan.childRunId)}` : ''}`,
       );
     }
   }
   if (input.children.length > 0) {
     lines.push('', '## 子运行', '');
     for (const child of input.children) {
-      lines.push(`- ${child.id}（${child.kind}）状态：${child.status}`);
+      lines.push(`- ${fmt(child.id)}（${fmt(child.kind)}）状态：${fmt(child.status)}`);
     }
   }
   lines.push('');
   return lines.join('\n');
 }
 
+function sanitizeJsonValue(value: unknown, clean: Sanitizer): unknown {
+  if (typeof value === 'string') return clean(value);
+  if (Array.isArray(value)) return value.map((item) => sanitizeJsonValue(item, clean));
+  if (value !== null && typeof value === 'object') {
+    const result: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      result[key] = sanitizeJsonValue(item, clean);
+    }
+    return result;
+  }
+  return value;
+}
+
 /** Parses JSON report payload for `?format=json`. */
 export function buildRunReportJson(input: ReportInput): string {
+  const clean = sanitizerFor(input);
   const findings = findingsFromState(input.state);
   const fixes = fixesFromState(input.state);
-  return JSON.stringify(
-    {
-      runId: input.record.id,
-      generatedAt: input.generatedAt,
-      record: input.record,
-      findings,
-      fixes,
-      versions: input.versions.map((version) => ({
-        versionName: version.versionName,
-        versionNo: version.versionNo,
-        fingerprint: version.fingerprint,
-        files: version.manifest.files.map((file) => file.path),
+  const payload = {
+    runId: input.record.id,
+    generatedAt: input.generatedAt,
+    record: input.record,
+    findings,
+    fixes,
+    versions: input.versions.map((version) => ({
+      versionName: version.versionName,
+      versionNo: version.versionNo,
+      fingerprint: version.fingerprint,
+      files: version.manifest.files.map((file) => file.path),
+    })),
+    workLogs: input.workLogs.map((log) => ({
+      nodeId: log.nodeId,
+      attemptKey: log.attemptKey,
+      outcome: log.outcome,
+      durationMs: log.durationMs,
+      tools: log.toolEvents.map((event) => ({
+        name: event.name,
+        status: event.status,
+        durationMs: event.durationMs,
       })),
-      workLogs: input.workLogs.map((log) => ({
-        nodeId: log.nodeId,
-        attemptKey: log.attemptKey,
-        outcome: log.outcome,
-        durationMs: log.durationMs,
-        tools: log.toolEvents.map((event) => ({
-          name: event.name,
-          status: event.status,
-          durationMs: event.durationMs,
-        })),
-      })),
-      approvals: input.approvals,
-      plans: input.plans.map((plan) => ({
-        id: plan.id,
-        kind: plan.kind,
-        status: plan.status,
-        reason: plan.reason,
-        childRunId: plan.childRunId,
-      })),
-      children: input.children.map((child) => ({ id: child.id, kind: child.kind, status: child.status })),
-    },
-    null,
-    2,
-  );
+    })),
+    approvals: input.approvals,
+    plans: input.plans.map((plan) => ({
+      id: plan.id,
+      kind: plan.kind,
+      status: plan.status,
+      reason: plan.reason,
+      childRunId: plan.childRunId,
+    })),
+    children: input.children.map((child) => ({ id: child.id, kind: child.kind, status: child.status })),
+  };
+  return JSON.stringify(sanitizeJsonValue(payload, clean), null, 2);
 }
 
 function splitLines(text: string | undefined): string[] {
@@ -225,6 +254,7 @@ function splitLines(text: string | undefined): string[] {
 }
 
 const MAX_LCS_CELLS = 1_000_000;
+const MAX_LCS_LINES = 4096;
 
 /** Line diff with `+`/`-`/` ` prefixes (deterministic LCS, bounded work). */
 export function buildTextDiff(
@@ -251,19 +281,28 @@ export function buildTextDiff(
     for (const line of midB) middle.push(`+${line}`);
   } else if (midB.length === 0) {
     for (const line of midA) middle.push(`-${line}`);
-  } else if (midA.length * midB.length > MAX_LCS_CELLS) {
+  } else if (
+    midA.length > MAX_LCS_LINES ||
+    midB.length > MAX_LCS_LINES ||
+    midA.length * midB.length > MAX_LCS_CELLS
+  ) {
     for (const line of midA) middle.push(`-${line}`);
     for (const line of midB) middle.push(`+${line}`);
   } else {
     const n = midA.length;
     const m = midB.length;
-    const dp: Uint32Array[] = [];
-    for (let i = 0; i <= n; i += 1) dp.push(new Uint32Array(m + 1));
+    const width = m + 1;
+    // Flat Uint32Array: per-side caps + product cap keep allocation bounded
+    // even for pathological one-sided huge inputs (e.g. 1,000,000 x 1 lines).
+    const dp = new Uint32Array((n + 1) * width);
     for (let i = n - 1; i >= 0; i -= 1) {
-      const row = dp[i]!;
-      const nextRow = dp[i + 1]!;
+      const rowBase = i * width;
+      const nextBase = (i + 1) * width;
       for (let j = m - 1; j >= 0; j -= 1) {
-        row[j] = midA[i] === midB[j] ? nextRow[j + 1]! + 1 : Math.max(nextRow[j]!, row[j + 1]!);
+        dp[rowBase + j] =
+          midA[i] === midB[j]
+            ? dp[nextBase + j + 1]! + 1
+            : Math.max(dp[nextBase + j]!, dp[rowBase + j + 1]!);
       }
     }
     let i = 0;
@@ -273,7 +312,7 @@ export function buildTextDiff(
         middle.push(` ${midA[i]}`);
         i += 1;
         j += 1;
-      } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+      } else if (dp[(i + 1) * width + j]! >= dp[i * width + j + 1]!) {
         middle.push(`-${midA[i]}`);
         i += 1;
       } else {

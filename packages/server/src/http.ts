@@ -144,14 +144,54 @@ export async function readJsonBody(
 ): Promise<unknown> {
   const contentLength = c.req.header('content-length');
   if (contentLength !== undefined) {
-    const length = Number(contentLength);
-    if (Number.isFinite(length) && length > MAX_BODY_BYTES) {
+    const trimmed = contentLength.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new ApiError(400, 'bad_request', 'Content-Length 头无效');
+    }
+    const length = Number(trimmed);
+    if (!Number.isSafeInteger(length)) {
+      throw new ApiError(400, 'bad_request', 'Content-Length 头无效');
+    }
+    if (length > MAX_BODY_BYTES) {
       throw new ApiError(413, 'bad_request', '请求体过大');
     }
   }
-  const text = await c.req.text();
-  if (Buffer.byteLength(text, 'utf8') > MAX_BODY_BYTES) {
-    throw new ApiError(413, 'bad_request', '请求体过大');
+  // Count bytes while streaming: Content-Length may be missing or forged, and
+  // buffering an unbounded body (e.g. unauthenticated /api/auth/session) would
+  // let a small request exhaust memory.
+  const stream = c.req.raw.body;
+  let text = '';
+  if (stream !== null) {
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value === undefined) continue;
+        total += value.byteLength;
+        if (total > MAX_BODY_BYTES) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Best-effort cancel of the oversized request stream.
+          }
+          throw new ApiError(413, 'bad_request', '请求体过大');
+        }
+        chunks.push(value);
+      }
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      throw new ApiError(400, 'bad_request', '读取请求体失败');
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Reader already released/cancelled.
+      }
+    }
+    text = Buffer.concat(chunks).toString('utf8');
   }
   if (text.trim() === '') {
     if (options.allowEmpty === true) return {};
@@ -164,14 +204,28 @@ export async function readJsonBody(
   }
 }
 
-export function parseQueryInt(value: string | undefined, name: string): number | undefined {
+export function parseQueryInt(
+  value: string | undefined,
+  name: string,
+  options: { readonly min?: number } = {},
+): number | undefined {
   if (value === undefined || value === '') return undefined;
-  if (!/^\d+$/.test(value)) {
-    throw new ApiError(400, 'bad_request', `查询参数 ${name} 必须是非负整数`);
+  const min = options.min ?? 0;
+  const pattern = min < 0 ? /^-?\d+$/ : /^\d+$/;
+  if (!pattern.test(value)) {
+    throw new ApiError(
+      400,
+      'bad_request',
+      min < 0 ? `查询参数 ${name} 必须是不小于 ${min} 的整数` : `查询参数 ${name} 必须是非负整数`,
+    );
   }
   const parsed = Number.parseInt(value, 10);
-  if (!Number.isSafeInteger(parsed)) {
-    throw new ApiError(400, 'bad_request', `查询参数 ${name} 超出范围`);
+  if (!Number.isSafeInteger(parsed) || parsed < min) {
+    throw new ApiError(
+      400,
+      'bad_request',
+      min < 0 ? `查询参数 ${name} 必须是不小于 ${min} 的整数` : `查询参数 ${name} 超出范围`,
+    );
   }
   return parsed;
 }

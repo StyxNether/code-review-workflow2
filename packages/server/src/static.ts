@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -27,56 +27,70 @@ export function defaultWebDistDir(): string {
   return DEFAULT_WEB_DIST;
 }
 
-function fileResponse(filePath: string, headers: Record<string, string> = {}): Response {
-  const body = readFileSync(filePath);
-  const type = MIME_TYPES[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream';
-  return new Response(body, {
-    status: 200,
-    headers: {
-      'Content-Type': type,
-      'Content-Length': String(body.byteLength),
-      ...headers,
-    },
-  });
+async function fileResponse(
+  filePath: string,
+  headers: Record<string, string> = {},
+): Promise<Response | undefined> {
+  try {
+    const body = await readFile(filePath);
+    const type = MIME_TYPES[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream';
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'Content-Type': type,
+        'Content-Length': String(body.byteLength),
+        ...headers,
+      },
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+async function isReadableFile(filePath: string): Promise<boolean> {
+  try {
+    return (await stat(filePath)).isFile();
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Serves the built React SPA from `webDistDir` with an index.html fallback for
  * client-side routes. Returns undefined when the request should fall through
- * to the API 404 handler.
+ * to the API 404 handler. All filesystem failures are contained so a missing
+ * or unreadable asset/index never escapes as an unhandled 500.
  */
-export function serveWebAsset(
+export async function serveWebAsset(
   webDistDir: string | undefined,
   pathname: string,
-): Response | undefined {
-  const distDir = path.resolve(webDistDir ?? DEFAULT_WEB_DIST);
-  const indexPath = path.join(distDir, 'index.html');
-  if (!existsSync(indexPath)) return undefined;
-  let decoded: string;
+): Promise<Response | undefined> {
   try {
-    decoded = decodeURIComponent(pathname);
-  } catch {
-    return undefined;
-  }
-  if (decoded.includes('\0') || decoded.includes('\\')) return undefined;
-  if (decoded !== '/' && decoded.endsWith('/')) decoded = `${decoded}index.html`;
-  const relative = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
-  if (relative.split('/').includes('..')) return undefined;
-  const candidate = path.resolve(distDir, relative);
-  const distRoot = `${distDir}${path.sep}`;
-  if (candidate !== indexPath && !candidate.startsWith(distRoot)) return undefined;
-  if (relative === 'index.html' || !path.extname(relative)) {
-    return fileResponse(indexPath, { 'Cache-Control': 'no-cache' });
-  }
-  try {
-    if (existsSync(candidate) && statSync(candidate).isFile()) {
-      const cacheControl = relative.startsWith('assets/')
-        ? 'public, max-age=31536000, immutable'
-        : 'no-cache';
-      return fileResponse(candidate, { 'Cache-Control': cacheControl });
+    const distDir = path.resolve(webDistDir ?? DEFAULT_WEB_DIST);
+    const indexPath = path.join(distDir, 'index.html');
+    if (!(await isReadableFile(indexPath))) return undefined;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(pathname);
+    } catch {
+      return undefined;
     }
+    if (decoded.includes('\0') || decoded.includes('\\')) return undefined;
+    if (decoded !== '/' && decoded.endsWith('/')) decoded = `${decoded}index.html`;
+    const relative = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+    if (relative.split('/').includes('..')) return undefined;
+    const candidate = path.resolve(distDir, relative);
+    const distRoot = `${distDir}${path.sep}`;
+    if (candidate !== indexPath && !candidate.startsWith(distRoot)) return undefined;
+    if (relative === 'index.html' || !path.extname(relative)) {
+      return fileResponse(indexPath, { 'Cache-Control': 'no-cache' });
+    }
+    if (!(await isReadableFile(candidate))) return undefined;
+    const cacheControl = relative.startsWith('assets/')
+      ? 'public, max-age=31536000, immutable'
+      : 'no-cache';
+    return fileResponse(candidate, { 'Cache-Control': cacheControl });
   } catch {
     return undefined;
   }
-  return undefined;
 }

@@ -10,6 +10,7 @@ import {
 import {
   cleanupTestResources,
   fence,
+  flushEventLoop,
   makeTempDir,
   startTestServer,
   waitUntil,
@@ -223,7 +224,10 @@ describe('M5 server approvals: human approval, continue and idempotent decisions
     );
     expect(repeat.status).toBe(200);
     expect(repeat.body).toMatchObject({ decision: 'approve', status: 'approved', consumed: true });
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await waitUntil(async () =>
+      server.handle.ctx.isRunActive(runId) ? undefined : true,
+    );
+    await flushEventLoop();
     expect(model.callCount).toBe(1);
     const resolved = await server.json<{
       approvals: Array<{
@@ -295,11 +299,15 @@ describe('M5 server approvals: human approval, continue and idempotent decisions
       );
       expect(first.status).toBe(200);
       expect(first.body).toMatchObject({ decision: 'approve', status: 'approved' });
-      await new Promise((resolve) => setTimeout(resolve, 80));
-      const stillInterrupted = await server.json<{ record: { status: string } }>(
-        `/api/runs/${runId}`,
-      );
-      expect(stillInterrupted.body.record.status).toBe('interrupted');
+      const stillInterrupted = await waitUntil(async () => {
+        const res = await server.json<{ record: { status: string } }>(`/api/runs/${runId}`);
+        return res.body.record.status === 'interrupted' &&
+          !server.handle.ctx.isRunActive(runId)
+          ? res.body
+          : undefined;
+      });
+      expect(stillInterrupted.record.status).toBe('interrupted');
+      expect(model.callCount).toBe(0);
     } finally {
       locks.release(runId, 'blocker');
     }

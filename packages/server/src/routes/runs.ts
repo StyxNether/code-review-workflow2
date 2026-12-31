@@ -88,7 +88,7 @@ export function registerRunRoutes(app: Hono, ctx: ServerContext): void {
   app.post('/api/runs', async (c: Context) => {
     const raw = await readJsonBody(c);
     const body = parseWith(CreateRunRequestSchema, raw, '运行请求参数不正确');
-    const settings = ctx.settingsSnapshot().settings;
+    const settings = ctx.settings.readStrict();
     const defaultParallel =
       body.parallelReview === undefined ? settings.parallelReview : body.parallelReview;
     const requestedId =
@@ -166,12 +166,25 @@ export function registerRunRoutes(app: Hono, ctx: ServerContext): void {
     if (ctx.readRunRecord(runId) === undefined) {
       throw new ApiError(404, 'not_found', `运行不存在：${runId}`);
     }
-    const after = parseQueryInt(c.req.query('after'), 'after') ?? -1;
-    const events = ctx.listRunEvents(runId, after);
+    // `-1` (the cursor returned for an empty run) means "from seq 0"; accept
+    // it so callers can feed back the previous `lastSeq` unchanged.
+    const after = parseQueryInt(c.req.query('after'), 'after', { min: -1 }) ?? -1;
+    const limitRaw = parseQueryInt(c.req.query('limit'), 'limit');
+    const limit = limitRaw ?? 1000;
+    if (limit < 1 || limit > 5000) {
+      throw new ApiError(422, 'validation_failed', 'limit 必须是 1–5000 的整数');
+    }
+    const rows = ctx.listRunEvents(runId, after, limit + 1);
+    const hasMore = rows.length > limit;
+    const events = hasMore ? rows.slice(0, limit) : rows;
     const lastEvent = events[events.length - 1];
     const response: RunEventsResponseDto = {
       events,
-      lastSeq: lastEvent !== undefined ? lastEvent.seq : Math.max(0, after),
+      // No events yet: keep the caller's cursor (including -1 when no ?after),
+      // so polling does not skip seq 0 on the next request.
+      lastSeq: lastEvent !== undefined ? lastEvent.seq : after,
+      hasMore,
+      limit,
     };
     return c.json(response);
   });
@@ -194,7 +207,7 @@ export function registerRunRoutes(app: Hono, ctx: ServerContext): void {
     // No cursor (`source: 'none'`) replays from the first event (seq 0);
     // Last-Event-ID / ?after=<seq> resume with seq > cursor.
     const initialAfter = cursor.source === 'none' ? -1 : cursor.after;
-    const tracker: { untrack?: () => void } = {};
+    const tracker: { untrack?: () => void; closed: boolean } = { closed: false };
     const handle = createSseResponse({
       runId,
       initialAfter,
@@ -205,10 +218,16 @@ export function registerRunRoutes(app: Hono, ctx: ServerContext): void {
       signal: c.req.raw.signal,
       extraHeaders: SECURITY_HEADERS,
       onClose: () => {
+        tracker.closed = true;
         tracker.untrack?.();
       },
     });
-    tracker.untrack = ctx.trackSse(handle.close);
+    // An already-aborted signal closes the stream synchronously during
+    // createSseResponse (onClose already ran), so do not register a stale
+    // closer that would never be untracked.
+    if (!tracker.closed) {
+      tracker.untrack = ctx.trackSse(handle.close);
+    }
     return handle.response;
   });
 
@@ -243,7 +262,11 @@ export function registerRunRoutes(app: Hono, ctx: ServerContext): void {
     const runId = requireParam(c, 'id');
     const raw = await readJsonBody(c, { allowEmpty: true });
     const body = parseWith(RunRestartRequestSchema, raw, '重启请求参数不正确');
-    const result = await ctx.restartRun(runId, body);
+    const sanitized =
+      body.input !== undefined
+        ? { ...body, input: sanitizeRunInput({ ...body.input }) }
+        : body;
+    const result = await ctx.restartRun(runId, sanitized);
     const response: RunRestartResponse = {
       runId: result.newRunId,
       parentRunId: result.parentRunId,
@@ -330,6 +353,7 @@ export function registerRunRoutes(app: Hono, ctx: ServerContext): void {
       plans: detail.plans,
       children: detail.children,
       generatedAt: ctx.now().toISOString(),
+      sanitize: ctx.sanitize,
     };
     const content =
       format === 'md'

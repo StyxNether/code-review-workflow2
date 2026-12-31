@@ -184,6 +184,149 @@ describe('M5 server custom workflows: composition and resolver injection', () =>
     }
   });
 
+  it('surfaces a direct workflow file edit on the first refresh without pre-warming', async () => {
+    const dir = makeTempDir();
+    const workflowsDir = path.join(dir, 'workflows');
+    fs.mkdirSync(workflowsDir, { recursive: true });
+    const templateSpec = {
+      specVersion: 1,
+      id: 'fresh-edit',
+      name: '直改模板',
+      roles: [],
+      state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+      nodes: [{ id: 'review', type: 'agent', role: 'reviewer', task: '执行', outputs: ['out'] }],
+      edges: [],
+      entry: 'review',
+      limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 5, maxTotalTokens: 10_000 },
+    };
+    const filePath = path.join(workflowsDir, 'fresh-edit.json');
+    fs.writeFileSync(filePath, JSON.stringify(templateSpec, null, 2), 'utf8');
+    const parentSpecFor = (nodeRef: string) => ({
+      specVersion: 1,
+      id: 'fresh-edit-parent',
+      name: '直改校验父级',
+      roles: [],
+      state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+      nodes: [{ id: 'work', type: 'agent', role: 'reviewer', task: '执行', outputs: ['out'] }],
+      edges: [],
+      entry: 'work',
+      limits: {
+        maxNodeExecutions: 5,
+        maxDepth: 2,
+        maxSteps: 10,
+        maxToolRounds: 5,
+        maxTotalTokens: 10_000,
+      },
+      orchestration: {
+        allowedTemplates: ['fresh-edit'],
+        allowedNodeTypes: [],
+        allowedNodes: [{ ref: nodeRef, type: 'agent', role: 'reviewer' }],
+        maxSteps: 4,
+        maxDepth: 1,
+        maxPlanBudget: {},
+      },
+    });
+    const server = await startTestServer({ dir });
+    try {
+      // Startup registered the base revision for the original file content.
+      const before = await server.json<{ valid: boolean; errors: string[] }>(
+        '/api/workflows/validate',
+        { method: 'POST', body: { spec: parentSpecFor('fresh-edit:patched') } },
+      );
+      expect(before.body.valid).toBe(false);
+
+      const edited = {
+        ...templateSpec,
+        nodes: [{ id: 'patched', type: 'agent', role: 'reviewer', task: '执行', outputs: ['out'] }],
+        entry: 'patched',
+      };
+      fs.writeFileSync(filePath, JSON.stringify(edited, null, 2), 'utf8');
+
+      // First request after the edit must already validate against the new node.
+      const after = await server.json<{ valid: boolean; errors: string[] }>(
+        '/api/workflows/validate',
+        { method: 'POST', body: { spec: parentSpecFor('fresh-edit:patched') } },
+      );
+      expect(after.body).toMatchObject({ valid: true, errors: [] });
+      const stale = await server.json<{ valid: boolean; errors: string[] }>(
+        '/api/workflows/validate',
+        { method: 'POST', body: { spec: parentSpecFor('fresh-edit:review') } },
+      );
+      expect(stale.body.valid).toBe(false);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('loads simultaneously edited parent and child files on the first refresh', async () => {
+    const dir = makeTempDir();
+    const workflowsDir = path.join(dir, 'workflows');
+    fs.mkdirSync(workflowsDir, { recursive: true });
+    const childSpec = (nodeId: string) => ({
+      specVersion: 1,
+      id: 'linked-child',
+      name: '联动子模板',
+      roles: [],
+      state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+      nodes: [{ id: nodeId, type: 'agent', role: 'reviewer', task: '执行', outputs: ['out'] }],
+      edges: [],
+      entry: nodeId,
+      limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 5, maxTotalTokens: 10_000 },
+    });
+    const parentSpec = (nodeRef: string) => ({
+      specVersion: 1,
+      id: 'linked-parent',
+      name: '联动父模板',
+      roles: [],
+      state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+      nodes: [{ id: 'work', type: 'agent', role: 'reviewer', task: '执行', outputs: ['out'] }],
+      edges: [],
+      entry: 'work',
+      limits: {
+        maxNodeExecutions: 5,
+        maxDepth: 2,
+        maxSteps: 10,
+        maxToolRounds: 5,
+        maxTotalTokens: 10_000,
+      },
+      orchestration: {
+        allowedTemplates: ['linked-child'],
+        allowedNodeTypes: [],
+        allowedNodes: [{ ref: nodeRef, type: 'agent', role: 'reviewer' }],
+        maxSteps: 4,
+        maxDepth: 1,
+        maxPlanBudget: {},
+      },
+    });
+    const childPath = path.join(workflowsDir, 'linked-child.json');
+    const parentPath = path.join(workflowsDir, 'linked-parent.json');
+    fs.writeFileSync(childPath, JSON.stringify(childSpec('review'), null, 2), 'utf8');
+    fs.writeFileSync(
+      parentPath,
+      JSON.stringify(parentSpec('linked-child:review'), null, 2),
+      'utf8',
+    );
+    const server = await startTestServer({ dir });
+    try {
+      fs.writeFileSync(childPath, JSON.stringify(childSpec('patched'), null, 2), 'utf8');
+      fs.writeFileSync(
+        parentPath,
+        JSON.stringify(parentSpec('linked-child:patched'), null, 2),
+        'utf8',
+      );
+      const list = await server.json<{
+        workflows: Array<{ id: string }>;
+        errors?: Array<{ file: string; errors: string[] }>;
+      }>('/api/workflows');
+      expect(list.body.workflows.map((item) => item.id)).toEqual(
+        expect.arrayContaining(['linked-child', 'linked-parent']),
+      );
+      expect(list.body.errors ?? []).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('persists author-mode file hashes so reverting content after a restart re-promotes the base revision', async () => {
     const dir = makeTempDir();
     const workflowsDir = path.join(dir, 'workflows');
@@ -379,6 +522,148 @@ describe('M5 server custom workflows: composition and resolver injection', () =>
       });
       expect(both.status).toBe(422);
       expect(both.body.error?.code).toBe('validation_failed');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('validates against approved custom revisions and exposes shared duplicate/cascade errors', async () => {
+    const dir = makeTempDir();
+    const workflowsDir = path.join(dir, 'workflows');
+    fs.mkdirSync(workflowsDir, { recursive: true });
+    const templateSpec = {
+      specVersion: 1,
+      id: 'patch-template',
+      name: '可补丁模板',
+      roles: [],
+      state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+      nodes: [
+        { id: 'review', type: 'agent', role: 'reviewer', task: '执行', outputs: ['out'] },
+      ],
+      edges: [],
+      entry: 'review',
+      limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 5, maxTotalTokens: 10_000 },
+    };
+    fs.writeFileSync(
+      path.join(workflowsDir, 'patch-template.json'),
+      JSON.stringify(templateSpec, null, 2),
+      'utf8',
+    );
+    const server = await startTestServer({ dir });
+    try {
+      const detail = await server.json<{ latestApprovedRevisionId?: string }>(
+        '/api/workflows/patch-template',
+      );
+      expect(detail.status).toBe(200);
+      const proposed = await server.json<{ status: string; revisionId: string }>(
+        '/api/workflows/patch-template/patches',
+        {
+          method: 'POST',
+          body: {
+            baseRevisionId: detail.body.latestApprovedRevisionId,
+            patch: [
+              { op: 'replace', path: '/nodes/0/id', value: 'patched' },
+              { op: 'replace', path: '/entry', value: 'patched' },
+            ],
+            rationale: '改节点 id',
+          },
+        },
+      );
+      expect(proposed.body.status).toBe('proposed');
+      const approved = await server.json<{ status: string }>(
+        `/api/workflows/patch-template/patches/${proposed.body.revisionId}/approve`,
+        { method: 'POST', body: {} },
+      );
+      expect(approved.body.status).toBe('approved');
+
+      const parentSpec = {
+        specVersion: 1,
+        id: 'parent-orch',
+        name: '父编排',
+        roles: [],
+        state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+        nodes: [
+          { id: 'work', type: 'agent', role: 'reviewer', task: '执行', outputs: ['out'] },
+        ],
+        edges: [],
+        entry: 'work',
+        limits: {
+          maxNodeExecutions: 5,
+          maxDepth: 2,
+          maxSteps: 10,
+          maxToolRounds: 5,
+          maxTotalTokens: 10_000,
+        },
+        orchestration: {
+          allowedTemplates: ['patch-template'],
+          allowedNodeTypes: [],
+          allowedNodes: [{ ref: 'patch-template:patched', type: 'agent', role: 'reviewer' }],
+          maxSteps: 4,
+          maxDepth: 1,
+          maxPlanBudget: {},
+        },
+      };
+      const valid = await server.json<{ valid: boolean; errors: string[] }>(
+        '/api/workflows/validate',
+        { method: 'POST', body: { spec: parentSpec } },
+      );
+      expect(valid.body).toMatchObject({ valid: true, errors: [] });
+
+      const staleParent = {
+        ...parentSpec,
+        orchestration: {
+          ...parentSpec.orchestration,
+          allowedNodes: [{ ref: 'patch-template:review', type: 'agent', role: 'reviewer' }],
+        },
+      };
+      const stale = await server.json<{ valid: boolean; errors: string[] }>(
+        '/api/workflows/validate',
+        { method: 'POST', body: { spec: staleParent } },
+      );
+      expect(stale.body.valid).toBe(false);
+      expect(stale.body.errors.join(' ')).toContain('不存在的节点 "review"');
+
+      const simple = (id: string, nodeId = 'review') => ({
+        specVersion: 1,
+        id,
+        name: `工作流 ${id}`,
+        roles: [{ id: 'worker', prompt: '执行任务', tools: [], permissions: 'auto' }],
+        state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+        nodes: [{ id: nodeId, type: 'agent', role: 'worker', task: '执行', outputs: ['out'] }],
+        edges: [],
+        entry: nodeId,
+        limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 5, maxTotalTokens: 10_000 },
+      });
+      fs.writeFileSync(path.join(workflowsDir, 'a-dup.json'), JSON.stringify(simple('dup')), 'utf8');
+      fs.writeFileSync(path.join(workflowsDir, 'b-dup.json'), JSON.stringify(simple('dup')), 'utf8');
+      fs.writeFileSync(
+        path.join(workflowsDir, 'bad-child.json'),
+        JSON.stringify({ ...simple('bad-child'), edges: [{ from: 'review', to: 'ghost' }] }),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(workflowsDir, 'parent-dep.json'),
+        JSON.stringify({
+          specVersion: 1,
+          id: 'parent-dep',
+          name: '依赖坏模板',
+          roles: [],
+          state: { out: { reducer: { kind: 'replace' }, type: 'string', initial: '' } },
+          nodes: [{ id: 'sub', type: 'subworkflow', specRef: 'bad-child', outputs: ['out'] }],
+          edges: [],
+          entry: 'sub',
+          limits: { maxNodeExecutions: 5, maxSubworkflowDepth: 2 },
+        }),
+        'utf8',
+      );
+      const list = await server.json<{
+        errors?: Array<{ file: string; errors: string[] }>;
+      }>('/api/workflows');
+      expect(list.status).toBe(200);
+      const dupIssue = list.body.errors?.find((item) => item.file === 'b-dup.json');
+      expect(dupIssue?.errors.join(' ')).toContain('工作流 id "dup" 与已注册工作流冲突');
+      const parentIssue = list.body.errors?.find((item) => item.file === 'parent-dep.json');
+      expect(parentIssue?.errors.join(' ')).toContain('bad-child');
     } finally {
       await server.close();
     }

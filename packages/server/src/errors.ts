@@ -13,6 +13,7 @@ import {
   StagingError,
   createErrorEnvelope,
   redactSecrets,
+  sanitizePathText,
   type ApiErrorCode,
   type ErrorEnvelope,
 } from '@crw2/workflow';
@@ -20,17 +21,10 @@ import { ZodError } from 'zod';
 
 /** Default error text sanitizer: masks secrets and the user home directory. */
 export function sanitizeText(text: string, appHome?: string): string {
-  let result = redactSecrets(text);
-  const home = os.homedir();
-  if (home.length > 3) {
-    result = result.split(home).join('~');
-    result = result.split(home.replace(/\\/g, '/')).join('~');
-  }
-  if (appHome !== undefined && appHome.length > 3) {
-    result = result.split(appHome).join('<data>');
-    result = result.split(appHome.replace(/\\/g, '/')).join('<data>');
-  }
-  return result;
+  return sanitizePathText(redactSecrets(text), {
+    home: os.homedir(),
+    ...(appHome !== undefined ? { appHome } : {}),
+  });
 }
 
 function maskDetails(

@@ -20,13 +20,35 @@ import type { ServerContext } from '../context.js';
 import { ApiError } from '../errors.js';
 import { parseWith, readJsonBody, requireParam } from '../http.js';
 
-/** Known templates for cross-workflow validation: effective approved revisions, not raw files. */
+/** Known templates for cross-workflow validation: shared registry (effective > raw > builtin). */
 function knownTemplatesFor(ctx: ServerContext): Record<string, WorkflowSpec> {
-  const known: Record<string, WorkflowSpec> = {};
-  for (const entry of ctx.listWorkflows()) {
-    known[entry.id] = ctx.specPatches.latestApproved(entry.id)?.spec ?? entry.spec;
-  }
-  return known;
+  ctx.refreshWorkflows();
+  return { ...ctx.getKnownTemplates() };
+}
+
+/**
+ * Catalog metadata follows the latest approved revision (effective spec), not
+ * the raw workflow file/builtin source, so list and detail stay consistent
+ * after an approved Spec patch.
+ */
+export function workflowCatalogSummary(
+  ctx: ServerContext,
+  entry: ReturnType<ServerContext['listWorkflows']>[number],
+): WorkflowCatalogSummaryDto {
+  const latest = ctx.specPatches.latestApproved(entry.id);
+  const revisions = ctx.specPatches.list(entry.id);
+  const spec = latest?.spec ?? entry.spec;
+  return {
+    id: entry.id,
+    name: spec.name,
+    ...(spec.description !== undefined ? { description: spec.description } : {}),
+    tags: spec.metadata?.tags ?? [],
+    source: entry.source,
+    specHash: latest?.specHash ?? entry.specHash,
+    ...(latest !== undefined ? { latestRevisionId: latest.id } : {}),
+    revisionCount: revisions.length,
+    pendingPatches: revisions.filter((revision) => revision.status === 'proposed').length,
+  };
 }
 
 function toRevisionDto(revision: SpecRevision, includeSpec = false): SpecRevisionDto {
@@ -51,21 +73,9 @@ function toRevisionDto(revision: SpecRevision, includeSpec = false): SpecRevisio
 /** Workflow catalog, Spec/mermaid view and Spec patch lifecycle routes. */
 export function registerWorkflowRoutes(app: Hono, ctx: ServerContext): void {
   app.get('/api/workflows', (c: Context) => {
-    const workflows: WorkflowCatalogSummaryDto[] = ctx.listWorkflows().map((entry) => {
-      const latest = ctx.specPatches.latestApproved(entry.id);
-      const revisions = ctx.specPatches.list(entry.id);
-      return {
-        id: entry.id,
-        name: entry.spec.name,
-        ...(entry.spec.description !== undefined ? { description: entry.spec.description } : {}),
-        tags: entry.spec.metadata?.tags ?? [],
-        source: entry.source,
-        specHash: latest?.specHash ?? entry.specHash,
-        ...(latest !== undefined ? { latestRevisionId: latest.id } : {}),
-        revisionCount: revisions.length,
-        pendingPatches: revisions.filter((revision) => revision.status === 'proposed').length,
-      };
-    });
+    const workflows: WorkflowCatalogSummaryDto[] = ctx
+      .listWorkflows()
+      .map((entry) => workflowCatalogSummary(ctx, entry));
     const errors = ctx.getWorkflowFileErrors();
     const response: WorkflowListResponseDto = { workflows, ...(errors.length > 0 ? { errors } : {}) };
     return c.json(response);
@@ -139,7 +149,9 @@ export function registerWorkflowRoutes(app: Hono, ctx: ServerContext): void {
 
   app.get('/api/workflows/:id/revisions', (c: Context) => {
     const workflowId = requireParam(c, 'id');
-    if (ctx.getWorkflow(workflowId) === undefined) {
+    // Effective lookup rescans files, so hot-added/deleted custom workflows are
+    // reflected instead of serving stale revisions or 404ing.
+    if (ctx.getEffectiveWorkflowSpec(workflowId) === undefined) {
       throw new ApiError(404, 'not_found', `工作流不存在：${workflowId}`);
     }
     const revisions = ctx.specPatches.list(workflowId);
@@ -148,7 +160,7 @@ export function registerWorkflowRoutes(app: Hono, ctx: ServerContext): void {
 
   app.get('/api/workflows/:id/patches', (c: Context) => {
     const workflowId = requireParam(c, 'id');
-    if (ctx.getWorkflow(workflowId) === undefined) {
+    if (ctx.getEffectiveWorkflowSpec(workflowId) === undefined) {
       throw new ApiError(404, 'not_found', `工作流不存在：${workflowId}`);
     }
     const revisions = ctx.specPatches.list(workflowId);

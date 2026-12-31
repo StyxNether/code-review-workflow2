@@ -11,6 +11,7 @@ import { ApiError } from '../errors.js';
 import { parseWith, readJsonBody, requireParam } from '../http.js';
 
 function buildLightResume(
+  ctx: ServerContext,
   session: NonNullable<ReturnType<ServerContext['sessionService']['readSession']>>,
 ): SessionDetailResponseDto['resume'] {
   const lastRound = session.rounds[session.rounds.length - 1];
@@ -25,7 +26,7 @@ function buildLightResume(
       ...(session.settings.projectId !== undefined
         ? { projectId: session.settings.projectId }
         : {}),
-      roleMemoryAttached: true,
+      roleMemoryAttached: ctx.sessionRoleMemoryAttached(),
     },
     runs: session.rounds.map((round) => ({
       runId: round.runId,
@@ -46,6 +47,7 @@ function sessionDetail(
   if (session === undefined) {
     throw new ApiError(404, 'not_found', `会话不存在：${sessionId}`);
   }
+  ctx.refreshSessionSettings();
   // GET polls metadata only; POST /resume performs the strict version-hash
   // verification (and a corrupt version does not make the session unreadable).
   const resume = validateResume
@@ -56,7 +58,7 @@ function sessionDetail(
           runs: strict.runs.map((run) => ({ ...run, runDir: `runs/${run.runId}` })),
         };
       })()
-    : buildLightResume(session);
+    : buildLightResume(ctx, session);
   const activeRunId = ctx.getActiveRunIdForSession(sessionId);
   return {
     session,
@@ -112,7 +114,7 @@ export function registerSessionRoutes(app: Hono, ctx: ServerContext): void {
     const sessionId = requireParam(c, 'id');
     const raw = await readJsonBody(c);
     const body = parseWith(SessionMessageRequestSchema, raw, '会话消息参数不正确');
-    const started = ctx.startSessionRound({
+    const started = await ctx.startSessionRound({
       sessionId,
       message: body.message,
       ...(body.round !== undefined ? { cliRound: body.round } : {}),

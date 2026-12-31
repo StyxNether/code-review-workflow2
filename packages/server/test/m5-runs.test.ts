@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { closeAllSqliteOwners, ScriptedChatModel } from '@crw2/workflow';
+import {
+  closeAllSqliteOwners,
+  ScriptedChatModel,
+  createFakeCoreRuntime,
+} from '@crw2/workflow';
 import {
   cleanupTestResources,
+  createBlockingChatModel,
   fence,
+  makeTempDir,
   parseSseDataFrames,
   startSseReader,
   startTestServer,
@@ -423,7 +429,10 @@ describe('M5 server runs: lifecycle, artifacts, events and SSE', () => {
     );
     const slowReader = startSseReader(slowRes);
     // Do not read while the run emits live events: the small buffer limit forces a disconnect.
-    await new Promise((resolve) => setTimeout(resolve, 450));
+    await waitUntil(async () => {
+      const res = await server.json<{ record: { status: string } }>(`/api/runs/${runId}`);
+      return res.body.record.status === 'completed' ? true : undefined;
+    });
     const partial = await slowReader.readUntil(() => false, 2000);
     await slowReader.close();
     const partialFrames = parseSseDataFrames(partial).filter(
@@ -461,33 +470,36 @@ describe('M5 server runs: lifecycle, artifacts, events and SSE', () => {
   });
 
   it('cancels an active run cooperatively and treats repeated cancel as terminal', async () => {
-    const slowModel = new ScriptedChatModel(
-      [
-        {
-          toolCalls: [
-            {
-              id: 'c1',
-              name: 'write_file',
-              arguments: { path: 'src/app.ts', content: 'export const a = 1;\n' },
-            },
-          ],
-        },
-        { content: fence({ files: [{ path: 'src/app.ts' }], summary: '实现' }) },
-      ],
-      { delayMs: 120 },
-    );
-    const server = await startTestServer({ model: slowModel });
+    const dir = makeTempDir();
+    const gate = createBlockingChatModel([
+      {
+        toolCalls: [
+          {
+            id: 'c1',
+            name: 'write_file',
+            arguments: { path: 'src/app.ts', content: 'export const a = 1;\n' },
+          },
+        ],
+      },
+      { content: fence({ files: [{ path: 'src/app.ts' }], summary: '实现' }) },
+    ]);
+    const server = await startTestServer({
+      dir,
+      core: createFakeCoreRuntime({ llm: gate.model, appHome: dir }),
+    });
     const start = await server.json<{ runId: string }>('/api/runs', {
       method: 'POST',
       body: { workflowId: 'review-fix-loop', requirement: '慢速任务' },
     });
     const runId = start.body.runId;
-    // Give the run a moment to enter the first LLM call before cancelling.
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    const cancel = await server.json<{ runId: string; status: string; alreadyTerminal: boolean }>(
+    await gate.entered;
+    const cancelPromise = server.json<{ runId: string; status: string; alreadyTerminal: boolean }>(
       `/api/runs/${runId}/cancel`,
       { method: 'POST', body: { reason: '用户取消' } },
     );
+    await gate.aborted;
+    gate.release();
+    const cancel = await cancelPromise;
     expect(cancel.status).toBe(200);
     expect(cancel.body.runId).toBe(runId);
     expect(cancel.body.status).toBe('cancelled');
@@ -505,8 +517,21 @@ describe('M5 server runs: lifecycle, artifacts, events and SSE', () => {
   });
 
   it('restarts from a version as a new run with parent link and inherits settings', async () => {
+    const dir = makeTempDir();
     const model = twoRunScript();
-    const server = await startTestServer({ model });
+    const baseCore = createFakeCoreRuntime({ llm: model, appHome: dir });
+    const seenModelRefs: string[] = [];
+    const core = {
+      ...baseCore,
+      llm: {
+        ...baseCore.llm,
+        createModel: (resolved: Parameters<typeof baseCore.llm.createModel>[0]) => {
+          seenModelRefs.push(resolved.modelRef);
+          return baseCore.llm.createModel(resolved);
+        },
+      },
+    };
+    const server = await startTestServer({ dir, core });
     const start = await server.json<{ runId: string }>('/api/runs', {
       method: 'POST',
       body: { workflowId: 'review-fix-loop', requirement: '实现 add 函数', maxIterations: 1 },
@@ -516,6 +541,7 @@ describe('M5 server runs: lifecycle, artifacts, events and SSE', () => {
       const res = await server.json<{ record: { status: string } }>(`/api/runs/${parentId}`);
       return res.body.record.status === 'completed' ? true : undefined;
     });
+    seenModelRefs.length = 0;
 
     const restart = await server.json<{
       runId: string;
@@ -524,7 +550,7 @@ describe('M5 server runs: lifecycle, artifacts, events and SSE', () => {
       status: string;
     }>(`/api/runs/${parentId}/restart`, {
       method: 'POST',
-      body: { fromVersion: 'code_v1' },
+      body: { fromVersion: 'code_v1', modelRef: 'Provider/restart-model' },
     });
     expect(restart.status).toBe(201);
     expect(restart.body.parentRunId).toBe(parentId);
@@ -538,11 +564,28 @@ describe('M5 server runs: lifecycle, artifacts, events and SSE', () => {
         parentRunId?: string;
         parentSpecHash?: string;
         status: string;
+        modelRef?: string;
+      };
+      spec?: {
+        roles: Array<{ model?: string }>;
+        nodes: Array<{ type?: string; config?: { model?: string } }>;
       };
       state: { input_kind: string; code_ref?: { ref: string } };
       versions: Array<{ versionName: string }>;
     }>(`/api/runs/${restart.body.runId}`);
-    expect(child.body.record).toMatchObject({ parentRunId: parentId, status: 'completed' });
+    expect(child.body.record).toMatchObject({
+      parentRunId: parentId,
+      status: 'completed',
+      modelRef: 'Provider/restart-model',
+    });
+    expect(child.body.spec?.roles.every((role) => role.model === 'Provider/restart-model')).toBe(
+      true,
+    );
+    const agentNodes = child.body.spec?.nodes.filter((node) => node.type === 'agent') ?? [];
+    expect(agentNodes.length).toBeGreaterThan(0);
+    expect(agentNodes.every((node) => node.config?.model === 'Provider/restart-model')).toBe(true);
+    expect(seenModelRefs.length).toBeGreaterThan(0);
+    expect(seenModelRefs.every((ref) => ref === 'Provider/restart-model')).toBe(true);
     expect(child.body.record.parentSpecHash).toBeTruthy();
     expect(child.body.state.input_kind).toBe('existing');
     expect(child.body.versions.map((version) => version.versionName)).toContain('code_v1');
@@ -564,5 +607,30 @@ describe('M5 server runs: lifecycle, artifacts, events and SSE', () => {
     );
     expect(badVersion.status).toBe(400);
     expect(badVersion.body.error.code).toBe('bad_request');
+
+    for (const input of [
+      { maxIterations: 999 },
+      { maxIterations: 1.5 },
+      { roundsMode: 'weird' },
+      { severeOnly: 'yes' },
+      { blockingCount: 0 },
+      { usage: { calls: 99 } },
+      { _nodeExecutions: ['x'] },
+      { _fixExecutions: ['x'] },
+      { approvalDecision: 'approve' },
+    ]) {
+      const badControlInput = await server.json<{ error: { code: string } }>(
+        `/api/runs/${parentId}/restart`,
+        { method: 'POST', body: { input } },
+      );
+      expect(badControlInput.status).toBe(422);
+      expect(badControlInput.body.error.code).toBe('validation_failed');
+    }
+    const undeclared = await server.json<{ error: { code: string } }>(
+      `/api/runs/${parentId}/restart`,
+      { method: 'POST', body: { input: { undeclared_key: true } } },
+    );
+    expect(undeclared.status).toBe(400);
+    expect(undeclared.body.error.code).toBe('bad_request');
   });
 });
