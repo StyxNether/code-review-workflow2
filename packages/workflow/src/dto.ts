@@ -23,8 +23,11 @@ const RUN_STATUSES = [
 export const EVENT_ENVELOPE_VERSION = 1 as const;
 
 export * from './event-types.js';
-import { WorkflowEventTypeSchema } from './event-types.js';
-import type { WorkflowEventType } from './event-types.js';
+import {
+  EphemeralWorkflowEventTypeSchema,
+  WorkflowEventTypeSchema,
+} from './event-types.js';
+import type { EphemeralWorkflowEventType, WorkflowEventType } from './event-types.js';
 
 export const RunIdSchema = z.string().regex(RUN_ID_PATTERN, 'runId 格式必须为 r-YYYYMMDD-xxxx');
 export const SessionIdSchema = z
@@ -97,6 +100,52 @@ export function createEventEnvelope(input: CreateEventEnvelopeInput): EventEnvel
 /** Parses and validates an event envelope, rejecting unknown versions. */
 export function parseEventEnvelope(input: unknown): EventEnvelopeV1 {
   return EventEnvelopeSchema.parse(input) as EventEnvelopeV1;
+}
+
+/**
+ * Ephemeral live event envelope: same version tag and payload shape as durable
+ * events but no `seq`/`id`, so clients never treat it as replayable state.
+ */
+export const EphemeralEventEnvelopeSchema = z.strictObject({
+  version: z.literal(EVENT_ENVELOPE_VERSION, {
+    error: `EphemeralEventEnvelope.version 必须为 ${EVENT_ENVELOPE_VERSION}`,
+  }),
+  ephemeral: z.literal(true),
+  runId: RunIdSchema,
+  sessionId: SessionIdSchema.optional(),
+  ts: IsoDateTimeSchema,
+  type: EphemeralWorkflowEventTypeSchema,
+  data: z.unknown(),
+});
+export type EphemeralEventEnvelopeV1 = z.infer<typeof EphemeralEventEnvelopeSchema>;
+
+export interface CreateEphemeralEventEnvelopeInput {
+  readonly runId: string;
+  readonly sessionId?: string;
+  readonly type: EphemeralWorkflowEventType;
+  readonly data?: unknown;
+  readonly ts?: string;
+}
+
+/** Builds a live-only event envelope (no seq/id; never persisted). */
+export function createEphemeralEventEnvelope(
+  input: CreateEphemeralEventEnvelopeInput,
+): EphemeralEventEnvelopeV1 {
+  const envelope: Record<string, unknown> = {
+    version: EVENT_ENVELOPE_VERSION,
+    ephemeral: true,
+    runId: input.runId,
+    ts: input.ts ?? new Date().toISOString(),
+    type: input.type,
+    data: input.data ?? null,
+  };
+  if (input.sessionId !== undefined) envelope.sessionId = input.sessionId;
+  return EphemeralEventEnvelopeSchema.parse(envelope) as EphemeralEventEnvelopeV1;
+}
+
+/** Parses and validates an ephemeral event envelope. */
+export function parseEphemeralEventEnvelope(input: unknown): EphemeralEventEnvelopeV1 {
+  return EphemeralEventEnvelopeSchema.parse(input) as EphemeralEventEnvelopeV1;
 }
 
 // ---------------------------------------------------------------------------

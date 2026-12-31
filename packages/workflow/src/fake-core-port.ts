@@ -105,17 +105,29 @@ export class ScriptedChatModel implements ChatModelPort {
     messages: readonly ChatMessage[],
   ) => ScriptedModelStep | Promise<ScriptedModelStep>);
   private readonly delayMs: number;
+  private readonly streamChunkSize: number;
+  private readonly streamChunkDelayMs: number;
 
   constructor(
     script:
       | readonly ScriptedModelEntry[]
       | ((callIndex: number, messages: readonly ChatMessage[]) => ScriptedModelStep | Promise<ScriptedModelStep>),
-    options: { readonly modelRef?: string; readonly model?: string; readonly delayMs?: number } = {},
+    options: {
+      readonly modelRef?: string;
+      readonly model?: string;
+      readonly delayMs?: number;
+      /** Chunk size used by `stream()` to exercise incremental deltas. */
+      readonly streamChunkSize?: number;
+      /** Optional delay between streamed chunks (tests/UI demos). */
+      readonly streamChunkDelayMs?: number;
+    } = {},
   ) {
     this.script = script;
     this.modelRef = options.modelRef ?? 'fake:scripted';
     this.model = options.model ?? 'scripted';
     this.delayMs = options.delayMs ?? 0;
+    this.streamChunkSize = Math.max(1, options.streamChunkSize ?? 24);
+    this.streamChunkDelayMs = Math.max(0, options.streamChunkDelayMs ?? 0);
   }
 
   get callCount(): number {
@@ -197,12 +209,34 @@ export class ScriptedChatModel implements ChatModelPort {
     messages: readonly ChatMessage[],
     options: ChatModelInvokeOptions = {},
   ): AsyncIterable<ChatStreamEvent> {
+    const signal = options.signal ?? new AbortController().signal;
     const response = await this.invoke(messages, options);
+    const yieldChunks = async function* (
+      kind: 'reasoning' | 'text',
+      text: string,
+    ): AsyncGenerator<ChatStreamEvent> {
+      for (let offset = 0; offset < text.length; offset += chunkSize) {
+        if (signal.aborted) return;
+        if (delayBetween > 0) {
+          try {
+            await delayWithAbort(delayBetween, signal);
+          } catch {
+            return;
+          }
+        }
+        yield { type: kind, delta: text.slice(offset, offset + chunkSize) };
+      }
+    };
+    const chunkSize = this.streamChunkSize;
+    const delayBetween = this.streamChunkDelayMs;
     if (response.reasoning !== undefined && response.reasoning.length > 0) {
-      yield { type: 'reasoning', delta: response.reasoning };
+      yield* yieldChunks('reasoning', response.reasoning);
     }
     if (response.content.length > 0) {
-      yield { type: 'text', delta: response.content };
+      yield* yieldChunks('text', response.content);
+    }
+    if (signal.aborted) {
+      throw new ScriptedModelError('cancelled', '模型调用已取消', false);
     }
     yield { type: 'done', response };
   }
@@ -384,9 +418,27 @@ function createFakeTaskRuntime(
             requestMessages = buildRequestMessages();
           }
         }
-        let response: ChatModelResponse;
+        let response: ChatModelResponse | undefined;
+        const messageId = `msg_${round + 1}_${Date.now().toString(36)}`;
         try {
-          response = await options.llm.invoke(requestMessages, { signal: input.signal });
+          for await (const event of options.llm.stream(requestMessages, {
+            signal: input.signal,
+          })) {
+            if (event.type === 'text') {
+              if (event.delta.length > 0) {
+                emit({ type: 'message.delta', messageId, data: { delta: event.delta } });
+              }
+            } else if (event.type === 'reasoning') {
+              if (event.delta.length > 0) {
+                emit({ type: 'reasoning.delta', messageId, data: { delta: event.delta } });
+              }
+            } else {
+              response = event.response;
+            }
+          }
+          if (response === undefined) {
+            throw new ScriptedModelError('stream_incomplete', '模型流未返回最终响应', false);
+          }
         } catch (error) {
           if (input.signal.aborted) {
             return {
@@ -430,6 +482,11 @@ function createFakeTaskRuntime(
           };
         }
         usage = addCallUsage(usage, options.llm.model, response.usage);
+        emit({
+          type: 'message.completed',
+          messageId,
+          data: { messageId, role: 'assistant', content: response.content },
+        });
         const assistant: ChatMessage = {
           role: 'assistant',
           content: response.content,
@@ -494,6 +551,15 @@ function createFakeTaskRuntime(
           const definition =
             input.tools.find((tool) => tool.name === call.name) ?? options.tools?.find((tool) => tool.name === call.name);
           const args = parseToolArguments(call.arguments);
+          emit({
+            type: 'tool.started',
+            toolCallId: call.id,
+            data: {
+              toolCallId: call.id,
+              tool: call.name,
+              argsSummary: JSON.stringify(args ?? {}).slice(0, 400),
+            },
+          });
           let status: ToolEvent['status'];
           let result: ToolResult;
           let approval: ApprovalResponse | undefined;
@@ -586,7 +652,19 @@ function createFakeTaskRuntime(
             ...(approval !== undefined ? { approval } : {}),
           };
           toolEvents.push(toolEvent);
-          emit({ type: 'tool.completed', data: toolEvent });
+          emit({
+            type: 'tool.completed',
+            toolCallId: call.id,
+            data: {
+              toolCallId: call.id,
+              tool: call.name,
+              ok: status === 'ok',
+              status,
+              durationMs,
+              preview: result.content.slice(0, 600),
+              ...(status === 'ok' ? {} : { error: result.content.slice(0, 600) }),
+            },
+          });
           const toolMessage: ChatMessage = {
             role: 'tool',
             content: result.content,

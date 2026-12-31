@@ -49,6 +49,7 @@ import {
 import {
   appendRunEvent,
   createRunRecord,
+  emitEphemeralRunEvent,
   generateRunId,
   indexRunRecord,
   readJsonFileSafe,
@@ -72,7 +73,7 @@ import {
 } from './state.js';
 import type { PlanApprovalPolicy } from './plans.js';
 import type { SqliteConnectionOwner } from './sqlite.js';
-import type { WorkflowEventType } from './event-types.js';
+import type { EphemeralWorkflowEventType, WorkflowEventType } from './event-types.js';
 import { createRoleMemoryHooks, type RoleMemoryService } from './memory.js';
 import {
   getLatestApprovedSpecRevision,
@@ -164,6 +165,11 @@ export interface WorkflowHostOptions {
   readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
   readonly executeChildRun?: (request: ChildRunRequest) => Promise<ChildRunResult>;
   readonly emitEvent?: (type: WorkflowEventType, data?: unknown) => void;
+  /** Optional sink for live-only activity events (defaults to in-process fan-out). */
+  readonly emitEphemeralEvent?: (
+    type: EphemeralWorkflowEventType,
+    data?: unknown,
+  ) => void;
   readonly now?: () => Date;
 }
 
@@ -297,6 +303,25 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
   // Redact secret-looking strings in every engine event payload at the boundary.
   const emitEvent = (type: WorkflowEventType, data?: unknown): void => {
     rawEmitEvent(type, data === undefined ? undefined : sanitizeEventData(data));
+  };
+  const rawEmitEphemeralEvent: (
+    type: EphemeralWorkflowEventType,
+    data?: unknown,
+  ) => void =
+    options.emitEphemeralEvent ??
+    ((type, data) => {
+      emitEphemeralRunEvent({
+        runId: options.runId,
+        ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+        type,
+        ...(data !== undefined ? { data } : {}),
+      });
+    });
+  const emitEphemeralEvent = (
+    type: EphemeralWorkflowEventType,
+    data?: unknown,
+  ): void => {
+    rawEmitEphemeralEvent(type, data === undefined ? undefined : sanitizeEventData(data));
   };
   const signal =
     options.signal !== undefined
@@ -682,6 +707,7 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
     resolveTemplate,
     executeChildRun,
     emitEvent,
+    emitEphemeralEvent,
     onBudgetExhausted: (error) => {
       budgetExhausted = true;
       if (firstError === undefined) firstError = error;

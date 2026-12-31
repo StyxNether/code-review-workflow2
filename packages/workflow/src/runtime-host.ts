@@ -6,7 +6,7 @@ import {
 } from './contracts.js';
 import type { ContextBinding, NodeContextStore } from './context.js';
 import type { CoreRuntimePort, ToolDefinition, ToolEvent } from './core-port.js';
-import type { WorkflowEventType } from './event-types.js';
+import type { EphemeralWorkflowEventType, WorkflowEventType } from './event-types.js';
 import type {
   ApprovalService,
   AttemptService,
@@ -207,6 +207,8 @@ export interface NodeRuntimeHost {
   readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
   readonly executeChildRun: (request: ChildRunRequest) => Promise<ChildRunResult>;
   readonly emitEvent: (type: WorkflowEventType, data?: unknown) => void;
+  /** Live-only activity events (model/reasoning deltas, tool progress); never persisted. */
+  readonly emitEphemeralEvent: (type: EphemeralWorkflowEventType, data?: unknown) => void;
   readonly onBudgetExhausted: (error: BudgetExhaustedError) => void;
   readonly recordFatalError: (error: NodeExecutionError) => void;
 }
@@ -245,6 +247,10 @@ export interface NodeAttemptContext {
   readonly inputRefs: WorkLogRecord['inputRefs'];
   readonly outputRefs: WorkLogRecord['outputRefs'];
   readonly priorErrorFeedback?: string;
+  /** Latest model-visible assistant text in this attempt (for fixed WorkLog output). */
+  lastModelText?: string;
+  /** Latest provider-supplied reasoning text in this attempt (never fabricated). */
+  lastModelReasoning?: string;
 }
 
 // ---------------------------------------------------------------------------

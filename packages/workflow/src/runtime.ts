@@ -57,6 +57,7 @@ import {
   type ChatMessage,
   type ChatModelPort,
   type ChatModelResponse,
+  type CoreEvent,
   type PermissionEngine,
   type PermissionMode,
   type ToolDefinition,
@@ -77,6 +78,7 @@ import {
 import { proposeSpecPatch, SpecPatchError } from './spec-patches.js';
 import {
   appendWorkLogProjection,
+  createWorkLogModelOutput,
   createWorkLogRecord,
   indexWorkLog,
   sanitizeArgsSummary,
@@ -426,6 +428,16 @@ function writeAttemptWorkLog(
     rolePrefixFingerprint: ctx.rolePrefixFingerprint,
     inputRefs: ctx.inputRefs,
     outputRefs: ctx.outputRefs,
+    ...(ctx.lastModelText !== undefined || ctx.lastModelReasoning !== undefined
+      ? {
+          modelOutput: createWorkLogModelOutput({
+            ...(ctx.lastModelText !== undefined ? { text: ctx.lastModelText } : {}),
+            ...(ctx.lastModelReasoning !== undefined
+              ? { reasoning: ctx.lastModelReasoning }
+              : {}),
+          }),
+        }
+      : {}),
     decisions: ctx.decisions,
     toolEvents: ctx.toolEvents.map((event) => ({
       callId: event.callId,
@@ -1841,10 +1853,27 @@ function createJournaledChatModel(
   const trackResponseToolCalls = (response: ChatModelResponse): void => {
     for (const call of response.toolCalls ?? []) activeToolCallIds.add(call.id);
   };
-  const invoke = async (
-    messages: readonly ChatMessage[],
-    invokeOptions: { readonly signal?: AbortSignal } = {},
-  ): Promise<ChatModelResponse> => {
+
+  interface PreparedCall {
+    readonly row: { readonly idempotencyKey: string };
+    readonly effectiveMessages: ChatMessage[];
+    readonly effectivePrefix: CapturedPrefix;
+    readonly recordUsage: (response: ChatModelResponse, prefix: CapturedPrefix) => void;
+  }
+
+  type PreparedCallResult =
+    | { readonly kind: 'cached'; readonly response: ChatModelResponse }
+    | ({
+        readonly kind: 'call';
+        readonly reservation: ReturnType<BudgetPort['reserve']>;
+      } & PreparedCall);
+
+  /**
+   * Shared pre-call path for invoke/stream: compacts context, syncs tool
+   * messages, records the write-ahead step intent and returns either a
+   * journaled cached response (replay) or a reserved in-flight model call.
+   */
+  const prepareCall = (messages: readonly ChatMessage[]): PreparedCallResult => {
     // Compaction may open a fresh epoch before every model call.
     maybeCompactContext(host, ctx);
     syncToolMessagesFromRequest(host, ctx, messages, activeToolCallIds);
@@ -1930,7 +1959,7 @@ function createJournaledChatModel(
       const cachedPrefix = extractCapturedPrefix(row.intent) ?? effectivePrefix;
       recordUsage(cached, cachedPrefix);
       callIndex += 1;
-      return cached;
+      return { kind: 'cached', response: cached };
     }
     if (row.status === 'failed' || row.status === 'interrupted') {
       throw new NodeExecutionError(
@@ -1950,19 +1979,34 @@ function createJournaledChatModel(
       amount: estimate,
       idempotencyKey: `${row.idempotencyKey}:tokens`,
     });
-    let response: ChatModelResponse;
-    try {
-      response = await base.invoke(effectiveMessages, invokeOptions);
-    } catch (error) {
-      if (reservation.status === 'held') {
-        try {
-          host.budget.release(reservation.id);
-        } catch {
-          // best-effort release
-        }
+    return {
+      kind: 'call',
+      row,
+      effectiveMessages,
+      effectivePrefix,
+      recordUsage,
+      reservation,
+    };
+  };
+
+  const releaseReservation = (
+    reservation: ReturnType<BudgetPort['reserve']>,
+  ): void => {
+    if (reservation.status === 'held') {
+      try {
+        host.budget.release(reservation.id);
+      } catch {
+        // best-effort release
       }
-      throw error;
     }
+  };
+
+  /** Settles budget, completes the journal step and records the assistant message once. */
+  const finishCall = (
+    prepared: PreparedCall,
+    reservation: ReturnType<BudgetPort['reserve']>,
+    response: ChatModelResponse,
+  ): ChatModelResponse => {
     const normalizedResponse: ChatModelResponse = {
       ...response,
       usage: normalizeCallUsage(response.usage),
@@ -1970,6 +2014,10 @@ function createJournaledChatModel(
     const normalizedUsage = normalizedResponse.usage;
     const actual = (normalizedUsage?.inputTokens ?? 0) + (normalizedUsage?.outputTokens ?? 0);
     trackResponseToolCalls(normalizedResponse);
+    if (normalizedResponse.content.length > 0) ctx.lastModelText = normalizedResponse.content;
+    if (normalizedResponse.reasoning !== undefined && normalizedResponse.reasoning.length > 0) {
+      ctx.lastModelReasoning = normalizedResponse.reasoning;
+    }
     let budgetError: BudgetExhaustedError | undefined;
     const assistantMessage: ChatMessage = {
       role: 'assistant',
@@ -1987,30 +2035,75 @@ function createJournaledChatModel(
           else throw error;
         }
       }
-      host.journal.completeStep(row.idempotencyKey, normalizedResponse);
+      host.journal.completeStep(prepared.row.idempotencyKey, normalizedResponse);
       appendAttemptMessageRow(host, ctx, assistantMessage);
       refreshContextProgress(host, ctx);
     });
-    recordUsage(normalizedResponse, effectivePrefix);
+    prepared.recordUsage(normalizedResponse, prepared.effectivePrefix);
     callIndex += 1;
-    host.testHooks?.afterStep?.('llm', row.idempotencyKey);
+    host.testHooks?.afterStep?.('llm', prepared.row.idempotencyKey);
     if (budgetError !== undefined) {
       host.onBudgetExhausted(budgetError);
       throw budgetError;
     }
     return normalizedResponse;
   };
+
+  const invoke = async (
+    messages: readonly ChatMessage[],
+    invokeOptions: { readonly signal?: AbortSignal } = {},
+  ): Promise<ChatModelResponse> => {
+    const prepared = prepareCall(messages);
+    if (prepared.kind === 'cached') return prepared.response;
+    let response: ChatModelResponse;
+    try {
+      response = await base.invoke(prepared.effectiveMessages, invokeOptions);
+    } catch (error) {
+      releaseReservation(prepared.reservation);
+      throw error;
+    }
+    return finishCall(prepared, prepared.reservation, response);
+  };
+
   return {
     modelRef: base.modelRef,
     model: base.model,
     invoke,
     async *stream(messages, invokeOptions = {}) {
-      const response = await invoke(messages, invokeOptions);
-      if (response.reasoning !== undefined && response.reasoning.length > 0) {
-        yield { type: 'reasoning', delta: response.reasoning };
+      const prepared = prepareCall(messages);
+      if (prepared.kind === 'cached') {
+        // Replayed step: no provider call and no replayed ephemeral deltas.
+        yield { type: 'done', response: prepared.response };
+        return;
       }
-      if (response.content.length > 0) yield { type: 'text', delta: response.content };
-      yield { type: 'done', response };
+      let response: ChatModelResponse | undefined;
+      let completed = false;
+      let released = false;
+      const releaseOnce = (): void => {
+        if (released) return;
+        released = true;
+        releaseReservation(prepared.reservation);
+      };
+      try {
+        for await (const event of base.stream(prepared.effectiveMessages, invokeOptions)) {
+          if (event.type === 'done') {
+            response = event.response;
+          } else {
+            yield event;
+          }
+        }
+        if (response === undefined) {
+          throw new NodeExecutionError('retryable', 'stream_incomplete', '模型流未返回最终响应');
+        }
+        completed = true;
+      } catch (error) {
+        releaseOnce();
+        throw error;
+      } finally {
+        // Consumer cancelled the generator before the stream finished.
+        if (!completed) releaseOnce();
+      }
+      yield { type: 'done', response: finishCall(prepared, prepared.reservation, response) };
     },
   };
 }
@@ -2469,6 +2562,98 @@ async function executeAgentNode(
         permission: permissionEngine,
         context: host.core.context,
       });
+      // Translates core streaming/tool events into live-only workflow events.
+      // Plain text/reasoning deltas and tool previews only; never fabricated.
+      const forwardCoreEvent = (event: CoreEvent): void => {
+        const payload =
+          event.data !== null && typeof event.data === 'object' && !Array.isArray(event.data)
+            ? (event.data as Record<string, unknown>)
+            : {};
+        const common = {
+          nodeId: node.id,
+          nodeType: node.type,
+          executionKey: ctx.executionKey,
+          attemptKey: ctx.attemptKey,
+          attempt: ctx.attemptNo,
+        };
+        const messageId =
+          event.messageId ??
+          (typeof payload.messageId === 'string' ? payload.messageId : undefined);
+        if (event.type === 'message.delta' || event.type === 'reasoning.delta') {
+          const delta = typeof payload.delta === 'string' ? payload.delta : '';
+          if (delta.length === 0) return;
+          host.emitEphemeralEvent(event.type, {
+            ...common,
+            ...(messageId !== undefined ? { messageId } : {}),
+            delta,
+          });
+          return;
+        }
+        if (event.type === 'message.completed') {
+          const role = typeof payload.role === 'string' ? payload.role : 'assistant';
+          if (role !== 'assistant') return;
+          const content = typeof payload.content === 'string' ? payload.content : '';
+          if (content.length === 0) return;
+          const limit = 8000;
+          host.emitEphemeralEvent('message.completed', {
+            ...common,
+            ...(messageId !== undefined ? { messageId } : {}),
+            role,
+            content: content.slice(0, limit),
+            ...(content.length > limit ? { truncated: true } : {}),
+          });
+          return;
+        }
+        if (event.type === 'tool.started') {
+          const callId =
+            (typeof payload.toolCallId === 'string' ? payload.toolCallId : undefined) ??
+            event.toolCallId;
+          const tool =
+            (typeof payload.tool === 'string' ? payload.tool : undefined) ??
+            (typeof payload.name === 'string' ? payload.name : undefined);
+          if (callId === undefined || tool === undefined) return;
+          const argsSummary =
+            typeof payload.argsSummary === 'string'
+              ? payload.argsSummary
+              : JSON.stringify(payload.args ?? {}).slice(0, 400);
+          host.emitEphemeralEvent('tool.started', {
+            ...common,
+            callId,
+            tool,
+            argsSummary: argsSummary.slice(0, 400),
+          });
+          return;
+        }
+        if (event.type === 'tool.completed') {
+          const callId =
+            (typeof payload.toolCallId === 'string' ? payload.toolCallId : undefined) ??
+            event.toolCallId;
+          if (callId === undefined) return;
+          const tool =
+            (typeof payload.tool === 'string' ? payload.tool : undefined) ??
+            (typeof payload.name === 'string' ? payload.name : 'tool');
+          const preview =
+            typeof payload.preview === 'string'
+              ? payload.preview.slice(0, 600)
+              : typeof payload.content === 'string'
+                ? payload.content.slice(0, 600)
+                : '';
+          const error =
+            typeof payload.error === 'string' ? payload.error.slice(0, 600) : undefined;
+          host.emitEphemeralEvent('tool.completed', {
+            ...common,
+            callId,
+            tool,
+            ok: payload.ok === true || payload.status === 'ok',
+            durationMs:
+              typeof payload.durationMs === 'number' && Number.isFinite(payload.durationMs)
+                ? Math.max(0, payload.durationMs)
+                : 0,
+            preview,
+            ...(error !== undefined ? { error } : {}),
+          });
+        }
+      };
       const nodeLimits = node.type === 'agent' ? node.limits : undefined;
       const nodeBudget = node.type === 'agent' ? node.budget : undefined;
       const configMaxToolRounds =
@@ -2497,6 +2682,7 @@ async function executeAgentNode(
           ...(limits.timeoutMs !== undefined ? { timeoutMs: limits.timeoutMs } : {}),
         },
         signal: host.signal,
+        eventSink: forwardCoreEvent,
       });
       ctx.toolEvents.push(...result.toolEvents);
 

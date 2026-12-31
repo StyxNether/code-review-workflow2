@@ -13,6 +13,7 @@ import {
   type ChatModelPort as H1ChatModelPort,
   type ChatStreamEvent as H1ChatStreamEvent,
   type ConfigService as H1ConfigService,
+  type CoreEvent as H1CoreEvent,
   type Message as H1RuntimeMessage,
   type PermissionDecision as H1PermissionDecision,
   type PermissionEngine as H1PermissionEngine,
@@ -843,6 +844,102 @@ export function createRealCoreRuntimePort(options: CoreOptions): CoreRuntimePort
           const runtime = createH1TaskRuntime(h1RuntimeOptions);
           const inputMessageCount =
             input.history.length + (typeof input.task === 'string' ? 1 : input.task.length);
+          // Forward live-only streaming/tool events to the H2 workflow layer.
+          // H1 durable events (usage.updated etc.) are ignored here because H2
+          // owns persistence and WorkLog accounting.
+          const toolNames = new Map<string, string>();
+          const forwardCoreEvent = (event: H1CoreEvent): void => {
+            const sink = input.eventSink ?? taskOptions.eventSink;
+            if (sink === undefined) return;
+            const record = event as unknown as {
+              readonly type?: unknown;
+              readonly messageId?: unknown;
+              readonly toolCallId?: unknown;
+              readonly data?: unknown;
+            };
+            const type = typeof record.type === 'string' ? record.type : '';
+            const payload =
+              record.data !== null &&
+              typeof record.data === 'object' &&
+              !Array.isArray(record.data)
+                ? (record.data as Record<string, unknown>)
+                : {};
+            const messageId =
+              typeof record.messageId === 'string'
+                ? record.messageId
+                : typeof payload.messageId === 'string'
+                  ? payload.messageId
+                  : undefined;
+            if (type === 'message.delta' || type === 'reasoning.delta') {
+              const delta = typeof payload.delta === 'string' ? payload.delta : '';
+              if (delta.length === 0) return;
+              sink({
+                type,
+                ...(messageId !== undefined ? { messageId } : {}),
+                data: { delta },
+              });
+              return;
+            }
+            if (type === 'message.completed') {
+              const role = typeof payload.role === 'string' ? payload.role : 'assistant';
+              const content = typeof payload.content === 'string' ? payload.content : '';
+              if (role !== 'assistant' || content.length === 0) return;
+              sink({
+                type,
+                ...(messageId !== undefined ? { messageId } : {}),
+                data: { messageId, role, content },
+              });
+              return;
+            }
+            if (type === 'tool.started') {
+              const callId =
+                typeof payload.toolCallId === 'string'
+                  ? payload.toolCallId
+                  : typeof record.toolCallId === 'string'
+                    ? record.toolCallId
+                    : undefined;
+              const tool = typeof payload.tool === 'string' ? payload.tool : undefined;
+              if (callId === undefined || tool === undefined) return;
+              toolNames.set(callId, tool);
+              const argsSummary =
+                typeof payload.argsSummary === 'string'
+                  ? payload.argsSummary.slice(0, 400)
+                  : JSON.stringify(payload.args ?? {}).slice(0, 400);
+              sink({
+                type,
+                toolCallId: callId,
+                data: { toolCallId: callId, tool, argsSummary },
+              });
+              return;
+            }
+            if (type === 'tool.completed') {
+              const callId =
+                typeof payload.toolCallId === 'string'
+                  ? payload.toolCallId
+                  : typeof record.toolCallId === 'string'
+                    ? record.toolCallId
+                    : undefined;
+              if (callId === undefined) return;
+              const tool = toolNames.get(callId) ?? 'tool';
+              const preview = typeof payload.preview === 'string' ? payload.preview.slice(0, 600) : '';
+              const error = typeof payload.error === 'string' ? payload.error.slice(0, 600) : undefined;
+              sink({
+                type,
+                toolCallId: callId,
+                data: {
+                  toolCallId: callId,
+                  tool,
+                  ok: payload.ok === true,
+                  durationMs:
+                    typeof payload.durationMs === 'number' && Number.isFinite(payload.durationMs)
+                      ? Math.max(0, payload.durationMs)
+                      : 0,
+                  preview,
+                  ...(error !== undefined ? { error } : {}),
+                },
+              });
+            }
+          };
           const h1Input: H1TaskRunInput = {
             systemPrompt: input.systemPrompt,
             tools: h1Tools,
@@ -870,7 +967,7 @@ export function createRealCoreRuntimePort(options: CoreOptions): CoreRuntimePort
               ...(input.budget.timeoutMs !== undefined ? { timeoutMs: input.budget.timeoutMs } : {}),
             },
             signal: controller.signal,
-            eventSink: () => undefined,
+            eventSink: forwardCoreEvent,
           };
           try {
             const result = await runtime.runTask(h1Input);

@@ -211,6 +211,10 @@ export interface ToolEvent {
 export interface CoreEvent {
   readonly type: string;
   readonly data?: unknown;
+  /** Streaming message identifier for message/reasoning deltas when provided. */
+  readonly messageId?: string;
+  /** Tool call identifier for tool start/completion events when provided. */
+  readonly toolCallId?: string;
 }
 
 export interface MemoryInjection {

@@ -3,7 +3,12 @@ import { z } from 'zod';
 import { IsoDateTimeSchema } from '@cra2/protocol';
 import { assertJsonSerializable } from './state.js';
 import type { SqliteConnectionOwner } from './sqlite.js';
-import { WorkflowEventTypeSchema, type WorkflowEventType } from './event-types.js';
+import {
+  EphemeralWorkflowEventTypeSchema,
+  WorkflowEventTypeSchema,
+  type EphemeralWorkflowEventType,
+  type WorkflowEventType,
+} from './event-types.js';
 import { assertRunId, assertSessionId } from './records-ids.js';
 import { appendJsonLine, readJsonlFile } from './records-io.js';
 
@@ -154,6 +159,56 @@ function notifyRunEventListeners(event: PersistedRunEvent): void {
       // A broken subscriber must never disrupt event persistence.
     }
   }
+}
+
+/** Live-only run event delivered to in-process listeners (never persisted). */
+export interface EphemeralRunEvent {
+  readonly runId: string;
+  readonly sessionId?: string;
+  readonly type: EphemeralWorkflowEventType;
+  readonly data: unknown;
+  readonly ts: string;
+}
+
+export type EphemeralRunEventListener = (event: EphemeralRunEvent) => void;
+
+const ephemeralRunEventListeners = new Set<EphemeralRunEventListener>();
+
+/**
+ * Subscribes to live-only run events (model/test deltas, tool progress).
+ * These bypass SQLite/log.jsonl and are never replayed on reconnect.
+ */
+export function subscribeEphemeralRunEvents(listener: EphemeralRunEventListener): () => void {
+  ephemeralRunEventListeners.add(listener);
+  return () => {
+    ephemeralRunEventListeners.delete(listener);
+  };
+}
+
+/** Builds a validated live-only event and notifies in-process listeners. */
+export function emitEphemeralRunEvent(input: {
+  readonly runId: string;
+  readonly sessionId?: string;
+  readonly type: EphemeralWorkflowEventType;
+  readonly data?: unknown;
+  readonly ts?: string;
+}): EphemeralRunEvent {
+  const type = EphemeralWorkflowEventTypeSchema.parse(input.type);
+  const event: EphemeralRunEvent = {
+    runId: input.runId,
+    ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+    type,
+    data: input.data ?? null,
+    ts: input.ts ?? new Date().toISOString(),
+  };
+  for (const listener of [...ephemeralRunEventListeners]) {
+    try {
+      listener(event);
+    } catch {
+      // Best-effort live delivery: a broken subscriber must not disrupt a run.
+    }
+  }
+  return event;
 }
 
 /** Lists persisted run events for a run ordered by seq (optionally after a cursor). */

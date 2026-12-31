@@ -64,6 +64,38 @@ export const WorkLogUsageEntrySchema = z.strictObject({
 });
 export type WorkLogUsageEntry = z.infer<typeof WorkLogUsageEntrySchema>;
 
+/** Maximum stored characters for model text/reasoning excerpts in a WorkLog. */
+export const WORK_LOG_MODEL_OUTPUT_MAX_CHARS = 4000;
+
+export const WorkLogModelOutputSchema = z.strictObject({
+  /** Final assistant text (sanitized; empty when the model only emitted tool calls). */
+  text: z.string(),
+  textTruncated: z.boolean().optional(),
+  /** Provider-supplied reasoning text; never fabricated when absent. */
+  reasoning: z.string().optional(),
+  reasoningTruncated: z.boolean().optional(),
+});
+export type WorkLogModelOutput = z.infer<typeof WorkLogModelOutputSchema>;
+
+/** Sanitizes and truncates model output/reasoning for inclusion in a WorkLog. */
+export function createWorkLogModelOutput(input: {
+  readonly text?: string;
+  readonly reasoning?: string;
+}): WorkLogModelOutput | undefined {
+  if (input.text === undefined && input.reasoning === undefined) return undefined;
+  const text = sanitizeLogText(input.text ?? '');
+  const result: Record<string, unknown> = {
+    text: text.slice(0, WORK_LOG_MODEL_OUTPUT_MAX_CHARS),
+  };
+  if (text.length > WORK_LOG_MODEL_OUTPUT_MAX_CHARS) result.textTruncated = true;
+  if (input.reasoning !== undefined && input.reasoning.length > 0) {
+    const reasoning = sanitizeLogText(input.reasoning);
+    result.reasoning = reasoning.slice(0, WORK_LOG_MODEL_OUTPUT_MAX_CHARS);
+    if (reasoning.length > WORK_LOG_MODEL_OUTPUT_MAX_CHARS) result.reasoningTruncated = true;
+  }
+  return WorkLogModelOutputSchema.parse(result) as WorkLogModelOutput;
+}
+
 const WORKLOG_CONTEXT_KEY_PATTERN = /^(?:r-\d{8}-[a-f0-9]{4}|s-\d{8}-[a-f0-9]{4}):[A-Za-z][A-Za-z0-9_-]*$/;
 const WORKLOG_EXECUTION_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9_-]*@[1-9]\d{0,14}$/;
 const WORKLOG_ATTEMPT_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9_-]*@[1-9]\d{0,14}@[1-9]\d{0,14}$/;
@@ -143,6 +175,8 @@ export const WorkLogRecordSchema = z
   rolePrefixFingerprint: z.string().min(1),
   inputRefs: z.array(WorkLogInputRefSchema),
   outputRefs: z.array(RefSchema),
+  /** Sanitized excerpt of the final model answer / provider reasoning. */
+  modelOutput: WorkLogModelOutputSchema.optional(),
   decisions: z.array(
     z.strictObject({
       kind: z.string().min(1),
@@ -198,6 +232,7 @@ export interface CreateWorkLogRecordInput {
   readonly rolePrefixFingerprint: string;
   readonly inputRefs?: WorkLogRecord['inputRefs'];
   readonly outputRefs?: WorkLogRecord['outputRefs'];
+  readonly modelOutput?: WorkLogRecord['modelOutput'];
   readonly decisions?: WorkLogRecord['decisions'];
   readonly toolEvents?: Array<
     Omit<WorkLogRecord['toolEvents'][number], 'argsSummary'> & { argsSummary: string }
@@ -269,6 +304,15 @@ export function createWorkLogRecord(input: CreateWorkLogRecordInput): WorkLogRec
         record[key] = input[key];
       }
     }
+  }
+  if (input.modelOutput !== undefined) {
+    const sanitized = createWorkLogModelOutput({
+      text: input.modelOutput.text,
+      ...(input.modelOutput.reasoning !== undefined
+        ? { reasoning: input.modelOutput.reasoning }
+        : {}),
+    });
+    if (sanitized !== undefined) record.modelOutput = sanitized;
   }
   return WorkLogRecordSchema.parse(record) as WorkLogRecord;
 }
