@@ -8,7 +8,10 @@ import {
   createFakeCoreRuntime,
   getBuiltinTemplate,
   getSqliteOwner,
+  listIndexedWorkLogs,
+  loadWorkflowRegistry,
   migrateSqliteSchema,
+  parseWorkLogRecord,
   parseWorkflowDocument,
   parseWorkflowSpec,
   resolveStateDeclarations,
@@ -16,6 +19,7 @@ import {
   runWorkflow,
   validateFixResult,
   validateReviewResult,
+  validateWorkflowSpec,
   type RunWorkflowResult,
   type ScriptedModelEntry,
   type WorkLogRecord,
@@ -186,17 +190,50 @@ function collectTrace(
   };
 }
 
+/** Collects the root run's work logs plus every descendant run's work logs. */
+function collectRunTreeWorkLogs(
+  owner: ReturnType<typeof getSqliteOwner>,
+  rootRunId: string,
+  rootLogs: readonly WorkLogRecord[],
+): WorkLogRecord[] {
+  const records: WorkLogRecord[] = [...rootLogs];
+  const visited = new Set<string>([rootRunId]);
+  let frontier = [rootRunId];
+  while (frontier.length > 0) {
+    const next: string[] = [];
+    for (const parentId of frontier) {
+      const rows = owner
+        .prepare('SELECT id FROM runs WHERE parent_run_id = ? ORDER BY id ASC')
+        .all(parentId) as Array<{ id: string }>;
+      for (const row of rows) {
+        if (visited.has(row.id)) continue;
+        visited.add(row.id);
+        next.push(row.id);
+        for (const logRow of listIndexedWorkLogs(owner, row.id)) {
+          try {
+            records.push(parseWorkLogRecord(JSON.parse(logRow.recordJson)));
+          } catch {
+            // Ignore corrupt projection rows; SQLite authority remains intact.
+          }
+        }
+      }
+    }
+    frontier = next;
+  }
+  return records;
+}
+
 function evaluateCaseChecks(
   definition: EvalCaseDefinition,
   result: RunWorkflowResult,
   model: ScriptedChatModel,
   owner: ReturnType<typeof getSqliteOwner>,
   spec: WorkflowSpec,
+  workLogs: readonly WorkLogRecord[],
 ): { checks: EvalCheckResult[]; usage: EvalUsageSummary; trace: EvalTraceSummary } {
   const checks: EvalCheckResult[] = [];
   const expect = definition.expect;
   const state = result.state as Record<string, unknown>;
-  const workLogs = result.workLogs;
   const contractKeys = resolveContractStateKeys(spec);
 
   if (expect.status !== undefined) {
@@ -629,26 +666,67 @@ interface EvalRunOptions {
   readonly clock?: () => Date;
 }
 
-function resolveCaseSpec(definition: EvalCaseDefinition): WorkflowSpec {
+/**
+ * Loads and validates an eval Spec file with sibling custom workflows from the
+ * same directory registered as `knownTemplates`, so a custom eval Spec can
+ * reference other custom workflows via subworkflow.specRef/orchestration.
+ */
+export function loadEvalSpecContext(specPath: string): {
+  readonly spec: WorkflowSpec;
+  readonly knownTemplates: Readonly<Record<string, WorkflowSpec>>;
+} {
+  const filePath = path.resolve(specPath);
+  let text: string;
+  try {
+    text = fs.readFileSync(filePath, 'utf8');
+  } catch (error) {
+    throw new Error(
+      `无法读取 Spec 文件 ${specPath}：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  // loadWorkflowRegistry only scans regular top-level files (symlinks skipped)
+  // and performs two-pass validation, so sibling custom workflows compose.
+  const registry = loadWorkflowRegistry({ workflowsDir: path.dirname(filePath) });
+  if (registry.errors.length > 0) {
+    const details = registry.errors
+      .map((issue) => `${issue.file}: ${issue.errors.join('; ')}`)
+      .join(' | ');
+    throw new Error(
+      `Spec 文件无效 ${specPath}：同目录工作流注册表错误：${details}`,
+    );
+  }
+  let raw: unknown;
+  try {
+    raw = parseWorkflowDocument(text, filePath);
+  } catch (error) {
+    throw new Error(
+      `Spec 文件无效 ${specPath}：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  try {
+    const spec = parseWorkflowSpec(raw, { knownTemplates: registry.knownTemplates });
+    const validation = validateWorkflowSpec(spec, { knownTemplates: registry.knownTemplates });
+    if (!validation.valid) {
+      throw new Error(validation.errors.join('; '));
+    }
+    return { spec, knownTemplates: registry.knownTemplates };
+  } catch (error) {
+    throw new Error(
+      `Spec 文件无效 ${specPath}：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+export function loadEvalSpecFile(specPath: string): WorkflowSpec {
+  return loadEvalSpecContext(specPath).spec;
+}
+
+function resolveCaseSpec(definition: EvalCaseDefinition): {
+  readonly spec: WorkflowSpec;
+  readonly knownTemplates?: Readonly<Record<string, WorkflowSpec>>;
+} {
   if (definition.spec !== undefined) {
-    const filePath = path.resolve(definition.spec);
-    let text: string;
-    try {
-      text = fs.readFileSync(filePath, 'utf8');
-    } catch (error) {
-      throw new Error(
-        `无法读取 Spec 文件 ${definition.spec}：${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-    let raw: unknown;
-    try {
-      raw = parseWorkflowDocument(text, filePath);
-      return parseWorkflowSpec(raw);
-    } catch (error) {
-      throw new Error(
-        `Spec 文件无效 ${definition.spec}：${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+    return loadEvalSpecContext(definition.spec);
   }
   const workflow = definition.workflow;
   if (workflow === undefined) throw new Error('评测用例缺少 workflow/spec');
@@ -656,7 +734,7 @@ function resolveCaseSpec(definition: EvalCaseDefinition): WorkflowSpec {
   if (template === undefined) {
     throw new Error(`工作流不存在：${workflow}`);
   }
-  return template;
+  return { spec: template };
 }
 
 async function runOneCase(
@@ -679,7 +757,9 @@ async function runOneCase(
         definition.model.steps as unknown as readonly ScriptedModelEntry[],
       );
       const core = createFakeCoreRuntime({ llm: model, appHome: tempDir });
-      const spec = resolveCaseSpec(definition);
+      const resolved = resolveCaseSpec(definition);
+      const spec = resolved.spec;
+      const knownTemplates = resolved.knownTemplates;
       const input: Record<string, unknown> = { ...definition.input };
       const declarations = resolveStateDeclarations(spec);
       let seedFiles: { targetName: string; files: { path: string; content: string }[] }[] | undefined;
@@ -705,6 +785,7 @@ async function runOneCase(
         spec,
         input,
         ...(seedFiles !== undefined ? { seedFiles } : {}),
+        ...(knownTemplates !== undefined ? { knownTemplates } : {}),
         ...(interactive ? { interactionMode: 'interactive' as const } : {}),
         defaultModelRef: 'fake:scripted',
         now: options.clock ?? (() => new Date('2026-01-01T00:00:00.000Z')),
@@ -722,6 +803,7 @@ async function runOneCase(
             ...(step.reason !== undefined ? { reason: step.reason } : {}),
           },
           interactionMode: 'interactive',
+          ...(knownTemplates !== undefined ? { knownTemplates } : {}),
           now: options.clock ?? (() => new Date('2026-01-01T00:00:00.000Z')),
         });
         decisionIndex += 1;
@@ -738,7 +820,8 @@ async function runOneCase(
           );
         }
       }
-      const evaluated = evaluateCaseChecks(definition, result, model, owner, spec);
+      const workLogs = collectRunTreeWorkLogs(owner, result.runId, result.workLogs);
+      const evaluated = evaluateCaseChecks(definition, result, model, owner, spec, workLogs);
       checks = evaluated.checks;
       usage = evaluated.usage;
       traces = evaluated.trace;

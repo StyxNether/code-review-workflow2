@@ -1,0 +1,17 @@
+specVersion: 1
+id: eval-custom-parent
+name: 评测自定义父工作流
+description: 引用同目录自定义子工作流（subworkflow.specRef）的评测组合示例。
+roles: []
+state:
+  requirement: { reducer: { kind: replace }, type: string, initial: "" }
+  out: { reducer: { kind: replace }, type: string, initial: "" }
+nodes:
+  - id: sub
+    type: subworkflow
+    specRef: eval-custom-child
+    inputs: [requirement]
+    outputs: [out]
+edges: []
+entry: sub
+limits: { maxNodeExecutions: 10, maxSteps: 20, maxSubworkflowDepth: 2, maxTotalTokens: 100000 }

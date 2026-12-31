@@ -5,9 +5,9 @@ import { CliError, CliUsageError, formatErrorMessage } from '../errors.js';
 import { defaultEvalCasesDir, resolveRepoRoot } from '../paths.js';
 import type { CliRuntime } from '../runtime.js';
 import { parseEvalCase, type EvalCaseDefinition } from '../eval/types.js';
-import { runEvalCases } from '../eval/runner.js';
+import { loadEvalSpecFile, runEvalCases } from '../eval/runner.js';
 import { renderEvalJson, renderEvalMarkdown } from '../eval/report.js';
-import { loadSpecFile, sanitizeCliText, sanitizeCliValue } from './shared.js';
+import { sanitizeCliText, sanitizeCliValue } from './shared.js';
 
 export const EVAL_HELP = `用法：crw2 eval [选项]
 
@@ -77,9 +77,14 @@ function readCaseFile(filePath: string, specRoots: readonly string[]): EvalCaseD
       2,
     );
   }
-  // Validate existence/parse/semantics up front so missing or invalid case
-  // Specs are case-file errors (exit 2), not failed eval cases (exit 1).
-  loadSpecFile(specPath, path.dirname(specPath));
+  // Validate existence/parse/semantics up front (with sibling custom workflows
+  // available as knownTemplates) so missing or invalid case Specs are case-file
+  // errors (exit 2), not failed eval cases (exit 1).
+  try {
+    loadEvalSpecFile(specPath);
+  } catch (error) {
+    throw new CliError(formatErrorMessage(error), 2);
+  }
   return { ...definition, spec: specPath };
 }
 

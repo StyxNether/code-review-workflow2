@@ -41,7 +41,8 @@ config set 支持：
             --memory-enabled <true|false> / --compaction-threshold <0<f<=1> /
             --command-timeout-ms <n> / --json
 
-rounds 校验：0 ≤ default ≤ limit ≤ 20（违规=配置错误，不静默夹取）。`;
+rounds 校验：0 ≤ default ≤ limit ≤ 20（违规=配置错误，不静默夹取）；
+limit 仅用于配置一致性校验，不限制单次 --max-iter（固定 0–10）或消息提取轮次（夹取 10）。`;
 
 const CONFIG_TEST_FLAGS: readonly FlagSpec[] = [
   { name: 'model-ref', takesValue: true },

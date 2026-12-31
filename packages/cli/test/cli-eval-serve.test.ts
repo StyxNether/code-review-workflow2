@@ -53,14 +53,15 @@ describe('CLI eval command', () => {
         usage: { calls: number };
       }>;
     };
-    expect(report.total).toBe(7);
-    expect(report.passed).toBe(7);
+    expect(report.total).toBe(8);
+    expect(report.passed).toBe(8);
     expect(report.failed).toBe(0);
-    expect(report.totals.calls).toBe(29);
-    expect(report.totals.cachedTokens).toBe(62);
+    expect(report.totals.calls).toBe(30);
+    expect(report.totals.cachedTokens).toBe(66);
     expect(report.cases.map((item) => item.id)).toEqual([
       'chat-session-ask',
       'contract-retry',
+      'custom-workflow-composition',
       'existing-code-fix',
       'human-approval-approve',
       'human-approval-deny',
@@ -77,7 +78,7 @@ describe('CLI eval command', () => {
     });
     expect(markdown.code).toBe(0);
     expect(markdown.stdout).toContain('# crw2 eval 报告');
-    expect(markdown.stdout).toContain('7 / 7 通过');
+    expect(markdown.stdout).toContain('8 / 8 通过');
 
     const single = await invokeCli(['eval', '--json', '--fixture', 'review-fix-loop'], {
       appHome: ws.appHome,
@@ -354,6 +355,49 @@ describe('CLI eval command', () => {
     });
     expect(invalid.code).toBe(2);
     expect(invalid.stderr).toContain('Spec 文件无效');
+
+    const registryCases = path.join(ws.base, 'registry-cases');
+    const registrySpecs = path.join(registryCases, 'specs');
+    fs.mkdirSync(registrySpecs, { recursive: true });
+    fs.writeFileSync(
+      path.join(registrySpecs, 'good.json'),
+      JSON.stringify({
+        specVersion: 1,
+        id: 'registry-good',
+        name: 'registry good',
+        roles: [],
+        state: {
+          result: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+        },
+        nodes: [{ id: 'start', type: 'gate', condition: 'always' }],
+        edges: [],
+        entry: 'start',
+        limits: { maxNodeExecutions: 5, maxSteps: 10 },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(path.join(registrySpecs, 'broken.json'), '{ not valid json', 'utf8');
+    fs.writeFileSync(
+      path.join(registryCases, 'case.json'),
+      JSON.stringify({
+        id: 'registry-error',
+        title: '同目录工作流注册表错误',
+        kind: 'workflow',
+        spec: './specs/good.json',
+        input: {},
+        model: { steps: [{ content: fence({ findings: [], summary: 'x' }) }] },
+        expect: { status: 'completed' },
+      }),
+      'utf8',
+    );
+    const registryError = await invokeCli(['eval', '--json', '--cases-dir', registryCases], {
+      appHome: ws.appHome,
+      homeDir: ws.homeDir,
+      cwd: ws.cwd,
+    });
+    expect(registryError.code).toBe(2);
+    expect(registryError.stderr).toContain('Spec 文件无效');
+    expect(registryError.stderr).toContain('broken.json');
   });
 
   it('exposes cachedUnknownCases and fails exact cachedTokens assertions on partial sums', async () => {

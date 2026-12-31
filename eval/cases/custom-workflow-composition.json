@@ -1,0 +1,38 @@
+{
+  "id": "custom-workflow-composition",
+  "title": "自定义 Spec 引用同目录自定义子工作流（subworkflow 组合）",
+  "kind": "workflow",
+  "spec": "../specs/custom-parent-subworkflow.yaml",
+  "input": { "requirement": "评测组合输入" },
+  "model": {
+    "steps": [
+      {
+        "content": "CUSTOM_CHILD_ECHO",
+        "usage": { "inputTokens": 8, "outputTokens": 4, "cachedTokens": 4 }
+      }
+    ]
+  },
+  "expect": {
+    "status": "completed",
+    "state": { "out": "CUSTOM_CHILD_ECHO" },
+    "contracts": { "stateKeys": ["out"] },
+    "trajectory": {
+      "modelCalls": 1,
+      "allowedTools": [],
+      "forbiddenTools": ["read_file", "write_file", "edit_file"],
+      "toolEventCount": 0,
+      "nodeWorkLogs": { "sub": 1, "work": 1 },
+      "maxAttemptsPerNode": 1,
+      "noDuplicateConsecutiveModelCalls": true,
+      "deniedApprovalDecisions": 0
+    },
+    "usage": {
+      "calls": 1,
+      "inputTokens": 8,
+      "outputTokens": 4,
+      "cachedTokens": 4,
+      "minCacheHitRate": 0.5,
+      "maxCacheHitRate": 0.5
+    }
+  }
+}

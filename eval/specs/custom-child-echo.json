@@ -1,0 +1,30 @@
+{
+  "specVersion": 1,
+  "id": "eval-custom-child",
+  "name": "评测自定义子工作流",
+  "roles": [
+    {
+      "id": "worker",
+      "prompt": "输出常量结果",
+      "tools": [],
+      "permissions": "auto"
+    }
+  ],
+  "state": {
+    "requirement": { "reducer": { "kind": "replace" }, "type": "string", "initial": "" },
+    "out": { "reducer": { "kind": "replace" }, "type": "string", "initial": "" }
+  },
+  "nodes": [
+    {
+      "id": "work",
+      "type": "agent",
+      "role": "worker",
+      "task": "返回评测常量",
+      "inputs": ["requirement"],
+      "outputs": ["out"]
+    }
+  ],
+  "edges": [],
+  "entry": "work",
+  "limits": { "maxNodeExecutions": 5, "maxSteps": 10, "maxToolRounds": 5, "maxTotalTokens": 100000 }
+}
