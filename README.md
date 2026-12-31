@@ -109,7 +109,7 @@ flowchart LR
 - **CLI（`crw2`）**：`serve`、`run`、`chat`、`review`、`runs`、`sessions`、`show`、`continue`、`restart-from-version`（兼容别名 `resume`）、`graph`、`config`、`eval`、`uninstall`、`--version`。
 - **权限与执行**：复用 core 权限模式（`ask`/`auto`/`full`）与 `run_command` 风险审批；节点可按角色/规格裁剪工具集；`--no-exec` 等价于不注册命令工具（续跑不继承）；非交互审批 fail-closed 拒绝并记录原因（无 pending 悬挂、无全局 `--yes`）。
 - **真实 core**：服务端/CLI 默认通过 `createCoreRuntimePort` 接入 vendored 真实 core；适配器使用 H2 canonical 上下文/权限/审批语义桥接 H1 `TaskRuntime`，不打开 H1 SQLite schema；测试与 `eval` 注入 fake `CoreRuntimePort` + `ScriptedChatModel`（不联网）。
-- **配置**：`~/.crw2/models.json`、`settings.json`、`env-vars.json`、`CRW2_*` 环境变量；供应商预设、思考挡位、key 存储、连通自检；Web 设置与 CLI 共用同一套语义/校验；轮次约束：配置 `0 ≤ default ≤ limit ≤ 20`，CLI 0–10，消息提取夹取 10；`crw2 config show [--json]` 查看当前设置快照；旧 `~/.crw` 的 models/settings 幂等导入。
+- **配置**：`~/.crw2/models.json`、`settings.json`、`env-vars.json`、`CRW2_*` 环境变量；供应商预设、思考挡位、key 存储、连通自检；Web 设置与 CLI 共用同一套语义/校验；轮次约束：配置 `0 ≤ default ≤ limit ≤ 20`，CLI 0–10，消息提取夹取 10（`limit` 仅用于配置一致性校验，不限制单次 `--max-iter` 或消息提取轮次）；`crw2 config show [--json]` 查看当前设置快照；旧 `~/.crw` 的 models/settings 幂等导入。
 
 ## 快速开始（从零跑通真实 LLM）
 
@@ -211,7 +211,7 @@ workspace/code_v1/manifest.json
 pnpm crw2 eval
 ```
 
-预期报告出现 `- 结果：7 / 7 通过，0 失败`（`chat-session-ask`、`contract-retry`、`existing-code-fix`、`human-approval-approve`、`human-approval-deny`、`parallel-review`、`review-fix-loop`，全程使用 fake port + 脚本化模型，不联网；其中人工审批用例通过 `approvalDecisions` 驱动交互批准/拒绝，并支持 `spec` 指向自定义 Spec 文件）。
+预期报告出现 `- 结果：8 / 8 通过，0 失败`（`chat-session-ask`、`contract-retry`、`custom-workflow-composition`、`existing-code-fix`、`human-approval-approve`、`human-approval-deny`、`parallel-review`、`review-fix-loop`，全程使用 fake port + 脚本化模型，不联网；其中人工审批用例通过 `approvalDecisions` 驱动交互批准/拒绝；`spec` 指向自定义 Spec 文件时，同目录下的其他自定义工作流会作为 `knownTemplates` 加载，因此可引用自定义子工作流）。
 
 ```bash
 pnpm crw2 graph --spec review-fix-loop
@@ -329,7 +329,7 @@ pnpm crw2 chat "你好" --spec ./my-review.yaml  # 自定义会话流程（须�
 - **并行**：无条件多出边 fan-out、条件路由用 `when`（命名条件或受控表达式 `state.fixRounds < state.maxIterations`）；并行分支若同时写同一 replace 控制键（`blockingCount`/`fixRounds`/`approvalDecision` 等）会在校验期报错，必须改为独立 key 或经 `merge` 汇聚。限额不提供 `maxParallelBranches`，并发开销由预算/步数/节点执行上限约束。
 - **修复契约覆盖范围**：`up-to` 模式只要求覆盖阻断 findings（严重+一般，`--severe-only` 时仅严重）；`exact` 模式覆盖全部 findings；无 inputs 声明的 findings 不会被按 key 名猜测。
 - **编排器**：`orchestrator` 节点角色必须为内置 `orchestrator` 或声明 `orchestration: true` 且工具集为空；`mode: plan` 需要 `orchestration` 白名单；自定义会话 Spec 不自动获得并行审查能力。
-- **eval**：用例可写 `"spec": "../specs/my-workflow.json"`（相对用例文件所在目录）评测自定义 Spec；`approvalDecisions` 可为 `human_approval` 用例提供交互批准/拒绝序列（全程 fake port，不联网）。
+- **eval**：用例可写 `"spec": "../specs/my-workflow.json"`（相对用例文件所在目录）评测自定义 Spec；同一目录下的其他自定义工作流自动作为 `knownTemplates` 加载，因此自定义 Spec 可用 `subworkflow.specRef` / `orchestration` 引用同目录自定义工作流（如 `custom-workflow-composition`）；`approvalDecisions` 可为 `human_approval` 用例提供交互批准/拒绝序列（全程 fake port，不联网）。
 
 ### 作者模式与补丁审批
 
@@ -352,7 +352,7 @@ pnpm crw2 chat "你好" --spec ./my-review.yaml  # 自定义会话流程（须�
 
    终端会打印 `crw2 服务已启动：http://127.0.0.1:<port>/?token=<一次性 token>`。页面用 token 换取 HttpOnly cookie；token 会立即从地址栏移除。
 
-2. **设置页**：确认默认模型（`modelRef`，留空使用环境变量/默认模型）、思考挡位、默认/上限轮次、权限模式、`--no-exec`/并行审查/仅严重等默认值；可点“测试模型连通性”和“导入旧 ~/.crw 配置”。API key 不在此页，按上一节方式配置。
+2. **设置页**：确认默认模型（`modelRef`，留空使用环境变量/默认模型）、思考挡位、默认轮次/配置校验上限 limit（仅参与 `default ≤ limit` 一致性校验，不限制单次 `--max-iter` 或消息提取轮次）、权限模式、`--no-exec`/并行审查/仅严重等默认值；可点“测试模型连通性”和“导入旧 ~/.crw 配置”。API key 不在此页，按上一节方式配置。
 3. **运行记录页**：选择工作流（`review-fix-loop` / `parallel-review` / 自定义模板）并输入需求启动运行（既有代码文件用 CLI `-f`）；点进运行详情：
    - **顶部**：运行标题（状态/可能已中断）、用量/缓存/预算摘要 chip、固定操作栏（`continue` 续跑中断运行、`restart` 从版本新建运行、取消、导出 Markdown/JSON 报告）；
    - **概览与工作流图**：实时节点状态、图例与缩放，点击节点联动到节点面板并按节点过滤工作日志；Mermaid 源码可展开；
@@ -409,14 +409,14 @@ pnpm crw2 serve                             # 本地 Web 服务
 - **轨迹约束**：模型调用次数上下限、必需/允许/禁用工具、工具事件数、节点工作日志数、单次执行最大尝试数、相邻重复请求检测、拒绝审批决策数；
 - **成本与缓存**：模型调用次数、输入/输出/缓存 token、缓存命中率上下限。
 
-报告支持 Markdown（默认）与 JSON（`--json`），也可用 `-o` 写文件。仓库内置 7 个用例：`review-fix-loop`、`existing-code-fix`、`contract-retry`、`parallel-review`（并行 fan-out + 去重 merge + fix）、`human-approval-approve` / `human-approval-deny`（自定义 Spec 文件 + 交互审批批准/拒绝分支）、`chat-session-ask`（orchestrator 路由）。用例字段：`workflow`（内置模板 id）或 `spec`（相对用例文件目录的 JSON/YAML Spec 路径）二选一，可选 `approvalDecisions: [{decision, reason?}]` 为 `human_approval` 节点提供交互决定序列。
+报告支持 Markdown（默认）与 JSON（`--json`），也可用 `-o` 写文件。仓库内置 8 个用例：`review-fix-loop`、`existing-code-fix`、`contract-retry`、`parallel-review`（并行 fan-out + 去重 merge + fix）、`human-approval-approve` / `human-approval-deny`（自定义 Spec 文件 + 交互审批批准/拒绝分支）、`chat-session-ask`（orchestrator 路由）、`custom-workflow-composition`（自定义 Spec 引用同目录自定义子工作流）。用例字段：`workflow`（内置模板 id）或 `spec`（相对用例文件目录的 JSON/YAML Spec 路径）二选一，可选 `approvalDecisions: [{decision, reason?}]` 为 `human_approval` 节点提供交互决定序列；`spec` 模式下同目录其他自定义工作流作为 `knownTemplates` 可用。
 
 ## 配置与数据
 
 - 数据目录：`CRW2_HOME` 或 `~/.crw2/`（`models.json`、`settings.json`、`env-vars.json`、`workspaces.json`、`workflow-author-state.json`、`runs/`、`sessions/`、`memory/`、`workflows/`、`db.sqlite`）
 - 环境变量：`CRW2_HOME`、`CRW2_<PROVIDER>_API_KEY`、`CRW2_MODEL`、`CRW2_BASE_URL`、`CRW2_EXEC_TIMEOUT`、`CRW2_MAX_CONTEXT_TOKENS` 等
 - 运行目录（`runs/<runId>/`）：`run.json`、`state.json`、`spec.json`、`log.jsonl`、`worklogs/<executionKey>/<attemptKey>.jsonl`、`workspace/code_vN/` + `manifest.json`、`.staging/<executionKey>/<attemptKey>/`（尝试期间临时存在）
-- 设置语义：Web 设置页与 CLI 参数共用同一套校验（思考挡位、轮次、权限模式、模型/供应商）。轮次约束：配置 `rounds: {default, limit}` 满足 `0 ≤ default ≤ limit ≤ 20`；CLI `--max-iter` 0–10；消息提取值夹取 10 并标注；违规报错不静默夹取
+- 设置语义：Web 设置页与 CLI 参数共用同一套校验（思考挡位、轮次、权限模式、模型/供应商）。轮次约束：配置 `rounds: {default, limit}` 满足 `0 ≤ default ≤ limit ≤ 20`；CLI `--max-iter` 0–10；消息提取值夹取 10 并标注；违规报错不静默夹取。`limit` 是配置一致性上限（仅约束 `default ≤ limit`），不限制单次 `--max-iter` 或消息提取轮次
 - `thinking`/`modelRef`/`disableExec`/`memory.enabled` 已接入运行路径；`permissionMode`（角色未显式声明权限时的回退）、`compaction.threshold`（节点未设置阈值时的回退）、`command.timeoutMs`（`run_command` 未传超时时的回退）也作为默认值接入运行路径；Spec/节点/CLI 显式值优先
 - 旧版导入：仅 `~/.crw` 的 models/settings 配置经 `pnpm crw2 config import` 幂等导入（冲突保留目标值并列出、不复制旧目录）；旧 `runs/`/`sessions/` schema 不兼容，不导入（Won't）
 - API key 只存在于用户侧配置/环境变量与进程内存；仓库内不得出现真实密钥，日志/错误文本掩码 `sk-*`
@@ -438,8 +438,11 @@ pnpm crw2 serve                             # 本地 Web 服务
 ## 限制
 
 - 命令执行非沙箱（复用 core 边界）；敏感代码请用 `--no-exec` 或 `ask` 权限模式
-- 不支持多用户/远程部署/拖拽式工作流编辑器（v1）/PDF/图片/向量记忆
-- 不导入旧版 runs/sessions（schema 不兼容）；仅 models/settings 配置幂等导入
+- 不支持多用户/远程部署/沙箱/Docker/PDF/图片理解/向量/语义记忆
+- 明确 Won't（v0.1 不做）：拖拽式工作流编辑器（仅 Spec 查看/校验/补丁审批）、跨项目共享角色记忆（project scope 按项目隔离）、PTY 持久 shell/后台进程、旧版 runs/sessions 迁移（schema 不兼容；仅 models/settings 配置幂等导入）、Web 设置中的供应商/API key 管理（key 仅经环境变量/`models.json`/旧配置导入；Web 不提供记忆物理删除）、抽取 NodeType/Tool 注册表（固定 7 类节点 + Spec 扩展角色/工作流/契约）、mermaid 实时图形渲染（源码展示 + 一键复制）
+- 事件/时间线/长工作日志列表不提供 DOM 虚拟化（API 支持分页/游标；当前本地单用户与演示规模下直接渲染；关键 Web 交互由 Playwright e2e 覆盖，单测为纯函数/SSR，不引入 jsdom/Testing Library）
+- `workflow-author-state.json` 首次缺失时按当前文件哈希初始化，不追溯此前文件变更；如需严格追溯需增加扫描状态表（v0.1 Won't）
+- 会话轮次血缘使用 `previous_run_id`（不进入 `parent_run_id` run 树）；`parent_run_id` 仅表示真实子 run（子工作流/计划/重启）
 - CLI `continue` 遇待定审批保持 `interrupted`（不消费审批；需在 Web/交互模式处理审批）；非交互审批 fail-closed 拒绝
 - `pnpm crw2 review` 整项目模式受版本种子限额约束（20 文件 / 单文件 256 KiB / 总量 1 MiB）；`--per-file` 逐文件隔离审查不受批量文件数/总量上限约束（仍受单文件 256 KiB 与最多 2000 个文件/任务限制）
 - Web `continue`/`restart` HTTP 请求同步等待运行终态；`/api/reviews` limit 上限 200（默认 50，支持 offset 分页）；SSE `message.delta/completed` 未由工作流层发出
