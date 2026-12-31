@@ -923,6 +923,16 @@ export function createRealCoreRuntimePort(options: CoreOptions): CoreRuntimePort
               const tool = toolNames.get(callId) ?? 'tool';
               const preview = typeof payload.preview === 'string' ? payload.preview.slice(0, 600) : '';
               const error = typeof payload.error === 'string' ? payload.error.slice(0, 600) : undefined;
+              const status =
+                typeof payload.status === 'string'
+                  ? payload.status
+                  : payload.ok === true
+                    ? 'ok'
+                    : error !== undefined && /取消/.test(error)
+                      ? 'cancelled'
+                      : error !== undefined && /拒绝|审批/.test(error)
+                        ? 'denied'
+                        : 'error';
               sink({
                 type,
                 toolCallId: callId,
@@ -930,6 +940,7 @@ export function createRealCoreRuntimePort(options: CoreOptions): CoreRuntimePort
                   toolCallId: callId,
                   tool,
                   ok: payload.ok === true,
+                  status,
                   durationMs:
                     typeof payload.durationMs === 'number' && Number.isFinite(payload.durationMs)
                       ? Math.max(0, payload.durationMs)

@@ -316,6 +316,12 @@ export function createSseResponse(options: SseStreamOptions): { response: Respon
         // A failing unsubscribe must not prevent draining the queued replay.
       }
       unsubscribe = () => undefined;
+      try {
+        unsubscribeEphemeral();
+      } catch {
+        // A failing ephemeral unsubscribe must not prevent draining the replay.
+      }
+      unsubscribeEphemeral = () => undefined;
       pump();
     } else if (!closed) {
       heartbeat = setInterval(() => {

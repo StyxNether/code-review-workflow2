@@ -3,9 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  CrashSignalError,
   ScriptedChatModel,
   WorkLogRecordSchema,
   closeAllSqliteOwners,
+  continueWorkflow,
   createEphemeralEventEnvelope,
   createFakeCoreRuntime,
   createWorkLogModelOutput,
@@ -139,6 +141,7 @@ describe('live streaming events and fixed-format WorkLog', () => {
       callId: 'c1',
       tool: 'write_file',
       ok: true,
+      status: 'ok',
     });
 
     // Live-only events are absent from the durable event log / log.jsonl.
@@ -237,6 +240,118 @@ describe('live streaming events and fixed-format WorkLog', () => {
     expect(long?.text).toHaveLength(4000);
     expect(long?.textTruncated).toBe(true);
     expect(long?.reasoning).not.toContain('secret-value');
+    // Passing an already-truncated modelOutput through createWorkLogRecord
+    // must preserve truncation flags instead of dropping them on re-sanitize.
+    const described = createWorkLogRecord({
+      runId: 'r-20260101-a002',
+      nodeId: 'encode',
+      nodeType: 'agent',
+      contextKey: 'r-20260101-a002:encode',
+      executionKey: 'encode@1',
+      attemptKey: 'encode@1@1',
+      attempt: 1,
+      specHash: 'abc',
+      rolePromptHash: 'def',
+      rolePrefixFingerprint: 'ghi',
+      outcome: 'completed',
+      ...(long !== undefined ? { modelOutput: long } : {}),
+    });
+    expect(described.modelOutput?.text).toHaveLength(4000);
+    expect(described.modelOutput?.textTruncated).toBe(true);
+    const longReasoning = createWorkLogModelOutput({
+      text: 'ok',
+      reasoning: 'y'.repeat(5000),
+    });
+    const describedReasoning = createWorkLogRecord({
+      runId: 'r-20260101-a002',
+      nodeId: 'encode',
+      nodeType: 'agent',
+      contextKey: 'r-20260101-a002:encode',
+      executionKey: 'encode@1',
+      attemptKey: 'encode@1@1',
+      attempt: 1,
+      specHash: 'abc',
+      rolePromptHash: 'def',
+      rolePrefixFingerprint: 'ghi',
+      outcome: 'completed',
+      ...(longReasoning !== undefined ? { modelOutput: longReasoning } : {}),
+    });
+    expect(describedReasoning.modelOutput?.reasoning).toHaveLength(4000);
+    expect(describedReasoning.modelOutput?.reasoningTruncated).toBe(true);
+  });
+
+  it('retains WorkLog modelOutput from cached LLM replay without re-calling the model or streaming deltas', async () => {
+    const dir = tempDir();
+    const runId = 'r-20260101-a005';
+    const model = new ScriptedChatModel(
+      [
+        {
+          reasoning: '第一轮思考。',
+          toolCalls: [
+            {
+              id: 'w1',
+              name: 'write_file',
+              arguments: { path: 'src/a.ts', content: 'export const a = 1;\n' },
+            },
+          ],
+        },
+        {
+          reasoning: '缓存重放的思考。',
+          content: fence({ files: [{ path: 'src/a.ts' }], summary: '实现完成' }),
+        },
+      ],
+      { streamChunkSize: 6 },
+    );
+    const core = createFakeCoreRuntime({ llm: model, appHome: dir });
+    const owner = getSqliteOwner(path.join(dir, 'db.sqlite'));
+    migrateSqliteSchema(owner);
+    const runsRoot = path.join(dir, 'runs');
+    let llmSteps = 0;
+    let crashed = false;
+    try {
+      await expect(
+        runWorkflow({
+          spec: oneAgentSpec({ contract: 'code_result' }),
+          owner,
+          core,
+          runsRoot,
+          runId,
+          testHooks: {
+            afterStep: (kind) => {
+              if (kind !== 'llm') return;
+              llmSteps += 1;
+              if (llmSteps === 2 && !crashed) {
+                crashed = true;
+                throw new CrashSignalError('simulated crash after final llm step');
+              }
+            },
+          },
+        }),
+      ).rejects.toBeInstanceOf(CrashSignalError);
+      expect(model.callCount).toBe(2);
+      const replayEvents: EphemeralRunEvent[] = [];
+      const unsubscribe = subscribeEphemeralRunEvents((event) => {
+        if (event.runId === runId) replayEvents.push(event);
+      });
+      try {
+        const continued = await continueWorkflow({ owner, core, runsRoot, runId });
+        expect(continued.status).toBe('completed');
+        expect(model.callCount).toBe(2);
+        // Cached replay must not re-emit incremental model deltas.
+        expect(
+          replayEvents.some(
+            (event) => event.type === 'message.delta' || event.type === 'reasoning.delta',
+          ),
+        ).toBe(false);
+        const log = continued.workLogs.find((entry) => entry.nodeId === 'encode');
+        expect(log?.modelOutput?.text).toContain('实现完成');
+        expect(log?.modelOutput?.reasoning).toBe('缓存重放的思考。');
+      } finally {
+        unsubscribe();
+      }
+    } finally {
+      await core.close();
+    }
   });
 
   it('validates the ephemeral event envelope (no seq/id) and rejects malformed frames', () => {

@@ -1853,6 +1853,15 @@ function createJournaledChatModel(
   const trackResponseToolCalls = (response: ChatModelResponse): void => {
     for (const call of response.toolCalls ?? []) activeToolCallIds.add(call.id);
   };
+  const captureModelOutput = (response: ChatModelResponse): void => {
+    // The latest model response owns the WorkLog output excerpt; an empty
+    // final content clears any earlier tool-call-round text.
+    ctx.lastModelText = response.content.length > 0 ? response.content : undefined;
+    ctx.lastModelReasoning =
+      response.reasoning !== undefined && response.reasoning.length > 0
+        ? response.reasoning
+        : undefined;
+  };
 
   interface PreparedCall {
     readonly row: { readonly idempotencyKey: string };
@@ -1958,6 +1967,7 @@ function createJournaledChatModel(
       trackResponseToolCalls(cached);
       const cachedPrefix = extractCapturedPrefix(row.intent) ?? effectivePrefix;
       recordUsage(cached, cachedPrefix);
+      captureModelOutput(cached);
       callIndex += 1;
       return { kind: 'cached', response: cached };
     }
@@ -2014,10 +2024,7 @@ function createJournaledChatModel(
     const normalizedUsage = normalizedResponse.usage;
     const actual = (normalizedUsage?.inputTokens ?? 0) + (normalizedUsage?.outputTokens ?? 0);
     trackResponseToolCalls(normalizedResponse);
-    if (normalizedResponse.content.length > 0) ctx.lastModelText = normalizedResponse.content;
-    if (normalizedResponse.reasoning !== undefined && normalizedResponse.reasoning.length > 0) {
-      ctx.lastModelReasoning = normalizedResponse.reasoning;
-    }
+    captureModelOutput(normalizedResponse);
     let budgetError: BudgetExhaustedError | undefined;
     const assistantMessage: ChatMessage = {
       role: 'assistant',
@@ -2640,11 +2647,18 @@ async function executeAgentNode(
                 : '';
           const error =
             typeof payload.error === 'string' ? payload.error.slice(0, 600) : undefined;
+          const status =
+            typeof payload.status === 'string'
+              ? payload.status
+              : payload.ok === true
+                ? 'ok'
+                : 'error';
           host.emitEphemeralEvent('tool.completed', {
             ...common,
             callId,
             tool,
             ok: payload.ok === true || payload.status === 'ok',
+            status,
             durationMs:
               typeof payload.durationMs === 'number' && Number.isFinite(payload.durationMs)
                 ? Math.max(0, payload.durationMs)

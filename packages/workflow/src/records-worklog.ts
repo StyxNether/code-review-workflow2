@@ -77,23 +77,36 @@ export const WorkLogModelOutputSchema = z.strictObject({
 });
 export type WorkLogModelOutput = z.infer<typeof WorkLogModelOutputSchema>;
 
+function normalizeWorkLogModelOutput(input: WorkLogModelOutput): WorkLogModelOutput {
+  const text = sanitizeLogText(input.text);
+  const result: Record<string, unknown> = {
+    text: text.slice(0, WORK_LOG_MODEL_OUTPUT_MAX_CHARS),
+  };
+  if (input.textTruncated === true || text.length > WORK_LOG_MODEL_OUTPUT_MAX_CHARS) {
+    result.textTruncated = true;
+  }
+  if (input.reasoning !== undefined) {
+    const reasoning = sanitizeLogText(input.reasoning);
+    result.reasoning = reasoning.slice(0, WORK_LOG_MODEL_OUTPUT_MAX_CHARS);
+    if (input.reasoningTruncated === true || reasoning.length > WORK_LOG_MODEL_OUTPUT_MAX_CHARS) {
+      result.reasoningTruncated = true;
+    }
+  }
+  return WorkLogModelOutputSchema.parse(result) as WorkLogModelOutput;
+}
+
 /** Sanitizes and truncates model output/reasoning for inclusion in a WorkLog. */
 export function createWorkLogModelOutput(input: {
   readonly text?: string;
   readonly reasoning?: string;
 }): WorkLogModelOutput | undefined {
   if (input.text === undefined && input.reasoning === undefined) return undefined;
-  const text = sanitizeLogText(input.text ?? '');
-  const result: Record<string, unknown> = {
-    text: text.slice(0, WORK_LOG_MODEL_OUTPUT_MAX_CHARS),
-  };
-  if (text.length > WORK_LOG_MODEL_OUTPUT_MAX_CHARS) result.textTruncated = true;
-  if (input.reasoning !== undefined && input.reasoning.length > 0) {
-    const reasoning = sanitizeLogText(input.reasoning);
-    result.reasoning = reasoning.slice(0, WORK_LOG_MODEL_OUTPUT_MAX_CHARS);
-    if (reasoning.length > WORK_LOG_MODEL_OUTPUT_MAX_CHARS) result.reasoningTruncated = true;
-  }
-  return WorkLogModelOutputSchema.parse(result) as WorkLogModelOutput;
+  return normalizeWorkLogModelOutput({
+    text: input.text ?? '',
+    ...(input.reasoning !== undefined && input.reasoning.length > 0
+      ? { reasoning: input.reasoning }
+      : {}),
+  });
 }
 
 const WORKLOG_CONTEXT_KEY_PATTERN = /^(?:r-\d{8}-[a-f0-9]{4}|s-\d{8}-[a-f0-9]{4}):[A-Za-z][A-Za-z0-9_-]*$/;
@@ -306,13 +319,7 @@ export function createWorkLogRecord(input: CreateWorkLogRecordInput): WorkLogRec
     }
   }
   if (input.modelOutput !== undefined) {
-    const sanitized = createWorkLogModelOutput({
-      text: input.modelOutput.text,
-      ...(input.modelOutput.reasoning !== undefined
-        ? { reasoning: input.modelOutput.reasoning }
-        : {}),
-    });
-    if (sanitized !== undefined) record.modelOutput = sanitized;
+    record.modelOutput = normalizeWorkLogModelOutput(input.modelOutput);
   }
   return WorkLogRecordSchema.parse(record) as WorkLogRecord;
 }

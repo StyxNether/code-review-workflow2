@@ -440,6 +440,9 @@ function createFakeTaskRuntime(
             throw new ScriptedModelError('stream_incomplete', '模型流未返回最终响应', false);
           }
         } catch (error) {
+          // Simulated hard crashes (test hooks) must propagate instead of
+          // being converted into a model error result.
+          if (error instanceof Error && error.name === 'CrashSignalError') throw error;
           if (input.signal.aborted) {
             return {
               text: finalText,
