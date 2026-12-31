@@ -2,21 +2,17 @@
 
 [![CI](https://github.com/StyxNether/code-review-workflow2/actions/workflows/ci.yml/badge.svg)](https://github.com/StyxNether/code-review-workflow2/actions/workflows/ci.yml)
 
-> 《软件工程与项目实践》第 2 次作业（Simple Workflow MVP）的 **TypeScript + Web 重做版**。
-> 仓库：<https://github.com/StyxNether/code-review-workflow2> · 版本：`0.1.0` · 许可：[MIT](LICENSE)
+本地单用户、以浏览器为主 + 薄 CLI 为辅的**多 Agent 代码审查工作流平台**：输入需求或既有代码，由编码、审查、修复等角色协作完成“写代码 → 查问题 → 修问题”的闭环；流程由**声明式工作流规格（Spec）**编译为 LangGraph `StateGraph`，支持分支、循环、并行、人工审批、子工作流、续跑与可视化运行。TypeScript + Web 实现。
 
-**code-review-workflow2（H2）** 是一个本地单用户、以浏览器为主 + 薄 CLI 为辅的**多 Agent 代码审查工作流平台**：输入需求或既有代码，由编码、审查、修复等角色协作完成“写代码 → 查问题 → 修问题”的闭环；流程由**声明式工作流规格（Spec）**编译为 LangGraph `StateGraph`，支持分支、循环、并行、人工审批、子工作流、续跑与可视化运行。
+- 演示视频：[demo.mp4](demo.mp4)（约 44 秒，1440×900，H.264；真实模型 DeepSeek `deepseek-flash`，思考挡位 high；展示 Web 端启动编码→审查运行、工作流图、时间线、节点日志、版本文件与 Spec 查看）
+- 设计文档：[docs/Design.md](docs/Design.md)
+- 仓库：<https://github.com/StyxNether/code-review-workflow2> · 版本：`0.1.0` · 许可：[MIT](LICENSE)
 
-核心 Agent 运行时、工具、LLM、配置与权限基础通过 `CoreRuntimePort v1` 复用项目 1 的 **code-review-agent2（H1）**，以源码 vendoring 方式收录在 `vendor/agent-core` 与 `vendor/agent-protocol`（来源与逐文件哈希见 `vendor/VENDOR.json`）。
-
-> **名词与文档约定**
-> - **H1** = 项目 1 `code-review-agent2`（提供 `@cra2/core` / `@cra2/protocol`，本仓库只读 vendoring）；**H2** = 本项目 `code-review-workflow2`（`crw2`）。
-> - 设计文档见 [docs/Design.md](docs/Design.md)；`AGENTS.md` 与 `docs/PROGRESS.md` 为本地开发辅助文档，不随仓库分发。
-> - **当前状态**：M0–M6 全部完成（v0.1.0），vendor 已同步 H1 最终版（commit `58a324a`，148 个文件、`patches: []`）；真实 core 适配器、Hono 服务端/SSE、React 19 + Vite Web UI、`crw2` CLI、`eval/cases` 与 `uninstall` 均已就绪。
+核心 Agent 运行时、工具、LLM、配置与权限基础通过 `CoreRuntimePort v1` 复用项目 1 **code-review-agent2** 的能力，以源码 vendoring 方式收录在 `vendor/agent-core` 与 `vendor/agent-protocol`（来源与逐文件 sha256 见 `vendor/VENDOR.json`，由 `pnpm verify:vendor` 校验；同步自 `code-review-agent2` 最终提交 `58a324a`，148 个文件、`patches: []`）。
 
 ## 目录
 
-- [5 分钟看懂本项目](#5-分钟看懂本项目)
+- [项目概览](#项目概览)
 - [核心概念](#核心概念)
 - [功能特性](#功能特性)
 - [快速开始（从零跑通真实 LLM）](#快速开始从零跑通真实-llm)
@@ -31,23 +27,22 @@
 - [开发](#开发)
 - [路线图](#路线图)
 
-## 5 分钟看懂本项目
+## 项目概览
 
 **它解决什么**：把“编码 → 审查 → 修复 → 复审”做成一条可声明、可验证、可恢复、可审计的多 Agent 流程，并用 Web 可视化每一步。
 
-**与作业要求的对应**：
+**能力一览**：
 
-| 作业要求 | 本项目实现 |
+| 能力 | 实现 |
 |---|---|
-| 至少 2 个 Agent 协作完成完整流程 | 内置 `encoder` / `reviewer` / `fixer` / `orchestrator` 角色；`review-fix-loop` 为 3 Agent 闭环（另有 `ingest`、`gate` 节点），`parallel-review` 双视角并行审查，`chat-session` 由无工具 `orchestrator` 路由子工作流 |
-| Agent 间消息传递或状态共享 | 共享 `WorkflowState`（按 key 声明 reducer）+ 严格契约 JSON（`review_result` / `fix_result` / `code_result`）+ 不可变版本目录 `code_vN` + 角色记忆 + 工作日志 |
-| 最少必须实现基本流程控制（顺序执行） | LangGraph `StateGraph` 顺序/条件分支/循环（有上限）/并行汇合/人工审批/子工作流/取消/续跑 |
-| MVP 可运行 | 一条 `pnpm crw2 run "..."` 即可用真实 LLM 完成编码→审查→修复；`pnpm crw2 eval` 提供不联网的确定性端到端评测 |
-| 条件分支、循环、并行（推荐） | 全部实现（`parallel-review` 并行双审 + 确定性 `merge` 去重） |
-| 可视化编排界面（可选） | 运行可视化：实时工作流图、时间线、节点详情、findings/fixes、版本 diff、报告导出、审批弹窗、Spec/mermaid 查看与补丁审批（不做拖拽式编辑器） |
-| 执行日志与状态追踪（推荐） | `run.json` / `log.jsonl` / `state.json` / `spec.json` / `worklogs/` + SQLite 索引 + Web 时间线与节点面板 |
-| 错误处理与恢复机制（推荐） | 错误分类、契约失败重试一次、write-ahead + 步骤日志幂等、审批恰好一次、原子版本提交、`continue` / `restart-from-version` |
-| 从项目 1 复用 | `vendor/agent-core` + `vendor/agent-protocol`（逐文件 sha256 清单与 `verify:vendor` 校验），经 `CoreRuntimePort v1` 接入 H1 `TaskRuntime` |
+| 多 Agent 协作 | 内置 `encoder` / `reviewer` / `fixer` / `orchestrator` 角色；`review-fix-loop` 为 3 Agent 闭环（另有 `ingest`、`gate` 节点），`parallel-review` 双视角并行审查，`chat-session` 由无工具 `orchestrator` 路由子工作流 |
+| Agent 间状态与数据传递 | 共享 `WorkflowState`（按 key 声明 reducer）+ 严格契约 JSON（`review_result` / `fix_result` / `code_result`）+ 不可变版本目录 `code_vN` + 角色记忆 + 工作日志 |
+| 流程控制 | LangGraph `StateGraph` 顺序/条件分支/循环（有上限）/并行汇合/人工审批/子工作流/取消/续跑 |
+| 可扩展性 | 声明式 JSON/YAML Spec 定义角色、节点、边、契约与限额；支持自定义工作流、子工作流、自定义契约、编排器白名单与 Spec 补丁审批 |
+| 可视化与可观测 | 运行可视化：实时工作流图、时间线、节点详情、findings/fixes、版本 diff、报告导出、审批弹窗、Spec/mermaid 查看与补丁审批（不做拖拽式编辑器） |
+| 执行日志与状态追踪 | `run.json` / `log.jsonl` / `state.json` / `spec.json` / `worklogs/` + SQLite 索引 + Web 时间线与节点面板 |
+| 错误处理与恢复 | 错误分类、契约失败重试一次、write-ahead + 步骤日志幂等、审批恰好一次、原子版本提交、`continue` / `restart-from-version` |
+| 复用项目 1 | `vendor/agent-core` + `vendor/agent-protocol`（逐文件 sha256 清单与 `verify:vendor` 校验），经 `CoreRuntimePort v1` 接入 `TaskRuntime` |
 
 **数据流一图看懂**：
 
@@ -64,7 +59,7 @@ flowchart LR
     N --> M["角色记忆<br/>按 role 隔离"]
     N --> X["节点上下文<br/>按 node 隔离"]
   end
-  subgraph 复用层["vendor（H1 core，只读）"]
+  subgraph 复用层["vendor（项目 1 core，只读）"]
     P["CoreRuntimePort v1"] --> T["TaskRuntime<br/>LLM + 工具 + 权限"]
   end
   subgraph 产物与界面
@@ -108,7 +103,7 @@ flowchart LR
 - **Web**：运行/会话列表、实时工作流图（节点选中联动节点工作日志、缩放与状态图例）与时间线、节点详情（输入/输出/工具/日志/用量/缓存/纪元）、计划/决策/拒绝、findings/fixes（按严重度筛选、finding 一键定位到对应代码版本文件与 diff）、版本 diff、角色记忆（correct/整理/回滚）、设置（含主题选择与未保存提示）、审批（含删除；模态焦点陷阱/Esc/焦点回归/`aria-modal`）、Spec/修订历史/补丁 diff 审批与 mermaid 复制、`continue`/`restart`；设计 tokens 支持跟随系统/浅色/深色主题切换，路由级懒加载拆分构建 chunk，提供 1100/900/720 响应式断点、`prefers-reduced-motion` 与 `aria-live`/`role=status` 状态反馈。
 - **CLI（`crw2`）**：`serve`、`run`、`chat`、`review`、`runs`、`sessions`、`show`、`continue`、`restart-from-version`（兼容别名 `resume`）、`graph`、`config`、`eval`、`uninstall`、`--version`。
 - **权限与执行**：复用 core 权限模式（`ask`/`auto`/`full`）与 `run_command` 风险审批；节点可按角色/规格裁剪工具集；`--no-exec` 等价于不注册命令工具（续跑不继承）；非交互审批 fail-closed 拒绝并记录原因（无 pending 悬挂、无全局 `--yes`）。
-- **真实 core**：服务端/CLI 默认通过 `createCoreRuntimePort` 接入 vendored 真实 core；适配器使用 H2 canonical 上下文/权限/审批语义桥接 H1 `TaskRuntime`，不打开 H1 SQLite schema；测试与 `eval` 注入 fake `CoreRuntimePort` + `ScriptedChatModel`（不联网）。
+- **真实 core**：服务端/CLI 默认通过 `createCoreRuntimePort` 接入 vendored 真实 core；适配器使用本仓库 canonical 上下文/权限/审批语义桥接 `TaskRuntime`，不打开 core 的 SQLite schema；测试与 `eval` 注入 fake `CoreRuntimePort` + `ScriptedChatModel`（不联网）。
 - **配置**：`~/.crw2/models.json`、`settings.json`、`env-vars.json`、`CRW2_*` 环境变量；供应商预设、思考挡位、key 存储、连通自检；Web 设置与 CLI 共用同一套语义/校验；轮次约束：配置 `0 ≤ default ≤ limit ≤ 20`，CLI 0–10，消息提取夹取 10（`limit` 仅用于配置一致性校验，不限制单次 `--max-iter` 或消息提取轮次）；`crw2 config show [--json]` 查看当前设置快照；旧 `~/.crw` 的 models/settings 幂等导入。
 
 ## 快速开始（从零跑通真实 LLM）
@@ -338,9 +333,15 @@ pnpm crw2 chat "你好" --spec ./my-review.yaml  # 自定义会话流程（须�
 
 ## Web 使用
 
-![Web 运行详情页（工作流图、节点面板、findings/fixes、版本 diff）](docs/images/run-detail.png)
+![Web 运行详情页（实时工作流图、用量缓存与预算）](docs/images/run-detail.png)
 
-▶ [Web 演示录屏（约 14 秒，WebM；fake 模型注入：运行 `review-fix-loop` → 时间线/节点/版本 diff → 工作流页校验自定义 Spec）](docs/demo/demo.webm)
+![Findings / Fixes 与版本 Diff](docs/images/run-findings.png)
+
+![版本目录与 Diff](docs/images/run-versions.png)
+
+▶ 演示视频：[demo.mp4](demo.mp4)（约 44 秒，1440×900；真实模型 `deepseek-flash`，思考挡位 high）
+
+> 演示使用与内置 `review-fix-loop` 同结构的自定义高预算 Spec（`limits.maxToolRounds=60`）完成真实模型运行（见视频中的 Web 工作流页）；运行段约 4× 加速并已在画面标注，其余操作实时。
 
 1. 启动服务并自动打开浏览器：
 
@@ -429,6 +430,7 @@ pnpm crw2 serve                             # 本地 Web 服务
 - **`crw2` 命令找不到**：未全局链接时请用 `pnpm crw2 ...`；或执行 `pnpm --filter @crw2/cli link --global`。
 - **端口被占用 / 浏览器没弹窗**：`pnpm crw2 serve --port <n>` 指定端口；`--no-open` 不自动打开，手动访问终端打印的带 token URL。
 - **Web 里没有 API key 输入框**：按设计 key 只在环境变量/`models.json`；Web 设置页可改默认模型与运行参数并测试连通性。旧配置可点“导入旧 ~/.crw 配置”。
+- **`pnpm crw2 run` 报 `budget_exhausted`（工具轮次预算耗尽）**：内置模板 `limits.maxToolRounds` 默认 20，复杂需求或真实模型多次工具探索可能达限；可复制内置 Spec 调高 `limits.maxToolRounds`/`maxTotalTokens` 放入 `~/.crw2/workflows/<id>.json` 后用 `--workflow <id>` 运行（演示视频即使用同结构高预算自定义 Spec，可在 Web 工作流页查看其 Spec 与 mermaid）。
 - **`pnpm crw2 run` 为什么有时出现 `node.retried` / 审批拒绝？** 契约校验严格，模型首次输出不合契约会附错误清单重试一次（失败尝试标 `abandoned`）；`ask` 权限下高风险命令在非交互 CLI 会被 fail-closed 拒绝并记录原因——需要自动执行可用 `--permission-mode auto/full`，不需要命令执行用 `--no-exec`（ reviewer 等角色工具集也可由 Spec 裁剪）。
 - **`review` 整项目为何提示文件过多**：整项目模式受版本种子限额（20 文件 / 单文件 256 KiB / 总量 1 MiB）；可用 `--per-file` 逐文件隔离审查（不限制文件数/总量，仍限单文件 256 KiB 与最多 2000 个文件/任务）。
 - **`continue` 后为什么仍是 `interrupted`**：存在待定审批时 `continue` 不消费审批，保持 `interrupted`；请在 Web 或交互模式处理审批。非交互 CLI 审批一律 fail-closed 拒绝。
@@ -451,7 +453,7 @@ pnpm crw2 serve                             # 本地 Web 服务
 
 ## 开发
 
-当前状态：**M0–M6 全部完成**（v0.1.0；vendor 同步 `code-review-agent2` 最终版 `58a324a`，148 文件；真实 core 适配器 + CLI + eval + uninstall + 文档/评测收尾）。
+当前版本 `0.1.0`；vendor 同步 `code-review-agent2` 最终提交 `58a324a`（148 文件、`patches: []`）。
 
 ```bash
 pnpm install --frozen-lockfile
@@ -460,12 +462,11 @@ pnpm -r lint
 pnpm -r test
 pnpm -r build
 pnpm verify:vendor        # 校验 vendor/agent-core 与 VENDOR.json 一致
-pnpm crw2 eval            # 运行确定性评测用例
-node scripts/sync-agent-core.mjs --from ../code-review-agent2 --ref <commit>  # H1 里程碑后同步 vendor
-pnpm --filter @crw2/server record:demo  # 重新录制 docs/demo/demo.webm（需先 pnpm build 并安装 Playwright chromium/ffmpeg）
+pnpm crw2 eval            # 运行确定性评测用例（8 个，不联网）
+node scripts/sync-agent-core.mjs --from ../code-review-agent2 --ref <commit>  # 从项目 1 同步 vendor
 ```
 
-测试内禁止真实网络（LLM 一律 mock/fake port）。`AGENTS.md` 与 `docs/PROGRESS.md` 为本地开发辅助文档，不随仓库分发。
+测试内禁止真实网络（LLM 一律 mock/fake port）。各包测试（Vitest）覆盖 workflow / server / web / cli；`packages/server/test/m5-e2e.test.ts` 使用 Playwright 覆盖 Web 关键路径。
 
 ## 路线图
 

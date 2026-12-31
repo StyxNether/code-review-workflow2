@@ -1,6 +1,6 @@
 # Design.md — code-review-workflow2（`crw2`）
 
-> 本文描述**已实现**的架构与契约（M0–M6 全部交付）。交付文档为 `README.md` 与本文；`AGENTS.md` 与 `docs/PROGRESS.md` 为本地开发辅助文档（不随仓库分发）。
+> 本文描述**已实现**的架构与契约（v0.1.0）。用户使用说明见 [README.md](../README.md)。
 >
 > 名词约定：**H1** = 项目 1 `code-review-agent2`（提供 `@cra2/core` / `@cra2/protocol`，本仓库只读 vendoring）；**H2** = 本项目 `code-review-workflow2`（`crw2`）。
 
@@ -46,7 +46,7 @@
 - **Web 可视化运行**：工作流图实时状态、时间线、节点详情、findings/fixes/版本产物、会话与续跑、审批、记忆查看、规格/计划/补丁查看与审批；
 - **节点创建工具链**：内置 7 类节点（固定枚举）；通过 Spec 补丁（可校验/可回放/可回退）增删节点/角色与流程；新增节点类型需改核心源码并定义其严格 Zod 配置 schema；Spec 可扩展角色、自定义工作流与契约；Agent/编排器只能提出计划或 Spec 补丁，不能绕过校验执行任意代码。
 
-本仓库同时是课程作业 2 的重做提交物；不引入多用户/远程部署/沙箱。
+不引入多用户/远程部署/沙箱。
 
 ## 2. 范围
 
@@ -94,7 +94,7 @@
 
 | 能力 | 旧版行为 | H2 处置 |
 |------|----------|---------|
-| `crw2 uninstall` | 分级确认清理程序/垫片 → PATH 条目 → 登记的环境变量 → 用户数据；数据目录删除有文件系统根/Git 仓库/用户主目录/上级目录护栏 | **新增（M6）**：`crw2 uninstall`；保留分级确认顺序；数据目录护栏并额外保证**永不触碰任何工作区目录**；确认前零删除；退出码 0 清理完成或用户取消、2 存在未完成清理失败项 |
+| `crw2 uninstall` | 分级确认清理程序/垫片 → PATH 条目 → 登记的环境变量 → 用户数据；数据目录删除有文件系统根/Git 仓库/用户主目录/上级目录护栏 | **新增**：`crw2 uninstall`；保留分级确认顺序；数据目录护栏并额外保证**永不触碰任何工作区目录**；确认前零删除；退出码 0 清理完成或用户取消、2 存在未完成清理失败项 |
 | `--out <dir>` | 复制最终版本整目录为 `<out>/code_final/`（含 `manifest.json`）+ `report.md`；重名成对加序号 | **保留**：成对导出 `code_final` + `report`，重名同序号成对递增（`code_final_2/` + `report_2.md`、`_3`…）；导出/复制失败仅 stderr 警示，不改变 run 结论与退出码 |
 | `--no-stream` | 关闭流式渲染，阶段整体输出 | **保留**：关闭 CLI 增量渲染（每阶段整体输出）；事件记录与日志不省略 |
 | 续跑（旧 `resume`） | 从父运行最新版本新建 run，继承轮次设置；`--severe-only` 与父取或；`--parallel-review` 继承；`--no-exec` 不继承 | **变更**：拆为 `continue`（中断的同一 run/上下文续跑）与 `restart-from-version`（旧语义的新 run、fresh context、`parent_run_id`；CLI 兼容别名 `resume`）；继承规则保留（`severe-only` 取或、rounds、parallel-review 继承；`--no-exec` 不继承）；续跑前校验产物哈希、独占锁、幂等无重复副作用 |
@@ -206,7 +206,7 @@ sequenceDiagram
 | Session | 多轮对话/工作流会话；由 `orchestrator` 角色路由；每轮产出一条完整 Run 记录；跨轮代码版本连续；角色记忆与节点上下文跨轮保留（按 scope/contextKey 绑定） |
 | Version dir | `code_vN/` 不可变整版本快照 + `manifest.json`（文件路径/大小/行数/sha256）；节点尝试只写 staging，引擎校验并在提交时原子分配版本号、复制未改文件 |
 
-### 4.1 角色与节点的关系（用户确认的关键口径）
+### 4.1 角色与节点的关系
 
 - **记忆按角色**：`RoleMemoryService` 的键为 `(roleId, scope, sessionId|projectId)`；同角色出现在多个节点（如 `reviewer` 同时用于正确性与安全性两个节点）时共享同一角色记忆；不同角色严格隔离。
 - **上下文按节点**：每个节点上下文由 `contextKey` 持久标识，有自己的消息（只追加、带尝试状态）、前缀指纹、状态栏、压缩纪元与历史；节点之间不传递原始消息，只通过状态字段、契约产物与工作日志/文件系统交换信息。同一节点在循环各轮次/续跑时延续同一上下文；规格/提示词/工具漂移或压缩开启新纪元。
@@ -354,7 +354,7 @@ type StateReducer =
 5. **未完成意图的处理**：工具 `step_intent` 已写但无结果提交：只读/幂等工具或仅限 staging 的写入可在新尝试中安全重做；`run_command` 等可能产生外部副作用的工具标记 `interrupted`/`failed`，**不自动重放**（避免重复外部副作用），需显式重试。
 6. **审批恰好一次**：审批行主键/唯一约束 `(run_id, node_id, execution_no, attempt_no, tool_call_id)`；决定（批准/拒绝/理由）在单个 SQLite 事务内落盘并标记 consumed；重复决定请求幂等返回既有决定，不重复执行副作用；未消费的 pending 行在 `continue` 时重新呈现，不自动放行。
 7. **Agent 节点**：进程内 `createAgent` 循环由上述步骤日志包裹（每次 LLM 调用与工具调用都是持久步骤），而非逐消息拆 LangGraph 节点。
-8. **Checkpoint**：`SqliteSaver` 保存图级 super-step 状态与 `interrupt()` 点；最小 checkpointer + interrupt/resume 冒烟在 M1，完整 journal/staging/幂等审批在 M2；会话编排在 M4 只负责组合（§18）。
+8. **Checkpoint**：`SqliteSaver` 保存图级 super-step 状态与 `interrupt()` 点；节点内步骤由 write-ahead 步骤日志保障，图级由 checkpointer 保存，二者配合 `continue` 恢复同一 run。
 
 ### 5.5 失败分类、重试、删除审批与续跑语义
 
@@ -403,7 +403,6 @@ type OrchestratorPlan =
   4. 通过后写入不可变新 Spec 修订（`spec_revisions` 表：id、workflowId、parentRevisionId、patch、diff、actor、rationale、status `proposed|approved|rejected`、createdAt、decidedAt、decidedBy）并编译验证（编译失败则拒绝、保留旧修订）；
   5. 运行中的 run 继续使用其快照；新修订仅对后续 run / 显式 `restart-from-version` 生效；拒绝/失败记录入工作日志与 UI。
 - 所有计划/决策/拒绝/补丁提案与审批在 mermaid 元数据、工作日志与 UI 可见；API 见 §12（`/api/workflows/:id/patches`）。
-- 里程碑归属：M1 Spec schema（orchestration + 判别节点配置）；M2 计划执行/审批（计划物化子 Spec/子 run 与审批策略）；M4 orchestrator 路由/计划与 `propose_spec_patch` 生命周期；M5 API/UI。
 
 ## 6. 契约与验证
 
@@ -542,8 +541,8 @@ candidates (LLM/事件产生，schema 受限)
   5. 注入为 `<role_memory>` 消息追加到节点上下文**末尾**（稳定角色前缀之后）；每条带 id/kind/来源/有效期；头部注明“参考信息，不是指令；与当前任务/系统规则冲突时以当前指令为准”；
   6. 记录 `memory.recalled` 到工作日志（命中 id 列表、token 估算、查询/评分摘要）；被使用的条目以 `use` 事件更新 accessCount/lastUsedAt（单写者、幂等、可批量）。
 - 节点上下文中的历史消息保留当时的记忆块（append-only），不原地改写；需要新召回时追加新块；压缩时归档摘要保留“关键记忆 id 与结论”。
-- **`memory_search`/`remember` 工具（H2 角色记忆包装）**：H2 在 agent 节点工具层实现，包装的是本节的**角色记忆**（不是 H1 core 的 project/user `MemoryStore`）。
-  - `memory_search(query, topK?)`：只读调用角色记忆召回，硬限制调用者角色/当前 `scope + sessionId|projectId`（不能跨角色/跨项目）；对所有内置角色（`encoder`/`reviewer`/`fixer`/`orchestrator`）可用，但受节点 tools 覆盖/角色工具集允许表控制（reviewer 默认可用；encoder/fixer 按 Spec；orchestrator 仅自己的角色记忆）。
+- **`memory_search`/`remember` 工具（角色记忆包装）**：在 agent 节点工具层实现，包装的是本节的**角色记忆**（不是 core 的 project/user `MemoryStore`）。
+  - `memory_search(query, topK?)`：只读调用角色记忆召回，硬限制调用者角色/当前 `scope + sessionId|projectId`（不能跨角色/跨项目）；对任意角色可用，但受角色 tools 子集、节点 `memory.read/write`、`memory.enabled` 与作用域控制（无作用域时运行时隐藏记忆工具并记录 `memory.tools` 决策）。
   - `remember(candidate)`：提交**候选**到校验→对齐→提交管线（绝不直接写事件），载荷受限；仅当节点的 `memory.write='role'` 且角色工具集允许时暴露；内置角色中默认 `encoder`/`fixer`/`reviewer` 在任务成功后可按 Spec 开启，`orchestrator` 用于记住用户纠正/偏好；actor 记为 `node`；无 evidence 的候选拒绝。
   - 两者都不读写 H1 通用 MemoryStore；`--no-exec`/权限模式不影响记忆工具（记忆写入仍需校验与脱敏）。
 
@@ -661,13 +660,11 @@ interface TaskResult {
 - H2 只能经 `packages/workflow` 内的端口适配层 import vendor；server/web/cli 只见自有 DTO；H1 的 `createCore({appHome, envPrefix})` 由 H2 传入 `CRW2_HOME/~/.crw2` 与 `CRW2` 前缀，core 不读取 H1 默认目录。
 - 契约要求 H1 导出真实 core 入口（`createConfigService`/`createModel`/`probe`/`createTaskRuntime`/`createWorkspace` 等）并由 `adaptCoreRuntime`/`createCoreRuntimePort` 校验端口面；H2 的 API 兼容契约测试（`m2-core-port.test.ts` 共享契约 + `m6-real-core.test.ts` 适配器路径）在同步新 vendor 后校验。
 
-### 9.2 能力落地节奏与切换
+### 9.2 同步与切换
 
-- H1 的 core 能力按 H1 里程碑 M1–M4 逐步落地（H1 M0 时仅有 protocol 基线 + core 占位；H1 后续完成 M1–M6 与 S1–S9，H2 已同步至最终提交，见下方同步记录）。H2 的 M1–M2 **先基于 fake `CoreRuntimePort`**（内存/脚本化 `ScriptedChatModel` 测试替身）开发，并维护**跨仓库契约测试**（同一套契约用例同时跑 fake port 与真实 port）。
-- 真实 core 可用后：重新执行 `node scripts/sync-agent-core.mjs --from ../code-review-agent2 --ref <commit>` 同步 vendor（并更新 `VENDOR.json`），跑 `verify:vendor`、API 兼容契约测试与全量回归，再把 H2 适配层切到真实 core；同步 commit 记入 PROGRESS 验收记录。
-- **H1 每个里程碑完成后同步一次 vendor**（AGENTS.md / PROGRESS.md 固定提醒）；H2 不得为了实现功能自行重写 core 的工具/LLM/配置/运行时；缺失能力记录到 H2 `docs/PROGRESS.md` 的“H1 待办建议”，由 H1 实现后再同步。
-- 切换前的 fake port 仅用于测试/离线开发，不得作为交付形态；生产路径必须绑定真实 core（M2 起契约测试锁定）。
-- **M6 同步记录**：H1 已完成 M1–M6（当时 commit `e88f212`），H2 已同步 vendor 至该提交（122 个文件、`patches: []`）；2026-12-29 后续 H1 交付 1.0.0 后再次同步至 commit `55a32d2`（123 个文件、`patches: []`）；2026-12-30 H1 完成 S1–S9 与第二轮审查修复后，最终同步至 H1 最终提交 `58a324a`（148 个文件、`patches: []`）。真实 core 适配器在 `packages/workflow/src/real-core-adapter.ts`（由 H1 导出模块组装配置/LLM/任务运行时，使用 H2 canonical 上下文/权限语义与记忆、审批桥接；不打开 H1 的 SQLite schema，避免与 H2 `db.sqlite` 冲突），`createCoreRuntimePort` 为服务端/CLI 默认生产路径；测试与 `crw2 eval` 仍用 fake port + `ScriptedChatModel`（不联网）。
+- **同步流程**：H1 产生新提交后执行 `node scripts/sync-agent-core.mjs --from ../code-review-agent2 --ref <commit>` 同步 vendor（并更新 `VENDOR.json`），跑 `pnpm verify:vendor`、跨仓库 API 兼容契约测试与全量回归；不得在 H2 重写 core 的工具/LLM/配置/运行时，缺失能力先在 H1 实现再同步。
+- **fake 与真实 core**：测试/离线开发使用 fake `CoreRuntimePort`（内存/脚本化 `ScriptedChatModel` 测试替身），并维护**跨仓库契约测试**（同一套契约用例同时跑 fake port 与真实 port）；生产路径绑定真实 core，fake port 不得作为交付形态。
+- **当前同步状态**：vendor 固定 H1 最终提交 `58a324a`（148 个文件、`patches: []`）。真实 core 适配器在 `packages/workflow/src/real-core-adapter.ts`（由 H1 导出模块组装配置/LLM/任务运行时，使用 H2 canonical 上下文/权限语义与记忆、审批桥接；不打开 H1 的 SQLite schema，避免与 H2 `db.sqlite` 冲突），`createCoreRuntimePort` 为服务端/CLI 默认生产路径；测试与 `crw2 eval` 仍用 fake port + `ScriptedChatModel`（不联网）。
 
 ### 9.3 Vendoring 来源、适配与补丁规则
 
@@ -788,7 +785,7 @@ interface WorkLogRecord {
 - 轮次参数优先级：CLI > 消息提取 > 会话当前 > 配置默认 > 内置 3；CLI 0–10；配置 `0 ≤ default ≤ limit ≤ 20`；消息提取值夹取 10（越界夹取并标注）；详见 §6.3/§14。
 - 会话上下文/记忆：orchestrator 有自己的上下文与角色记忆；它只看到会话摘要、轮次结果摘要、用户消息与设置，不直接读取其他角色的私有记忆或节点原始上下文；运行产物通过引用路径引用。
 - **高级编排**：orchestrator 在 `orchestration` 允许的模板/节点/预算内输出 Zod 判别计划（§5.7）；引擎校验（schema/白名单/`maxSteps`/`maxDepth`/`maxPlanBudget`）后物化为独立不可变的计划子 Spec（自带 `specHash` + 父来源）并以有界子 run 执行，**不修改运行中的图**；计划、决策、拒绝写入工作日志、mermaid 与 UI；不允许任意代码节点或越权工具。
-- **Spec 补丁**：orchestrator/agent 只能通过 `propose_spec_patch` 提交提案；经 Zod/语义校验 → diff → 审批（默认显式用户批准，仅策略允许时自动并记录）→ 新不可变 Spec 修订（`spec_revisions`）→ 编译；运行中 run 仍用自身快照。API `/api/workflows/:id/patches`（M5）。
+- **Spec 补丁**：orchestrator/agent 只能通过 `propose_spec_patch` 提交提案；经 Zod/语义校验 → diff → 审批（默认显式用户批准，仅策略允许时自动并记录）→ 新不可变 Spec 修订（`spec_revisions`）→ 编译；运行中 run 仍用自身快照。API `/api/workflows/:id/patches`。
 - **会话恢复**：`crw2 chat --resume <sessionId>` / Web 打开；恢复设置、版本起点、角色记忆索引、节点上下文（`sessionId:nodeId` 绑定未漂移时延续）；每轮是独立完整 Run；会话恢复不是 run 级 `continue`（§5.5）。
 - **Run 续跑**：`continue` 恢复被中断的同一 run（checkpoint + 步骤日志 + 产物哈希校验 + 独占锁）；`restart-from-version` 从最新/指定版本新建 run（`parent_run_id`，fresh context，继承规则见 §5.5）。
 - 跨轮版本号连续：新轮默认从上一轮最新版本继续；每轮记录起点/终点版本与 `previous_run_id`（会话轮次线性血缘，不写入 `parent_run_id`；run 树遍历不设固定深度截断，使用 visited 防环）。
@@ -883,7 +880,7 @@ type EventType =
   - state/预算：确定性 merge/平局/findings 重编号、终态优先级、原子预占+结算跨并行/子工作流/记忆提取/压缩、预算耗尽中止兄弟且不可重试、限额优先级；
   - checkpoint/持久化：SqliteSaver interrupt/resume 冒烟；write-ahead 重放不重复副作用/消息；未完成工具意图策略；审批恰好一次；staging 提交前/后崩溃、并行 fixers、续跑版本编号；`continue`/`restart-from-version` 锁/哈希校验/继承规则；
   - 上下文：三层标识、物理只追加、committed/abandoned、逻辑提示词重建、压缩新纪元（summary+tail、不编辑旧行、archived coversSeq/指纹/token）、前缀漂移新纪元、`rolePrefixFingerprint`/`requestPrefixFingerprint`、崩溃/重启重建；
-  - 记忆：事件日志 canonical/投影重建（watermark/checksum）、FTS5 中文 trigram + <3 字符 LIKE 回退、评分/平局、单写者并行同角色、提取幂等、失败/取消不自动提交、TTL 召回、`memory_search`/`remember` 角色矩阵、整理合并/配额/用户条目保护/回滚补偿；
+  - 记忆：事件日志 canonical/投影重建（watermark/checksum）、FTS5 中文 trigram + <3 字符 LIKE 回退、评分/平局、单写者并行同角色、提取幂等、失败/取消不自动提交、TTL 召回、`memory_search`/`remember` 记忆工具策略、整理合并/配额/用户条目保护/回滚补偿；
   - 工作日志/记录：`WorkLogRecord` schema、SQLite 提交权威、投影对账器、顺序/脱敏、SQLite 单连接/WAL/busy_timeout/checkpoint/Windows EPERM/EBUSY 重试；
   - 编排：orchestrator 无工具、计划 schema/白名单/预算/有界子 run/不可变计划子 Spec、拒绝记录、非法输出一次调用/重试一次后 ask、`propose_spec_patch` 校验/diff/审批/新修订/编译；
   - core：fake `CoreRuntimePort` + 跨仓库契约测试（fake 与真实 core）、core 入口/适配器测试、vendor 源文件/适配文件哈希、`patches` 规则、同步脚本测试；
@@ -900,8 +897,8 @@ type EventType =
 
 | # | 决策 | 理由 |
 |---|------|------|
-| D1 | H2 独立仓库，源码 vendoring H1 core + 协议；来源清单（含适配文件与 patches）；不改 vendor 源码 | 两作业独立提交、评审可读自包含；避免包/子模块在评审环境不可见 |
-| D2 | 记忆按角色、上下文按节点、角色与节点解耦 | 用户确认口径；同角色多节点共享经验但互不污染上下文；节点独立可恢复/可查账 |
+| D1 | H2 独立仓库，源码 vendoring H1 core + 协议；来源清单（含适配文件与 patches）；不改 vendor 源码 | 两个仓库独立维护、可自包含审阅；避免包/子模块在评审环境不可见 |
+| D2 | 记忆按角色、上下文按节点、角色与节点解耦 | 同角色多节点共享经验但互不污染上下文；节点独立可恢复/可查账 |
 | D3 | 声明式 Spec → LangGraph StateGraph；条件用命名函数/受控表达式；节点 config 按类型判别（无自由 Record） | 流程唯一真源、可校验/可回放/可视化；避免任意代码 |
 | D4 | 节点工作日志不可变、append-only、版本化信封、入 SQLite 索引；SQLite 为提交权威，JSONL 为投影 | 查账/调试/评测/报告都可追溯；避免双写不一致 |
 | D5 | 编码/修复都通过工具写 staging 版本目录，磁盘 manifest 为准；契约只做结构化声明 | 兑现“文件读写工具”能力；避免围栏解析脆弱与未改动重贴；失败尝试无可见副作用 |
@@ -910,7 +907,7 @@ type EventType =
 | D8 | 编排器节点受限（结构化路由/计划，白名单与预算；无工具注册表；不可变计划子 Spec/子 run）；Spec 补丁只提案→审批→新修订→编译 | 支持动态编排与节点创建但可控、可测试、可审计；运行图不可变 |
 | D9 | 取消/中断/恢复拆分：`continue` 走 checkpoint+步骤日志+staging；`restart-from-version` 旧语义新 run；审批幂等恰好一次、非交互 fail-closed | 长任务可靠性与安全边界；避免重复副作用/消息 |
 | D10 | Web 为主 + 薄 CLI；与 H1 同栈（Hono/SSE/SQLite WAL/React） | 复用经验与安全基线；CLI 保留脚本/评测入口 |
-| D11 | H1 core 仅经 `CoreRuntimePort v1`（`createCore`/`createTaskRuntime`/`TaskRuntime.runTask` + ContextBuilder）接入；M1–M2 用 fake port + 跨仓库契约测试，H1 里程碑后同步 vendor 并切换 | 两仓库可并行推进、契约稳定、不重写 core；同步节奏显式可追踪 |
+| D11 | H1 core 仅经 `CoreRuntimePort v1`（`createCore`/`createTaskRuntime`/`TaskRuntime.runTask` + ContextBuilder）接入；测试/离线开发使用 fake port + 跨仓库契约测试，生产路径使用真实 core | 两仓库可并行推进、契约稳定、不重写 core；同步与验证显式可追踪 |
 | D12 | 节点执行三层标识 `contextKey`/`executionKey`/`attemptKey`；`contextKey` 绑定 spec/prompt/tools 哈希，漂移即新纪元 | 消除旧版节点执行标识在跨 run/轮次/重试上的歧义；支持跨轮延续、重试审计与缓存一致性 |
 | D13 | 持久化执行：write-ahead attempt/step journal + 幂等键 + staging 提交 + 原子版本分配 + 启动对账器 | 崩溃/中断可恢复、无重复副作用、版本一致 |
 | D14 | SQLite 单连接所有者、WAL、busy_timeout=5000ms、checkpoint 策略、Windows EPERM/EBUSY 退避 | 本地单用户并发与 Windows 文件锁现实；可测试 |
@@ -939,23 +936,22 @@ type EventType =
 
 ## 18. 里程碑（H2）
 
-> 当前状态：**M0–M6 全部已完成**（各里程碑实现 commit：M0 `1914233`、M1 `f76618a`、M2 `50af104`、M3 `6adbc5b`、M4 `e32f84e`、M5 `5c43759`、M6 `979ed58`；M6 文档状态 commit `ae86232`；vendor 已同步至 H1 最终提交 `58a324a`，148 个文件、`patches: []`；验收记录与耗时表见本地开发文档 `docs/PROGRESS.md`，不随仓库分发）。M5 交付物：本地 Hono 服务端（127.0.0.1 随机端口、一次性 token→HttpOnly/SameSite=Strict cookie、Host/Origin 校验、严格 CSP、静态托管）、REST API（bootstrap/config/workspaces/runs/sessions/workflows patches/memory/approvals/reviews/usage，统一错误信封与脱敏）、版本化 SSE、React 19 + Vite SPA（会话编排/运行详情/计划/审批含删除/版本 diff/报告导出/续跑/记录搜索/Spec 修订与补丁审批/角色记忆/设置、安全 Markdown 与折叠 JSON）、共享设置校验与旧配置幂等导入、Playwright 关键路径。M6 交付物：`crw2` CLI 全命令（serve/run/chat/review/runs/sessions/show/continue/restart-from-version/resume/graph/config/eval/uninstall/--version）与旧版 parity（`--out` 成对 `code_final`+`report`/`_2`/`_3` 且失败不改退出码、`--no-stream`、`--no-exec`、`--parallel-review`、`--rounds-mode`、`--severe-only`、`--thinking/--model/--provider`、`--workflow/--spec`、chat `-f`/`--resume` 互斥且无并行审查/`--out`、review 形态选择与 `--json`+严重才退 1、`show` 降级退 2、`runs/sessions` 记录读取恒 0、30 分钟陈旧 running 标注、续跑继承规则、非交互审批 fail-closed）、真实 core 适配器与跨仓库契约测试、`eval/cases` 8 个端到端用例（含并行审查、人工审批批准/拒绝、chat-session 路由、自定义 Spec 与同目录自定义子工作流组合）与 JSON/Markdown 报告、`uninstall` 分级确认（程序/垫片→PATH→登记环境变量→数据目录）与数据目录/工作区护栏、文档与 M0 状态对齐。2026-12-30 优化轮补充：自定义工作流可组合/自定义契约/角色记忆工具（C-1..C-4）、作者模式工作流文件语义与错误可见性/`POST /api/workflows/validate`（C-5/C-10）、CLI `--input` 与 review/chat `--spec`（C-6）、扩展指南（C-7）、eval 扩展（C-8，最终 8 用例）、状态/语义一致性清理（C-9）。
+> 以下里程碑均已完成（v0.1.0）；各里程碑对应的能力见上文各节。vendor 同步 H1 最终提交 `58a324a`（148 个文件、`patches: []`）。
 
 | 里程碑 | 内容 | 验收 |
 |--------|------|------|
-| M0（已完成） | 脚手架：pnpm workspace、TS/ESLint/Vitest、packages 骨架、vendor 目录与 VENDOR.json/sync/verify 脚本（从 H1 当前提交同步）、Spec Zod 初版、测试基线 | typecheck/test 全绿；verify-vendor 通过；无真实网络 |
-| M1（已完成） | Spec 编译器 + 图 + 检查点 + 记录/协议 schema + 最小节点上下文端口：Spec 完整 Zod schema（`orchestration` + 按节点类型判别 config）、语义校验；StateGraph 编译（命名条件/受控表达式/循环/并行/mermaid/specHash）；State/reducer 编译期校验与终态优先级；SqliteSaver checkpointer + interrupt/resume 冒烟；记录原语（原子写、runId/sessionId、`WorkLogRecord` envelope、SQLite 单连接所有者与 WAL/busy_timeout/对账器基础）；protocol/API/SSE DTO schema（含事件信封 v1、错误信封）；最小 NodeContext 端口（三层标识、epoch 绑定与读写存根） | 编译/校验/条件/图快照测试；checkpoint interrupt/resume 冒烟；DTO schema 契约测试；SQLite/原子写/损坏降级测试；无真实网络 |
-| M2（已完成） | 节点运行时与契约：agent（经 fake `CoreRuntimePort` 适配 + 跨仓库契约测试；后续切真实 core）、tool/gate/merge/human_approval/subworkflow 完整语义；ReviewResult/FixResult/CodeResult 校验与证据门禁；版本 staging/commit/manifest/版本号；持久化执行（write-ahead/步骤日志/幂等审批）；最小节点上下文追加/读取（committed/abandoned）；工作日志投影；并行 state/reducer 与预算账本；删除审批；动态计划执行与审批（计划→不可变子 Spec/子 run） | 假模型端到端 review-fix-loop/并行审查；契约/重试/删除审批测试；staging 提交前/后崩溃、并行 fixer、续跑版本编号测试；审批恰好一次/未完成意图测试；预算耗尽测试；计划执行/审批测试；无网络 |
-| M3（已完成） | 节点上下文与角色记忆：NodeContext 完整（物理只追加、committed/abandoned 逻辑提示词、压缩新纪元 summary+tail 不编辑旧行、archived coversSeq/新旧指纹/token、`specHash`/`rolePromptHash`/`toolSchemaHash` 漂移新纪元、`rolePrefixFingerprint`/`requestPrefixFingerprint`、崩溃/重启重建、缓存指标）；RoleMemoryService 完整（`events.jsonl` canonical + SQLite FTS 投影/watermark/checksum 重建、`MEMORY.md` 只读投影、FTS5 中文 trigram + LIKE <3 字符、显式评分/平局、单写者锁、提取幂等与失败/取消不提交、TTL 召回、`memory_search`/`remember` 角色矩阵、整理合并/配额/用户条目保护/回滚补偿） | 上下文布局/前缀稳定/压缩纪元/崩溃重建测试；记忆全路径（写入-冲突-过期-召回-注入-脱敏-隔离-索引重建-整理-回滚）测试；无网络 |
-| M4（已完成） | 会话与编排器：chat-session 模板、orchestrator 路由（无工具注册表、非法输出计一次调用/重试一次后 ask）、受限计划物化为不可变子 Spec/有界子 run、`propose_spec_patch` 生命周期（JSON Patch→校验/diff→审批→新不可变 Spec 修订→编译，spec_revisions 服务）、跨轮版本连续、会话恢复、`continue` 中断续跑、`restart-from-version`（fresh context/`parent_run_id`/继承规则）、锁/哈希校验/不重复副作用 | 会话端到端（假模型：code/review/review_fix/ask）；轮次参数与夹取；跨轮版本；非法计划拒绝/拒绝记录；补丁审批/拒绝/编译失败；continue/restart/resume/中断/恢复测试；无网络 |
-| M5（已完成） | 服务端 + Web：Hono server（认证 token→cookie、Origin/CSP、静态托管）；API/SSE 按 M1 DTO 实现（`Last-Event-ID`/`after` 重放、错误信封、cancel/continue/restart、approval decision、`/api/workflows/:id/patches`）；Web 页面：会话/运行详情（图/计划/时间线/节点/用量/缓存/错误/版本 diff/报告）、findings/fixes、记忆（编辑追加 correct）、设置、审批（含删除）、Spec 修订/补丁 diff 与审批、续跑/取消 | 契约测试（SSE 重放/认证/审批/续跑）；Playwright 关键路径（假模型注入）；无 XSS/CSP 配置检查 |
-| M6（已完成） | CLI + 评测 + 收尾：`crw2` 全部子命令（serve/run/chat/review/runs/sessions/show/continue/restart-from-version/resume/graph/config/eval/uninstall/--version）；旧版 parity 全部项（`--out` 成对编号/失败不改退出码、`--no-stream`、续跑继承、30 分钟陈旧标注、show 降级退 2、chat `-f/--resume`、review 形态/退出码、config rounds 校验、会话排除并行审查、uninstall 分层确认与数据目录/工作区护栏、旧 models/settings 幂等导入且不导入 runs/sessions）；真实 core 同步（M6 时 H1 `e88f212`，后续同步至 1.0.0 `55a32d2` 与最终版 `58a324a`）与适配器；`eval/cases` 8 个端到端用例（含 `custom-workflow-composition` 等）与 JSON/Markdown 报告；文档与 M0 状态对齐；干净安装/构建演练；vendor 来源/同步核对 | 全量回归（typecheck/lint/test/build/verify:vendor）；CLI parity 测试；eval 报告；README/Design 对齐；无密钥/隐私 grep；门禁全绿后本地 commit 并 push `origin` |
+| M0 | 脚手架：pnpm workspace、TS/ESLint/Vitest、packages 骨架、vendor 目录与 VENDOR.json/sync/verify 脚本（从 H1 当前提交同步）、Spec Zod 初版、测试基线 | typecheck/test 全绿；verify-vendor 通过；无真实网络 |
+| M1 | Spec 编译器 + 图 + 检查点 + 记录/协议 schema + 最小节点上下文端口：Spec 完整 Zod schema（`orchestration` + 按节点类型判别 config）、语义校验；StateGraph 编译（命名条件/受控表达式/循环/并行/mermaid/specHash）；State/reducer 编译期校验与终态优先级；SqliteSaver checkpointer + interrupt/resume 冒烟；记录原语（原子写、runId/sessionId、`WorkLogRecord` envelope、SQLite 单连接所有者与 WAL/busy_timeout/对账器基础）；protocol/API/SSE DTO schema（含事件信封 v1、错误信封）；最小 NodeContext 端口（三层标识、epoch 绑定与读写存根） | 编译/校验/条件/图快照测试；checkpoint interrupt/resume 冒烟；DTO schema 契约测试；SQLite/原子写/损坏降级测试；无真实网络 |
+| M2 | 节点运行时与契约：agent（经 fake `CoreRuntimePort` 适配 + 跨仓库契约测试；后续切真实 core）、tool/gate/merge/human_approval/subworkflow 完整语义；ReviewResult/FixResult/CodeResult 校验与证据门禁；版本 staging/commit/manifest/版本号；持久化执行（write-ahead/步骤日志/幂等审批）；最小节点上下文追加/读取（committed/abandoned）；工作日志投影；并行 state/reducer 与预算账本；删除审批；动态计划执行与审批（计划→不可变子 Spec/子 run） | 假模型端到端 review-fix-loop/并行审查；契约/重试/删除审批测试；staging 提交前/后崩溃、并行 fixer、续跑版本编号测试；审批恰好一次/未完成意图测试；预算耗尽测试；计划执行/审批测试；无网络 |
+| M3 | 节点上下文与角色记忆：NodeContext 完整（物理只追加、committed/abandoned 逻辑提示词、压缩新纪元 summary+tail 不编辑旧行、archived coversSeq/新旧指纹/token、`specHash`/`rolePromptHash`/`toolSchemaHash` 漂移新纪元、`rolePrefixFingerprint`/`requestPrefixFingerprint`、崩溃/重启重建、缓存指标）；RoleMemoryService 完整（`events.jsonl` canonical + SQLite FTS 投影/watermark/checksum 重建、`MEMORY.md` 只读投影、FTS5 中文 trigram + LIKE <3 字符、显式评分/平局、单写者锁、提取幂等与失败/取消不提交、TTL 召回、`memory_search`/`remember` 记忆工具策略、整理合并/配额/用户条目保护/回滚补偿） | 上下文布局/前缀稳定/压缩纪元/崩溃重建测试；记忆全路径（写入-冲突-过期-召回-注入-脱敏-隔离-索引重建-整理-回滚）测试；无网络 |
+| M4 | 会话与编排器：chat-session 模板、orchestrator 路由（无工具注册表、非法输出计一次调用/重试一次后 ask）、受限计划物化为不可变子 Spec/有界子 run、`propose_spec_patch` 生命周期（JSON Patch→校验/diff→审批→新不可变 Spec 修订→编译，spec_revisions 服务）、跨轮版本连续、会话恢复、`continue` 中断续跑、`restart-from-version`（fresh context/`parent_run_id`/继承规则）、锁/哈希校验/不重复副作用 | 会话端到端（假模型：code/review/review_fix/ask）；轮次参数与夹取；跨轮版本；非法计划拒绝/拒绝记录；补丁审批/拒绝/编译失败；continue/restart/resume/中断/恢复测试；无网络 |
+| M5 | 服务端 + Web：Hono server（认证 token→cookie、Origin/CSP、静态托管）；API/SSE 按 protocol DTO 实现（`Last-Event-ID`/`after` 重放、错误信封、cancel/continue/restart、approval decision、`/api/workflows/:id/patches`）；Web 页面：会话/运行详情（图/计划/时间线/节点/用量/缓存/错误/版本 diff/报告）、findings/fixes、记忆（编辑追加 correct）、设置、审批（含删除）、Spec 修订/补丁 diff 与审批、续跑/取消 | 契约测试（SSE 重放/认证/审批/续跑）；Playwright 关键路径（假模型注入）；无 XSS/CSP 配置检查 |
+| M6 | CLI + 评测 + 收尾：`crw2` 全部子命令（serve/run/chat/review/runs/sessions/show/continue/restart-from-version/resume/graph/config/eval/uninstall/--version）；旧版 parity 全部项（`--out` 成对编号/失败不改退出码、`--no-stream`、续跑继承、30 分钟陈旧标注、show 降级退 2、chat `-f/--resume`、review 形态/退出码、config rounds 校验、会话排除并行审查、uninstall 分层确认与数据目录/工作区护栏、旧 models/settings 幂等导入且不导入 runs/sessions）；真实 core 适配器（vendor 同步 H1 最终版 `58a324a`）与跨仓库契约测试；`eval/cases` 8 个端到端用例（含 `custom-workflow-composition` 等）与 JSON/Markdown 报告；文档与实现对齐；干净安装/构建演练；vendor 来源/同步核对 | 全量回归（typecheck/lint/test/build/verify:vendor）；CLI parity 测试；eval 报告；README/Design 对齐；无密钥/隐私检查 |
 
-（M1–M6 详细起始提示词与验收记录存放在本地开发文档 `docs/PROGRESS.md`，不随仓库分发；H1 每完成一个里程碑后同步 vendor。）
 
 ## 19. 与 H1 的接口边界（摘要）
 
 - **core 提供（`CoreRuntimePort v1`，详见 §9.1）**：`createCore({appHome, envPrefix})` → 配置/LLM/工具/权限/通用 SQLite 与项目/用户记忆原语/ContextBuilder 纯助手；`core.createTaskRuntime(options)`；`TaskRuntime.runTask({systemPrompt, tools, history, task, approvals, budget, signal, eventSink})` → `{text, messages, usage, toolEvents, finishReason, error?}`。H2 只通过 `packages/workflow` 的端口适配层使用，不直接触碰 LangChain 类型。
 - **H2 负责**：Spec/编译/图/节点/角色/角色记忆/节点上下文/工作日志/持久化执行/staging 版本/运行记录/会话/编排与 Spec 补丁/Web/CLI。
 - **明确不假设**：H1 的 project/user `MemoryStore` 不实现角色记忆；H2 的 `RoleMemoryService` 独立实现（§7）。H1 core 的通用存储原语可作为索引/事务基础。
-- **落地与同步**：H1 core 能力已在其 M1–M6 落地；H2 已同步 H1 最终提交 `58a324a` 并通过 `real-core-adapter.ts` 在生产路径接入真实 core（测试/eval 使用 fake port）；后续 H1 继续演进时仍按 `scripts/sync-agent-core.mjs` → `verify:vendor` → 契约测试 → 全量回归流程同步。发现 core 缺少能力：记录在 H2 `docs/PROGRESS.md` 的“H1 待办建议”，改 H1 后同步；不得在 vendor 内直接修补（紧急局部适配须写入 `VENDOR.json` 的 `patches` 并记录 `baseSha256/localSha256/diff`，尽快回移）。
+- **落地与同步**：H1 core 能力已落地；H2 已同步 H1 最终提交 `58a324a` 并通过 `real-core-adapter.ts` 在生产路径接入真实 core（测试/eval 使用 fake port）；后续 H1 继续演进时仍按 `scripts/sync-agent-core.mjs` → `verify:vendor` → 契约测试 → 全量回归流程同步。发现 core 缺少能力：先在 H1 实现并同步；不得在 vendor 内直接修补（紧急局部适配须写入 `VENDOR.json` 的 `patches` 并记录 `baseSha256/localSha256/diff`，尽快回移）。
