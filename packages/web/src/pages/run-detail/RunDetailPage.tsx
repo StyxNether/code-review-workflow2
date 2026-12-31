@@ -461,6 +461,18 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
                   {record.parentRunId}
                 </a>
               )}
+              {record.previousRunId !== undefined ? ` · 上一轮 ` : ''}
+              {record.previousRunId !== undefined && (
+                <a
+                  href={`/runs/${record.previousRunId}`}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    navigate(`/runs/${encodeURIComponent(record.previousRunId!)}`);
+                  }}
+                >
+                  {record.previousRunId}
+                </a>
+              )}
               {record.sessionId !== undefined ? ` · 会话 ${record.sessionId}` : ''}
               {record.modelRef !== undefined ? ` · 模型 ${record.modelRef}` : ''}
             </div>

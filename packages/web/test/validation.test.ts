@@ -75,7 +75,7 @@ describe('settings form validation mirrors shared constraints', () => {
     });
     expect(validateSettingsForm(form({ roundLimit: '21' }), { thinkingLevels: levels })).toEqual({
       ok: false,
-      fieldErrors: { roundLimit: '轮次上限必须是 0–20 的整数' },
+      fieldErrors: { roundLimit: '配置校验上限 limit 必须是 0–20 的整数' },
     });
     expect(validateSettingsForm(form({ roundDefault: '11', roundLimit: '10' }), { thinkingLevels: levels })).toEqual({
       ok: false,
@@ -86,7 +86,7 @@ describe('settings form validation mirrors shared constraints', () => {
       ok: false,
       fieldErrors: {
         roundDefault: '默认轮次必须是 0–20 的整数',
-        roundLimit: '轮次上限必须是 0–20 的整数',
+        roundLimit: '配置校验上限 limit 必须是 0–20 的整数',
       },
     });
   });

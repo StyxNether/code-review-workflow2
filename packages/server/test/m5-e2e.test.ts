@@ -449,6 +449,23 @@ describe('M5 Web key path (Playwright, fake model injection)', () => {
     );
     expect(await page.getByTestId('workflows-notice').textContent()).toContain('已批准修订');
 
+    // ---- 5b. Validate Spec form: invalid input surfaces errors, valid input returns preview.
+    await page.getByTestId('workflow-validate-textarea').fill('{ not valid json');
+    await page.getByTestId('workflow-validate-btn').click();
+    await page.getByTestId('workflow-validate-result').waitFor({ timeout: 10000 });
+    expect(await page.getByTestId('workflow-validate-result').textContent()).not.toContain('校验通过');
+    await page.getByTestId('workflow-validate-textarea').fill(JSON.stringify(APPROVAL_SPEC));
+    await page.getByTestId('workflow-validate-btn').click();
+    await page.waitForFunction(
+      () =>
+        (document.querySelector('[data-testid="workflow-validate-result"]')?.textContent ?? '').includes(
+          '校验通过',
+        ),
+      undefined,
+      { timeout: 10000 },
+    );
+    expect(await page.getByTestId('workflow-validate-result').textContent()).toContain('approval-demo');
+
     // ---- 6. Role memory: browse, correct, compact, rollback.
     await page.getByTestId('nav-memory').click();
     await page.getByTestId('memory-page').waitFor();

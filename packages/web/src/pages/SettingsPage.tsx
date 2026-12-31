@@ -185,6 +185,7 @@ export function SettingsPage(): React.JSX.Element {
       <h1>设置</h1>
       <p className="muted">
         与 CLI 共用同一套校验语义：配置轮次 <code>0 ≤ default ≤ limit ≤ 20</code>、权限模式 ask/auto/full、思考挡位来自 core 表。
+        <code>limit</code> 仅用于配置一致性校验（要求 <code>default ≤ limit</code>），不限制单次 <code>--max-iter</code>（固定 0–10）或消息提取轮次（夹取 10）。
       </p>
 
       {snapshot !== null && !snapshot.valid && (
@@ -293,7 +294,7 @@ export function SettingsPage(): React.JSX.Element {
           )}
         </label>
         <label className="field">
-          <span>轮次上限 limit（0–20）</span>
+          <span>配置校验上限 limit（0–20）</span>
           <input
             data-testid="settings-rounds-limit"
             aria-invalid={fieldErrors.roundLimit !== undefined}

@@ -83,7 +83,7 @@ export function validateSettingsForm(
   }
   const roundLimit = parseIntegerText(values.roundLimit);
   if (roundLimit === null || roundLimit < 0 || roundLimit > CONFIG_ROUND_MAX) {
-    fieldErrors.roundLimit = `轮次上限必须是 0–${CONFIG_ROUND_MAX} 的整数`;
+    fieldErrors.roundLimit = `配置校验上限 limit 必须是 0–${CONFIG_ROUND_MAX} 的整数`;
   }
   if (
     fieldErrors.roundDefault === undefined &&
