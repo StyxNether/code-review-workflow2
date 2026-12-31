@@ -5,6 +5,8 @@ import {
   RunLockService,
   ScriptedChatModel,
   closeAllSqliteOwners,
+  createCoreRuntimePort,
+  type CoreRuntimePort,
   type WorkflowSpec,
 } from '@crw2/workflow';
 import {
@@ -531,4 +533,100 @@ describe('M5 server approvals: deletion approvals', () => {
       decision: { reason: '不能删除' },
     });
   });
+  it('syncs a real-core approval timeout into H2 approval rows and run events', async () => {
+    const dir = makeTempDir();
+    writeWorkflow(dir, {
+      specVersion: 1,
+      id: 'tool-timeout-demo',
+      name: '工具审批超时演示',
+      roles: [
+        { id: 'worker', prompt: '工作', tools: ['write_file'], permissions: 'ask' },
+      ],
+      state: {
+        requirement: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+        out: { reducer: { kind: 'replace' }, type: 'string', initial: '' },
+      },
+      nodes: [
+        {
+          id: 'work',
+          type: 'agent',
+          role: 'worker',
+          task: '写文件',
+          inputs: ['requirement'],
+          outputs: ['out'],
+        },
+      ],
+      edges: [],
+      entry: 'work',
+      limits: { maxNodeExecutions: 5, maxSteps: 10, maxToolRounds: 5, maxTotalTokens: 100_000 },
+    });
+    const realCore = await createCoreRuntimePort({
+      appHome: dir,
+      envPrefix: 'CRW2',
+      env: {},
+      approvalTimeoutMs: 30,
+    });
+    const model = new ScriptedChatModel([
+      {
+        toolCalls: [
+          { id: 'w1', name: 'write_file', arguments: { path: 'a.txt', content: 'x' } },
+        ],
+      },
+      { content: 'done-after-timeout' },
+    ]);
+    const core: CoreRuntimePort = {
+      ...realCore,
+      llm: {
+        ...realCore.llm,
+        createModel: () => ({
+          modelRef: model.modelRef,
+          model: model.model,
+          invoke: (messages, options) => model.invoke(messages, options),
+          stream: (messages, options) => model.stream(messages, options),
+        }),
+      },
+    };
+    const server = await startTestServer({ dir, core });
+    const start = await server.json<{ runId: string }>('/api/runs', {
+      method: 'POST',
+      body: { workflowId: 'tool-timeout-demo', input: { requirement: '写文件' } },
+    });
+    expect(start.status).toBe(202);
+    const runId = start.body.runId;
+    const terminal = await waitUntil(async () => {
+      const res = await server.json<{ record: { status: string } }>(`/api/runs/${runId}`);
+      const status = res.body.record.status;
+      return ['completed', 'failed', 'cancelled'].includes(status) ? res.body.record : undefined;
+    }, 8000);
+    expect(terminal.status).toBe('completed');
+    const resolved = await waitUntil(async () => {
+      const res = await server.json<{
+        approvals: Array<{ id: string; status: string; decision?: { decision: string; reason?: string } }>;
+      }>(`/api/approvals?runId=${runId}`);
+      return res.body.approvals.find((item) => item.status !== 'pending');
+    }, 8000);
+    expect(resolved).toMatchObject({ status: 'denied' });
+    expect(resolved.decision?.reason ?? '').toContain('超时');
+    const events = await server.json<{ events: Array<{ type: string; data?: { decision?: string } }> }>(
+      `/api/runs/${runId}/events`,
+    );
+    expect(events.body.events.some((event) => event.type === 'approval.requested')).toBe(true);
+    expect(
+      events.body.events.some(
+        (event) => event.type === 'approval.resolved' && event.data?.decision === 'deny',
+      ),
+    ).toBe(true);
+    // A late user decision is idempotent and must not change the timeout denial.
+    const late = await server.json<{ decision: string; alreadyDecided: boolean }>(
+      `/api/approvals/${resolved.id}/decision`,
+      { method: 'POST', body: { decision: 'approve', reason: '迟到批准' } },
+    );
+    expect(late.body).toMatchObject({ decision: 'deny' });
+    const afterLate = await server.json<{ approvals: Array<{ id: string; status: string }> }>(
+      `/api/approvals?runId=${runId}`,
+    );
+    expect(afterLate.body.approvals.find((item) => item.id === resolved.id)?.status).toBe('denied');
+    await realCore.close();
+  });
+
 });

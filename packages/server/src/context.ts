@@ -362,8 +362,32 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
     if (approvalId === undefined) {
       return Promise.resolve({ decision: 'deny', reason: 'approval_id_missing', actor: 'system' });
     }
+    const signal = request.signal;
+    const abortReason = (reason: unknown): string => {
+      if (isPlainObject(reason) && typeof reason.reason === 'string' && reason.reason.length > 0) {
+        return reason.reason;
+      }
+      if (reason instanceof Error && reason.message.length > 0) return reason.message;
+      if (typeof reason === 'string' && reason.length > 0) return reason;
+      return 'approval_aborted';
+    };
+    if (signal?.aborted === true) {
+      return Promise.resolve({ decision: 'deny', reason: abortReason(signal.reason), actor: 'system' });
+    }
     return new Promise<UserApprovalDecision>((resolve) => {
-      approvalWaiters.set(approvalId, { resolve, runId: request.runId });
+      let settled = false;
+      const finish = (decision: UserApprovalDecision): void => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        resolve(decision);
+      };
+      const onAbort = (): void => {
+        approvalWaiters.delete(approvalId);
+        finish({ decision: 'deny', reason: abortReason(signal?.reason), actor: 'system' });
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      approvalWaiters.set(approvalId, { resolve: finish, runId: request.runId });
     });
   }
 
@@ -395,7 +419,7 @@ export async function createServerContext(options: ServerOptions): Promise<Serve
   function collectRunTreeIds(rootRunId: string): Set<string> {
     const ids = new Set<string>([rootRunId]);
     let frontier = [rootRunId];
-    for (let depth = 0; depth < 8 && frontier.length > 0; depth += 1) {
+    while (frontier.length > 0) {
       const next: string[] = [];
       for (const parentId of frontier) {
         const rows = owner

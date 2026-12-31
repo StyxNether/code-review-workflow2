@@ -81,6 +81,7 @@ export function buildRunReportMarkdown(input: ReportInput): string {
     ...(record.specRevision !== undefined ? [`- Spec 修订：${fmt(record.specRevision)}`] : []),
     ...(record.sessionId !== undefined ? [`- 会话：${fmt(record.sessionId)}`] : []),
     ...(record.parentRunId !== undefined ? [`- 父运行：${fmt(record.parentRunId)}`] : []),
+    ...(record.previousRunId !== undefined ? [`- 上一轮：${fmt(record.previousRunId)}`] : []),
     `- 开始：${fmt(record.startedAt)}`,
     ...(record.finishedAt !== undefined ? [`- 完成：${fmt(record.finishedAt)}`] : []),
     ...(record.modelRef !== undefined ? [`- 模型：${fmt(record.modelRef)}`] : []),
