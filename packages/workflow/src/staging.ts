@@ -28,7 +28,6 @@ export {
   computeManifestFromEntries,
   countTextLines,
   manifestArtifactRef,
-  manifestRefFromDirectory,
   normalizeVersionPath,
   parseVersionManifest,
   sha256Buffer,
@@ -383,10 +382,6 @@ export class VersionStore {
       }
     }
     return target;
-  }
-
-  readStagingFilePath(stagingDir: string, relativePath: string): string {
-    return this.safeStagingTarget(stagingDir, relativePath);
   }
 
   listStagingTombstones(stagingDir: string): string[] {

@@ -192,3 +192,27 @@ export class RunLockService {
     return row === undefined ? undefined : storedLockToRow(row);
   }
 }
+
+
+/**
+ * Keeps an exclusive run/session lock fresh during long executions so a
+ * healthy holder is never mistaken for a stale (>30 min heartbeat) lock.
+ * The returned interval is unref'd and must be cleared with clearInterval.
+ */
+export function startRunLockHeartbeat(
+  locks: RunLockService,
+  lockKey: string,
+  ownerId: string,
+  intervalMs = 60_000,
+): ReturnType<typeof setInterval> {
+  const timer = setInterval(() => {
+    try {
+      locks.renew(lockKey, ownerId);
+    } catch {
+      // Renewal failures surface when the lock is next needed/released.
+    }
+  }, intervalMs);
+  const handle = timer as { unref?: () => void };
+  handle.unref?.();
+  return timer;
+}

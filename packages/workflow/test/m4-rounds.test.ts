@@ -116,6 +116,19 @@ describe('M4 rounds: validation and precedence', () => {
     expect(
       resolveRoundSettings({ cliRound: 3, messageRound: 15 }).rounds,
     ).toBe(3);
+    // Config limit is a consistency bound only: it never caps CLI/message rounds.
+    expect(
+      resolveRoundSettings({
+        config: { default: 2, limit: 2 },
+        cliRound: 5,
+      }),
+    ).toMatchObject({ rounds: 5, roundsSource: 'cli' });
+    expect(
+      resolveRoundSettings({
+        config: { default: 2, limit: 2 },
+        messageRound: 8,
+      }),
+    ).toMatchObject({ rounds: 8, roundsSource: 'message' });
 
     expect(resolveRoundSettings({ intent: 'review_fix' })).toMatchObject({
       roundsMode: 'exact',

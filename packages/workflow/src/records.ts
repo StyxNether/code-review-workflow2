@@ -22,12 +22,17 @@ export * from './records-events.js';
 // Run record (run.json)
 // ---------------------------------------------------------------------------
 
-export const RunRecordSchema = z.strictObject({
+const RunRecordBaseSchema = z.strictObject({
   recordVersion: z.literal(1),
   id: z.string().regex(RUN_ID_PATTERN, 'runId 格式必须为 r-YYYYMMDD-xxxx'),
   kind: z.string().min(1),
   sessionId: z.string().regex(SESSION_ID_PATTERN, 'sessionId 格式必须为 s-YYYYMMDD-xxxx').optional(),
   parentRunId: z.string().regex(RUN_ID_PATTERN, 'parentRunId 格式必须为 r-YYYYMMDD-xxxx').optional(),
+  /** Previous session round run (session lineage, not a run-tree parent). */
+  previousRunId: z
+    .string()
+    .regex(RUN_ID_PATTERN, 'previousRunId 格式必须为 r-YYYYMMDD-xxxx')
+    .optional(),
   parentSpecHash: z.string().min(1).optional(),
   planRecordId: z.string().min(1).optional(),
   depth: z.number().int().min(0).optional(),
@@ -93,13 +98,31 @@ export const RunRecordSchema = z.strictObject({
     .optional(),
   workspaceId: z.string().min(1).optional(),
 });
-export type RunRecord = z.infer<typeof RunRecordSchema>;
+export type RunRecord = z.infer<typeof RunRecordBaseSchema>;
+
+/** Normalizes legacy session-round records (parentRunId → previousRunId). */
+function normalizeLegacyRunRecord(value: unknown): unknown {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  if (
+    record.kind === 'session_round' &&
+    record.previousRunId === undefined &&
+    typeof record.parentRunId === 'string'
+  ) {
+    const { parentRunId, ...rest } = record;
+    return { ...rest, previousRunId: parentRunId };
+  }
+  return value;
+}
+
+export const RunRecordSchema = z.preprocess(normalizeLegacyRunRecord, RunRecordBaseSchema);
 
 export interface CreateRunRecordInput {
   readonly id: string;
   readonly kind: string;
   readonly sessionId?: string;
   readonly parentRunId?: string;
+  readonly previousRunId?: string;
   readonly parentSpecHash?: string;
   readonly planRecordId?: string;
   readonly depth?: number;
@@ -135,6 +158,7 @@ export function createRunRecord(input: CreateRunRecordInput): RunRecord {
   for (const key of [
     'sessionId',
     'parentRunId',
+    'previousRunId',
     'parentSpecHash',
     'planRecordId',
     'depth',
@@ -151,6 +175,21 @@ export function createRunRecord(input: CreateRunRecordInput): RunRecord {
     'error',
     'workspaceId',
   ] as const) {
+    if (key === 'parentRunId') {
+      // Session rounds use previous_run_id only; never let a legacy record's
+      // parentRunId re-enter the run tree on resume/continue finalization.
+      if (input.parentRunId !== undefined && input.kind !== 'session_round') {
+        record.parentRunId = input.parentRunId;
+      }
+      continue;
+    }
+    if (key === 'previousRunId') {
+      const previousRunId =
+        input.previousRunId ??
+        (input.kind === 'session_round' ? input.parentRunId : undefined);
+      if (previousRunId !== undefined) record.previousRunId = previousRunId;
+      continue;
+    }
     if (input[key] !== undefined) record[key] = input[key];
   }
   return RunRecordSchema.parse(record) as RunRecord;
@@ -365,11 +404,12 @@ export function indexRunRecord(owner: SqliteConnectionOwner, record: RunRecord):
   const parsed = RunRecordSchema.parse(record) as RunRecord;
   owner
     .prepare(
-      `INSERT INTO runs (id, session_id, parent_run_id, status, spec_id, spec_revision, spec_hash, record_json, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO runs (id, session_id, parent_run_id, previous_run_id, status, spec_id, spec_revision, spec_hash, record_json, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          session_id = excluded.session_id,
          parent_run_id = excluded.parent_run_id,
+         previous_run_id = excluded.previous_run_id,
          status = excluded.status,
          spec_id = excluded.spec_id,
          spec_revision = excluded.spec_revision,
@@ -381,6 +421,7 @@ export function indexRunRecord(owner: SqliteConnectionOwner, record: RunRecord):
       parsed.id,
       parsed.sessionId ?? null,
       parsed.parentRunId ?? null,
+      parsed.previousRunId ?? null,
       parsed.status,
       parsed.specId,
       parsed.specRevision ?? null,

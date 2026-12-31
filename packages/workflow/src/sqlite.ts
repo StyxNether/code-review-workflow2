@@ -491,7 +491,7 @@ export function openSqliteOwnerCount(): number {
 // Schema migrations (M1 base tables)
 // ---------------------------------------------------------------------------
 
-export const CURRENT_SCHEMA_VERSION = 6;
+export const CURRENT_SCHEMA_VERSION = 7;
 
 /** Tables created by workflow migrations (checkpoint tables are created by SqliteSaver.setup). */
 export const ALL_SQLITE_SCHEMA_TABLES = [
@@ -930,6 +930,25 @@ CREATE INDEX IF NOT EXISTS idx_role_memory_events_scope
   ON role_memory_events (role, scope, scope_id, line_no);
 `;
 
+const MIGRATION_7 = `
+ALTER TABLE runs ADD COLUMN previous_run_id TEXT;
+
+UPDATE runs
+SET previous_run_id = parent_run_id,
+    parent_run_id = NULL,
+    record_json = json_remove(
+      json_set(record_json, '$.previousRunId', json_extract(record_json, '$.parentRunId')),
+      '$.parentRunId'
+    )
+WHERE parent_run_id IS NOT NULL
+  AND json_valid(record_json)
+  AND json_extract(record_json, '$.kind') = 'session_round'
+  AND json_extract(record_json, '$.parentRunId') IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_runs_previous_run ON runs (previous_run_id);
+CREATE INDEX IF NOT EXISTS idx_runs_parent_run ON runs (parent_run_id);
+`;
+
 const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: MIGRATION_1 },
   { version: 2, sql: MIGRATION_2 },
@@ -937,6 +956,7 @@ const MIGRATIONS: readonly Migration[] = [
   { version: 4, sql: MIGRATION_4 },
   { version: 5, sql: MIGRATION_5 },
   { version: 6, sql: MIGRATION_6 },
+  { version: 7, sql: MIGRATION_7 },
 ];
 
 export interface MigrationResult {

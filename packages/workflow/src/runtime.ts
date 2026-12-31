@@ -2085,6 +2085,7 @@ function createAttemptApprovalHandler(
           prompt: `是否允许工具 ${request.tool}？`,
           payload: request,
           reason: request.purpose,
+          ...(request.signal !== undefined ? { signal: request.signal } : {}),
         }),
       );
       const signal = request.signal;

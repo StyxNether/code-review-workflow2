@@ -32,6 +32,7 @@ import {
   RunLockConflictError,
   RunLockService,
   SharedBudgetLedger,
+  startRunLockHeartbeat,
   StepJournalService,
   serializeError,
   type BudgetPort,
@@ -127,6 +128,7 @@ export interface WorkflowHostOptions {
   readonly specHash: string;
   readonly sessionId?: string;
   readonly parentRunId?: string;
+  readonly previousRunId?: string;
   readonly parentSpecHash?: string;
   readonly planRecordId?: string;
   readonly depth?: number;
@@ -170,28 +172,6 @@ const defaultApprovalProvider: UserApprovalProvider = () => ({
   reason: 'no_approval_provider',
   actor: 'system',
 });
-
-/**
- * Keeps an exclusive run lock fresh during long executions so a healthy run is
- * never mistaken for a stale (>30 min heartbeat) lock and preempted.
- */
-function startLockHeartbeat(
-  locks: RunLockService,
-  runId: string,
-  lockOwnerId: string,
-): ReturnType<typeof setInterval> {
-  const timer = setInterval(() => {
-    try {
-      locks.renew(runId, lockOwnerId);
-    } catch {
-      // Renewal failures are surfaced when the lock is next needed/released.
-    }
-  }, 60_000);
-  const handle = timer as { unref?: () => void };
-  handle.unref?.();
-  return timer;
-}
-
 
 /**
  * Sums already-settled child budget consumption from persisted work logs.
@@ -325,7 +305,8 @@ export function createWorkflowHost(options: WorkflowHostOptions): WorkflowHostBu
   const resolveRole =
     options.resolveRole ?? ((roleId: string) => options.spec.roles.find((role) => role.id === roleId));
   const resolveTemplate =
-    options.resolveTemplate ?? ((id: string) => getBuiltinTemplate(id));
+    options.resolveTemplate ??
+    ((id: string) => options.knownTemplates?.[id] ?? getBuiltinTemplate(id));
   const hostHolder: { current?: NodeRuntimeHost } = {};
   const inheritedChildRunOptions = (): Omit<ContinueWorkflowOptions, 'runId'> => {
     const current = hostHolder.current;
@@ -799,7 +780,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<RunWorkf
     options.lockOwnerId ?? `engine-${process.pid}-${randomBytes(4).toString('hex')}`;
   const locks = new RunLockService(options.owner, now);
   locks.acquire(runId, lockOwnerId);
-  const lockHeartbeat = startLockHeartbeat(locks, runId, lockOwnerId);
+  const lockHeartbeat = startRunLockHeartbeat(locks, runId, lockOwnerId);
   try {
     // Re-check under the exclusive lock: another process may have created the
     // same runId between the early check and lock acquisition.
@@ -874,6 +855,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<RunWorkf
       kind,
       ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
       ...(options.parentRunId !== undefined ? { parentRunId: options.parentRunId } : {}),
+      ...(options.previousRunId !== undefined ? { previousRunId: options.previousRunId } : {}),
       ...(options.parentSpecHash !== undefined ? { parentSpecHash: options.parentSpecHash } : {}),
       ...(options.planRecordId !== undefined ? { planRecordId: options.planRecordId } : {}),
       ...(options.depth !== undefined ? { depth: options.depth } : {}),
@@ -1001,6 +983,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<RunWorkf
       runId,
       ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
       ...(options.parentRunId !== undefined ? { parentRunId: options.parentRunId } : {}),
+      ...(options.previousRunId !== undefined ? { previousRunId: options.previousRunId } : {}),
       ...(options.parentSpecHash !== undefined ? { parentSpecHash: options.parentSpecHash } : {}),
       ...(options.planRecordId !== undefined ? { planRecordId: options.planRecordId } : {}),
       ...(options.depth !== undefined ? { depth: options.depth } : {}),
@@ -1050,7 +1033,7 @@ export async function resumeWorkflow(options: ResumeWorkflowOptions): Promise<Ru
     }
     throw error;
   }
-  const lockHeartbeat = startLockHeartbeat(locks, options.runId, lockOwnerId);
+  const lockHeartbeat = startRunLockHeartbeat(locks, options.runId, lockOwnerId);
   try {
     // Re-read and re-validate under the exclusive lock: a concurrent resume may
     // have completed the run while we waited for the lock.
@@ -1106,6 +1089,7 @@ export async function resumeWorkflow(options: ResumeWorkflowOptions): Promise<Ru
       runsRoot,
       ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
       ...(record.parentRunId !== undefined ? { parentRunId: record.parentRunId } : {}),
+      ...(record.previousRunId !== undefined ? { previousRunId: record.previousRunId } : {}),
       ...(record.parentSpecHash !== undefined ? { parentSpecHash: record.parentSpecHash } : {}),
       ...(record.planRecordId !== undefined ? { planRecordId: record.planRecordId } : {}),
       ...(record.depth !== undefined ? { depth: record.depth } : {}),
@@ -1205,6 +1189,7 @@ export async function resumeWorkflow(options: ResumeWorkflowOptions): Promise<Ru
       runId: options.runId,
       ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
       ...(record.parentRunId !== undefined ? { parentRunId: record.parentRunId } : {}),
+      ...(record.previousRunId !== undefined ? { previousRunId: record.previousRunId } : {}),
       ...(record.parentSpecHash !== undefined ? { parentSpecHash: record.parentSpecHash } : {}),
       ...(record.planRecordId !== undefined ? { planRecordId: record.planRecordId } : {}),
       ...(record.depth !== undefined ? { depth: record.depth } : {}),
@@ -1274,7 +1259,7 @@ export async function continueWorkflow(
     }
     throw error;
   }
-  const lockHeartbeat = startLockHeartbeat(locks, options.runId, lockOwnerId);
+  const lockHeartbeat = startRunLockHeartbeat(locks, options.runId, lockOwnerId);
   try {
     // Re-read state/spec/hashes under the exclusive lock so concurrent callers
     // cannot double-execute a run that changed status before we acquired it.
@@ -1305,6 +1290,7 @@ export async function continueWorkflow(
       runsRoot,
       ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
       ...(record.parentRunId !== undefined ? { parentRunId: record.parentRunId } : {}),
+      ...(record.previousRunId !== undefined ? { previousRunId: record.previousRunId } : {}),
       ...(record.parentSpecHash !== undefined ? { parentSpecHash: record.parentSpecHash } : {}),
       ...(record.planRecordId !== undefined ? { planRecordId: record.planRecordId } : {}),
       ...(record.depth !== undefined ? { depth: record.depth } : {}),
@@ -1356,6 +1342,7 @@ export async function continueWorkflow(
         runId: options.runId,
         ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
         ...(record.parentRunId !== undefined ? { parentRunId: record.parentRunId } : {}),
+        ...(record.previousRunId !== undefined ? { previousRunId: record.previousRunId } : {}),
         ...(record.parentSpecHash !== undefined ? { parentSpecHash: record.parentSpecHash } : {}),
         ...(record.planRecordId !== undefined ? { planRecordId: record.planRecordId } : {}),
         ...(record.depth !== undefined ? { depth: record.depth } : {}),
@@ -1415,6 +1402,7 @@ export async function continueWorkflow(
       runId: options.runId,
       ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
       ...(record.parentRunId !== undefined ? { parentRunId: record.parentRunId } : {}),
+      ...(record.previousRunId !== undefined ? { previousRunId: record.previousRunId } : {}),
       ...(record.parentSpecHash !== undefined ? { parentSpecHash: record.parentSpecHash } : {}),
       ...(record.planRecordId !== undefined ? { planRecordId: record.planRecordId } : {}),
       ...(record.depth !== undefined ? { depth: record.depth } : {}),
@@ -1447,7 +1435,7 @@ export async function continueWorkflow(
 export interface RestartFromVersionOptions
   extends Omit<
     RunWorkflowOptions,
-    'spec' | 'runId' | 'input' | 'parentRunId' | 'parentSpecHash' | 'seedVersions' | 'sessionId'
+    'spec' | 'runId' | 'input' | 'parentRunId' | 'previousRunId' | 'parentSpecHash' | 'seedVersions' | 'sessionId'
   > {
   /** Parent run to restart from (new run id is generated or passed as newRunId). */
   readonly parentRunId: string;
@@ -1801,4 +1789,3 @@ export async function restartFromVersion(
     },
   };
 }
-

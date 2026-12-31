@@ -611,6 +611,12 @@ function bridgeApprovalHandler(
     const purpose = request.purpose ?? toolDescriptions.get(request.tool);
     const controller = new AbortController();
     pendingControllers.set(context.approval.id, controller);
+    const contextSignal = context.signal;
+    const onContextAbort = (): void => {
+      controller.abort(contextSignal?.reason);
+    };
+    if (contextSignal?.aborted === true) controller.abort(contextSignal.reason);
+    else contextSignal?.addEventListener('abort', onContextAbort, { once: true });
     try {
       const response = await h2Handler({
         toolCallId,
@@ -631,6 +637,7 @@ function bridgeApprovalHandler(
         ...(response.reason !== undefined ? { reason: response.reason } : {}),
       };
     } finally {
+      contextSignal?.removeEventListener('abort', onContextAbort);
       pendingControllers.delete(context.approval.id);
     }
   };

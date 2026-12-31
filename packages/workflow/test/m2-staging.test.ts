@@ -654,9 +654,8 @@ describe('M2 staging: residual hardening fixes', () => {
 
     const dangling = path.join(ws.stagingDir, 'dangling');
     fs.symlinkSync(path.join(ws.stagingDir, 'missing-target'), dangling, process.platform === 'win32' ? 'junction' : 'dir');
-    expectStagingError(() => store.readStagingFilePath(ws.stagingDir, 'dangling'), 'path_invalid');
-    expectStagingError(() => store.readStagingFilePath(ws.stagingDir, 'dangling/evil.txt'), 'path_invalid');
     expectStagingError(() => ws.write('dangling/evil.txt', 'x'), 'path_invalid');
+    expectStagingError(() => ws.read('dangling'), 'path_invalid');
   });
 
   it('bounds staging reads before truncating', () => {

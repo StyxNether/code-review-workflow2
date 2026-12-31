@@ -205,6 +205,26 @@ describe('run records, logs and degraded loading', () => {
     expect(() =>
       RunRecordSchema.parse({ ...record, extra: true }),
     ).toThrow();
+    // Legacy session-round parentRunId is normalized to previousRunId so it
+    // cannot re-enter the run tree on resume/continue.
+    const legacySessionRound = createRunRecord({
+      id: 'r-20260101-1234',
+      kind: 'session_round',
+      sessionId: 's-20260101-ffff',
+      parentRunId: 'r-20251231-0001',
+      specId: 'x',
+      specHash: 'h',
+    });
+    expect(legacySessionRound.previousRunId).toBe('r-20251231-0001');
+    expect(legacySessionRound.parentRunId).toBeUndefined();
+    const legacyDisk = RunRecordSchema.parse({
+      ...runRecord(),
+      kind: 'session_round',
+      sessionId: 's-20260101-ffff',
+      parentRunId: 'r-20251231-0001',
+    });
+    expect(legacyDisk.previousRunId).toBe('r-20251231-0001');
+    expect(legacyDisk.parentRunId).toBeUndefined();
   });
 
   it('writes run.json and degrades from log.jsonl when it is corrupt or missing', () => {

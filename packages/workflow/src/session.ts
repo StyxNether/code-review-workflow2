@@ -36,7 +36,11 @@ import {
   type RoundsMode,
 } from './rounds.js';
 import { VersionStore, type SeededVersionSpec } from './staging.js';
-import { RunLockConflictError, RunLockService } from './persistence.js';
+import {
+  RunLockConflictError,
+  RunLockService,
+  startRunLockHeartbeat,
+} from './persistence.js';
 import type { SqliteConnectionOwner } from './sqlite.js';
 import type { CoreRuntimePort, ToolDefinition } from './core-port.js';
 import type { MemoryNodeHooks, UserApprovalProvider } from './runtime.js';
@@ -474,7 +478,7 @@ export class SessionService {
     readonly spec: WorkflowSpec;
     readonly runId: string;
     readonly sessionId: string;
-    readonly parentRunId?: string;
+    readonly previousRunId?: string;
     readonly kind: string;
     readonly runInput: Record<string, unknown>;
     readonly seedVersions: readonly SeededVersionSpec[];
@@ -541,7 +545,7 @@ export class SessionService {
       runId: input.runId,
       kind: input.kind,
       sessionId: input.sessionId,
-      ...(input.parentRunId !== undefined ? { parentRunId: input.parentRunId } : {}),
+      ...(input.previousRunId !== undefined ? { previousRunId: input.previousRunId } : {}),
       input: input.runInput,
       ...(input.seedVersions.length > 0 ? { seedVersions: input.seedVersions } : {}),
       ...(input.seedFiles !== undefined && input.seedFiles.length > 0
@@ -600,15 +604,7 @@ export class SessionService {
       }
       throw error;
     }
-    const heartbeat = setInterval(() => {
-      try {
-        locks.renew(lockKey, lockOwnerId);
-      } catch {
-        // Renewal failures are non-fatal; the lock is still released below.
-      }
-    }, 60_000);
-    const timer = heartbeat as { unref?: () => void };
-    timer.unref?.();
+    const heartbeat = startRunLockHeartbeat(locks, lockKey, lockOwnerId);
     try {
       return await this.runRoundLocked(options, cliRound);
     } finally {
@@ -731,7 +727,7 @@ export class SessionService {
         spec: chatSpec,
         runId,
         sessionId: session.id,
-        ...(previousRound !== undefined ? { parentRunId: previousRound.runId } : {}),
+        ...(previousRound !== undefined ? { previousRunId: previousRound.runId } : {}),
         kind: 'session_round',
         runInput,
         seedVersions,
@@ -872,7 +868,7 @@ export class SessionService {
       ...(nextLatest !== undefined
         ? { latestVersion: nextLatest.versionName, latestVersionRunId: nextLatest.runId }
         : {}),
-      ...(previousRound !== undefined ? { parentRunId: previousRound.runId } : {}),
+      ...(previousRound !== undefined ? { previousRunId: previousRound.runId } : {}),
       ...(degraded ? { degraded: true } : {}),
       ...(degradationReason !== undefined ? { degradationReason } : {}),
       maxIterations: effectiveRounds,

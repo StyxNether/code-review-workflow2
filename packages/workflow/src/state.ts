@@ -275,7 +275,7 @@ export function mergeFindingsReducer(left: unknown, right: unknown): FindingsSta
   const rightState = normalizeFindingsState(right, 'right');
   const entries = new Map<string, { index: number; entry: FindingEntry }>();
   let ordinal = 0;
-  const consume = (source: Finding[], viewsFallback: boolean): void => {
+  const consume = (source: Finding[]): void => {
     const sortedSource = [...source].sort((leftRaw, rightRaw) => {
       const leftLoc = isRecord(leftRaw) && typeof leftRaw.location === 'string' ? leftRaw.location : '';
       const rightLoc = isRecord(rightRaw) && typeof rightRaw.location === 'string' ? rightRaw.location : '';
@@ -309,7 +309,6 @@ export function mergeFindingsReducer(left: unknown, right: unknown): FindingsSta
         entry.suggestion = raw.suggestion;
       }
       if (typeof raw.uncertain === 'boolean') entry.uncertain = raw.uncertain;
-      void viewsFallback;
       const key = canonicalJson([location, issue]);
       const existing = entries.get(key);
       if (existing === undefined) {
@@ -320,8 +319,8 @@ export function mergeFindingsReducer(left: unknown, right: unknown): FindingsSta
       }
     }
   };
-  consume(leftState.findings, false);
-  consume(rightState.findings, true);
+  consume(leftState.findings);
+  consume(rightState.findings);
   const ordered = [...entries.values()].sort((a, b) => {
     if (a.index !== b.index) return a.index - b.index;
     if (a.entry.location !== b.entry.location) {

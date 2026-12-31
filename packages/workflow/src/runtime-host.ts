@@ -104,6 +104,8 @@ export interface UserApprovalRequest {
   readonly sha256?: string;
   readonly size?: number;
   readonly reason?: string;
+  /** Aborted when the runtime cancels/times out this approval waiter. */
+  readonly signal?: AbortSignal;
 }
 
 export interface UserApprovalDecision {

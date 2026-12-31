@@ -316,8 +316,3 @@ export interface StagingCommitResult {
 export function manifestArtifactRef(result: StagingCommitResult): ArtifactRef {
   return { kind: 'version', ref: result.version, sha256: result.fingerprint };
 }
-
-/** Builds a safe ArtifactRef for a manifest file reference. */
-export function manifestRefFromDirectory(versionName: string, manifest: VersionManifest): ArtifactRef {
-  return { kind: 'manifest', ref: `${versionName}/manifest.json`, sha256: manifest.fingerprint };
-}

@@ -1,7 +1,9 @@
 /**
  * Round setting validation and precedence (Design §6.3/§11/§14):
  * CLI 0–10, config `0 ≤ default ≤ limit ≤ 20`, message-extracted values are
- * clamped to 10 with an explicit annotation. Precedence for the round count:
+ * clamped to 10 with an explicit annotation. `limit` is a config-consistency
+ * bound only (default ≤ limit), not an execution cap for CLI/message values.
+ * Precedence for the round count:
  * CLI > message extraction > current session > config default > built-in 3.
  */
 

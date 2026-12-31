@@ -756,6 +756,17 @@ describe('M4 sqlite migration v4/v5', () => {
     const owner = getSqliteOwner(path.join(dir, 'upgrade.sqlite'));
     owner.raw.exec(`
       CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+      CREATE TABLE runs (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        parent_run_id TEXT,
+        status TEXT NOT NULL,
+        spec_id TEXT NOT NULL,
+        spec_revision TEXT,
+        spec_hash TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
       CREATE TABLE run_locks (
         run_id TEXT PRIMARY KEY,
         owner_id TEXT NOT NULL,
@@ -800,7 +811,7 @@ describe('M4 sqlite migration v4/v5', () => {
     expect(result).toMatchObject({
       fromVersion: 3,
       toVersion: CURRENT_SCHEMA_VERSION,
-      applied: [4, 5, 6],
+      applied: [4, 5, 6, 7],
     });
     const revisionColumns = (
       owner.prepare('PRAGMA table_info(spec_revisions)').all() as Array<{ name: string }>

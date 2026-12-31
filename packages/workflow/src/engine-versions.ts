@@ -15,7 +15,9 @@ export function collectRunTreeIds(owner: SqliteConnectionOwner, rootRunId: strin
   const visited = new Set<string>([rootRunId]);
   const ordered: string[] = [rootRunId];
   let frontier = [rootRunId];
-  for (let depth = 0; depth < 8 && frontier.length > 0; depth += 1) {
+  // The visited set breaks cycles; no artificial depth cap (deep/restarted
+  // trees must stay fully visible to artifact verification and restarts).
+  while (frontier.length > 0) {
     const next: string[] = [];
     for (const parentId of frontier) {
       const rows = owner

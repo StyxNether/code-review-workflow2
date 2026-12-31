@@ -86,7 +86,7 @@ function listDescendantWorkLogs(owner: SqliteConnectionOwner, rootRunId: string)
   const records: WorkLogRecord[] = [];
   const visited = new Set<string>([rootRunId]);
   let frontier = [rootRunId];
-  for (let depth = 0; depth < 8 && frontier.length > 0; depth += 1) {
+  while (frontier.length > 0) {
     const next: string[] = [];
     for (const parentId of frontier) {
       const rows = owner
@@ -165,6 +165,7 @@ export function finalizeRun(input: {
   readonly runId: string;
   readonly sessionId?: string;
   readonly parentRunId?: string;
+  readonly previousRunId?: string;
   readonly parentSpecHash?: string;
   readonly planRecordId?: string;
   readonly depth?: number;
@@ -233,6 +234,7 @@ export function finalizeRun(input: {
     kind: input.kind,
     ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
     ...(input.parentRunId !== undefined ? { parentRunId: input.parentRunId } : {}),
+    ...(input.previousRunId !== undefined ? { previousRunId: input.previousRunId } : {}),
     ...(input.parentSpecHash !== undefined ? { parentSpecHash: input.parentSpecHash } : {}),
     ...(input.planRecordId !== undefined ? { planRecordId: input.planRecordId } : {}),
     ...(input.depth !== undefined ? { depth: input.depth } : {}),

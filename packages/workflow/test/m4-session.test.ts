@@ -154,7 +154,7 @@ describe('M4 sessions: multi-round orchestration', () => {
       roundNo: 2,
       selectedWorkflow: 'review-fix-loop',
       status: 'completed',
-      parentRunId: 'r-20260406-0001',
+      previousRunId: 'r-20260406-0001',
       latestVersion: 'code_v1',
     });
     expect(round2.round.selectionReason).toContain('review-fix-loop');
@@ -187,7 +187,7 @@ describe('M4 sessions: multi-round orchestration', () => {
       roundsMode: 'exact',
       roundsSource: 'message',
       roundsModeSource: 'intent',
-      parentRunId: 'r-20260406-0003',
+      previousRunId: 'r-20260406-0003',
     });
     expect(round4.round.degraded).toBeUndefined();
     const round4Locations = listVersionLocationsForRunTree(
@@ -238,12 +238,14 @@ describe('M4 sessions: multi-round orchestration', () => {
         kind: string;
         status: string;
         parentRunId?: string;
+        previousRunId?: string;
       };
       expect(runRecord.sessionId).toBe(sessionId);
       expect(runRecord.kind).toBe('session_round');
       expect(runRecord.status).toBe('completed');
+      expect(runRecord.parentRunId).toBeUndefined();
       if (round.roundNo > 1) {
-        expect(runRecord.parentRunId).toBe(saved.rounds[round.roundNo - 2]!.runId);
+        expect(runRecord.previousRunId).toBe(saved.rounds[round.roundNo - 2]!.runId);
       }
       expect(fs.existsSync(path.join(runDir, 'worklogs'))).toBe(true);
       expect(fs.existsSync(path.join(runDir, 'state.json'))).toBe(true);
@@ -285,6 +287,63 @@ describe('M4 sessions: multi-round orchestration', () => {
     // The orchestrator listed session-scoped tool-less role and never parallel review.
     expect(model.callCount).toBe(17);
     expect(service.listSessions().map((item) => item.id)).toEqual([sessionId]);
+  });
+
+  it('keeps session-round lineage out of the run tree across more than eight rounds', async () => {
+    const env = setupEnv();
+    const replies = Array.from({ length: 10 }, (_, index) => ({
+      content: fence({ intent: 'ask', reply: `第 ${String(index + 1)} 轮回复` }),
+    }));
+    const model = new ScriptedChatModel(replies);
+    const { service } = makeService(env, model);
+    let sessionId: string | undefined;
+    const runIds: string[] = [];
+    for (let index = 0; index < 10; index += 1) {
+      const round = await service.runRound({
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        message: `第 ${String(index + 1)} 条消息`,
+        runId: `r-20260407-${String(index + 1).padStart(4, '0')}`,
+      });
+      sessionId = round.session.id;
+      runIds.push(round.round.runId);
+      expect(round.round).toMatchObject({
+        roundNo: index + 1,
+        ...(index > 0 ? { previousRunId: runIds[index - 1] } : {}),
+      });
+      expect(round.round.parentRunId).toBeUndefined();
+    }
+    const rows = env.owner
+      .prepare('SELECT id, parent_run_id, previous_run_id FROM runs ORDER BY id ASC')
+      .all() as Array<{ id: string; parent_run_id: string | null; previous_run_id: string | null }>;
+    expect(rows).toHaveLength(10);
+    for (let index = 0; index < rows.length; index += 1) {
+      expect(rows[index]!.parent_run_id).toBeNull();
+      expect(rows[index]!.previous_run_id).toBe(index === 0 ? null : runIds[index - 1]);
+    }
+    const saved = service.readSession(sessionId!)!;
+    expect(saved.rounds).toHaveLength(10);
+    expect(saved.rounds[9]!.previousRunId).toBe(runIds[8]);
+  });
+
+  it('walks nested run trees deeper than eight levels without truncation', () => {
+    const env = setupEnv();
+    const insertRun = env.owner.prepare(
+      `INSERT INTO runs (id, session_id, parent_run_id, status, spec_id, spec_revision, spec_hash, record_json, updated_at)
+       VALUES (?, NULL, ?, 'completed', 's', NULL, 'h', '{}', '2026-01-01T00:00:00.000Z')`,
+    );
+    const ids = Array.from({ length: 12 }, (_, index) => `r-20260101-d${String(index + 1).padStart(3, '0')}`);
+    for (let index = 0; index < ids.length; index += 1) {
+      insertRun.run(ids[index]!, index === 0 ? null : ids[index - 1]!);
+    }
+    env.owner
+      .prepare(
+        `INSERT INTO code_versions (run_id, version_name, version_no, fingerprint, manifest_json, created_at)
+         VALUES (?, 'code_v1', 1, 'fp-deep', '{}', '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(ids[ids.length - 1]!);
+    const locations = listVersionLocationsForRunTree(env.owner, env.runsRoot, ids[0]!);
+    expect(locations).toHaveLength(1);
+    expect(locations[0]).toMatchObject({ runId: ids[ids.length - 1], versionName: 'code_v1' });
   });
 
   it('degrades invalid orchestrator output in a session round to an ask reply after one retry', async () => {
@@ -560,7 +619,7 @@ describe('M4 sessions: resume, memory index and settings', () => {
       latestVersion: 'code_v1',
       maxIterations: 2,
       roundsSource: 'session',
-      parentRunId: 'r-20260406-0008',
+      previousRunId: 'r-20260406-0008',
     });
     expect(round2.run.versions.map((v) => v.versionName)).toEqual(
       expect.arrayContaining(['code_v1', 'code_base']),

@@ -49,6 +49,9 @@ export const SessionRoundRecordSchema = z.strictObject({
   baseVersion: z.string().min(1).optional(),
   latestVersion: z.string().min(1).optional(),
   latestVersionRunId: z.string().regex(RUN_ID_PATTERN).optional(),
+  /** Current session-round previous-round link (does not imply a run-tree parent). */
+  previousRunId: z.string().regex(RUN_ID_PATTERN).optional(),
+  /** Legacy session-round field kept for reading existing session files. */
   parentRunId: z.string().regex(RUN_ID_PATTERN).optional(),
   degraded: z.boolean().optional(),
   degradationReason: z.string().optional(),

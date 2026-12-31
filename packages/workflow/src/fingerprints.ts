@@ -152,8 +152,3 @@ export function canonicalMessageRecord(message: CanonicalMessageShape): Canonica
 export function hashHistoryMessages(messages: readonly CanonicalMessageShape[]): string {
   return sha256CanonicalJson(messages.map((message) => canonicalMessageRecord(message)));
 }
-
-/** Content hash of a compaction summary block. */
-export function hashSummaryText(summary: string): string {
-  return sha256CanonicalJson({ summary });
-}

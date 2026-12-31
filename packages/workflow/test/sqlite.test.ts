@@ -125,7 +125,9 @@ describe('SQLite single connection owner', () => {
     migrateSqliteSchema(setupOwner);
     setupOwner.exec('ALTER TABLE run_locks DROP COLUMN owner_pid');
     setupOwner.exec('ALTER TABLE run_locks DROP COLUMN owner_host');
-    setupOwner.prepare('DELETE FROM schema_migrations WHERE version >= ?').run(CURRENT_SCHEMA_VERSION - 1);
+    setupOwner.exec('DROP INDEX idx_runs_previous_run');
+    setupOwner.exec('ALTER TABLE runs DROP COLUMN previous_run_id');
+    setupOwner.prepare('DELETE FROM schema_migrations WHERE version >= ?').run(CURRENT_SCHEMA_VERSION - 2);
     setupOwner.close();
 
     const first = new SqliteConnectionOwner(dbPath);
@@ -150,7 +152,7 @@ describe('SQLite single connection owner', () => {
     });
     const result = migrateSqliteSchema(proxied);
     expect(simulated).toBe(true);
-    expect(result.fromVersion).toBe(CURRENT_SCHEMA_VERSION - 2);
+    expect(result.fromVersion).toBe(CURRENT_SCHEMA_VERSION - 3);
     expect(result.applied).toEqual([]);
     expect(result.toVersion).toBe(CURRENT_SCHEMA_VERSION);
     const columns = second.prepare('PRAGMA table_info(run_locks)').all() as Array<{ name: string }>;
@@ -225,10 +227,12 @@ describe('SQLite single connection owner', () => {
       1,
       '{}',
     );
-    owner.prepare('DELETE FROM schema_migrations WHERE version = ?').run(CURRENT_SCHEMA_VERSION);
+    owner.exec('DROP INDEX idx_runs_previous_run');
+    owner.exec('ALTER TABLE runs DROP COLUMN previous_run_id');
+    owner.prepare('DELETE FROM schema_migrations WHERE version >= 6').run();
     const migrated = migrateSqliteSchema(owner);
-    expect(migrated.fromVersion).toBe(CURRENT_SCHEMA_VERSION - 1);
-    expect(migrated.applied).toEqual([CURRENT_SCHEMA_VERSION]);
+    expect(migrated.fromVersion).toBe(5);
+    expect(migrated.applied).toEqual([6, 7]);
     expect(owner.prepare('SELECT COUNT(*) AS count FROM role_memory_events').get()).toEqual({ count: 1 });
     insert.run(
       'reviewer',
@@ -262,6 +266,77 @@ describe('SQLite single connection owner', () => {
         '{}',
       ),
     ).toThrow(/UNIQUE/);
+    owner.close();
+  });
+
+
+  it('migrates session-round run lineage from parent_run_id to previous_run_id (migration v7)', () => {
+    const dbPath = path.join(makeTempDir(), 'migrate-v7.sqlite');
+    const owner = new SqliteConnectionOwner(dbPath);
+    owner.exec(`
+      CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+      CREATE TABLE runs (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        parent_run_id TEXT,
+        status TEXT NOT NULL,
+        spec_id TEXT NOT NULL,
+        spec_revision TEXT,
+        spec_hash TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    owner.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (6, ?)').run('2026-01-01T00:00:00.000Z');
+    const previous = {
+      recordVersion: 1,
+      id: 'r-20260101-0001',
+      kind: 'run',
+      status: 'completed',
+      specId: 's',
+      specHash: 'h',
+      startedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const sessionRound = {
+      ...previous,
+      id: 'r-20260101-0002',
+      kind: 'session_round',
+      sessionId: 's-20260101-abcd',
+      parentRunId: 'r-20260101-0001',
+    };
+    const child = {
+      ...previous,
+      id: 'r-20260101-0003',
+      kind: 'subworkflow',
+      parentRunId: 'r-20260101-0002',
+    };
+    const insert = owner.prepare(
+      'INSERT INTO runs (id, session_id, parent_run_id, status, spec_id, spec_hash, record_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    insert.run(previous.id, null, null, 'completed', 's', 'h', JSON.stringify(previous), '2026-01-01T00:00:00.000Z');
+    insert.run(sessionRound.id, sessionRound.sessionId, previous.id, 'completed', 's', 'h', JSON.stringify(sessionRound), '2026-01-01T00:00:00.000Z');
+    insert.run(child.id, sessionRound.sessionId, sessionRound.id, 'completed', 's', 'h', JSON.stringify(child), '2026-01-01T00:00:00.000Z');
+
+    const migrated = migrateSqliteSchema(owner);
+    expect(migrated.applied).toEqual([7]);
+    const rows = owner.prepare('SELECT id, parent_run_id, previous_run_id, record_json FROM runs ORDER BY id').all() as Array<{
+      id: string;
+      parent_run_id: string | null;
+      previous_run_id: string | null;
+      record_json: string;
+    }>;
+    expect(rows.find((row) => row.id === sessionRound.id)).toMatchObject({
+      parent_run_id: null,
+      previous_run_id: previous.id,
+    });
+    const migratedRecord = JSON.parse(rows.find((row) => row.id === sessionRound.id)!.record_json) as Record<string, unknown>;
+    expect(migratedRecord.previousRunId).toBe(previous.id);
+    expect(migratedRecord.parentRunId).toBeUndefined();
+    // True child runs keep parent_run_id and never inherit the session link.
+    expect(rows.find((row) => row.id === child.id)).toMatchObject({
+      parent_run_id: sessionRound.id,
+      previous_run_id: null,
+    });
     owner.close();
   });
 

@@ -24,6 +24,7 @@ import {
   resolveReviewExitCode,
   resolveRunExitCode,
   restartFromVersion,
+  RunRecordSchema,
   resumeWorkflow,
   runWorkflow,
   sha256Buffer,
@@ -197,6 +198,57 @@ describe('M4 continue: pending approvals, lock and conflict semantics', () => {
     await expect(
       continueWorkflow({ owner, core: resumeCore, runsRoot, runId: 'r-20260408-ffff' }),
     ).rejects.toMatchObject({ name: 'RunControlError', code: 'not_found' });
+  });
+
+  it('keeps previousRunId when continue finalizes a crashed running run with an interrupt checkpoint', async () => {
+    const { dir, owner, runsRoot } = setupEnv();
+    const runId = 'r-20260408-0025';
+    const core: CoreRuntimePort = createFakeCoreRuntime({
+      llm: new ScriptedChatModel([]),
+      appHome: dir,
+    });
+    const run = await runWorkflow({
+      spec: approvalSpec(),
+      owner,
+      core,
+      runsRoot,
+      runId,
+      kind: 'session_round',
+      sessionId: 's-20260408-0001',
+      previousRunId: 'r-20260408-0001',
+      interactionMode: 'interactive',
+    });
+    expect(run.status).toBe('interrupted');
+    const runDir = path.join(runsRoot, runId);
+    const record = RunRecordSchema.parse(
+      JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8')),
+    );
+    const crashed = RunRecordSchema.parse({ ...record, status: 'running' });
+    writeRunRecord(runDir, crashed);
+    indexRunRecord(owner, crashed);
+    const continued = await continueWorkflow({
+      owner,
+      core,
+      runsRoot,
+      runId,
+      interactionMode: 'interactive',
+    });
+    expect(continued.status).toBe('interrupted');
+    const after = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8')) as {
+      status: string;
+      previousRunId?: string;
+      parentRunId?: string;
+    };
+    expect(after).toMatchObject({
+      status: 'interrupted',
+      previousRunId: 'r-20260408-0001',
+    });
+    expect(after.parentRunId).toBeUndefined();
+    expect(
+      owner
+        .prepare('SELECT parent_run_id, previous_run_id FROM runs WHERE id = ?')
+        .get(runId),
+    ).toEqual({ parent_run_id: null, previous_run_id: 'r-20260408-0001' });
   });
 
   it('throws a control error for a crashed run with no checkpoint instead of marking it failed', async () => {

@@ -1000,10 +1000,6 @@ export * from './budget-ledger.js';
 
 export * from './run-locks.js';
 
-export function errorCategoryOf(error: unknown): ErrorCategory {
-  if (error instanceof NodeExecutionError) return error.category;
-  return 'fatal';
-}
 
 export function serializeError(error: unknown): {
   code: string;
