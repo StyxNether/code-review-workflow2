@@ -67,7 +67,7 @@
 | 配置 | 复用 core 配置（`~/.crw2/models.json`、`settings.json`、`CRW2_*` 环境变量、预设、思考挡位、key 存储与自检）；轮次约束与 Web/CLI 语义一致；旧 `~/.crw` models/settings 幂等导入 |
 | Web | 运行/会话列表与详情、实时工作流图、时间线、节点详情（输入/输出/工具/日志/usage/缓存）、变更与 diff、findings/fixes、角色记忆、设置、审批（删除/人工确认/高风险命令）、Spec/计划/补丁与修订历史查看/审批 |
 | CLI | `crw2`：`serve`、`run`、`chat`、`review`、`runs`、`sessions`、`show`、`continue`、`restart-from-version`（兼容别名 `resume`）、`graph`、`config`、`eval`、`uninstall`；保留退出码约定与旧版 parity（§2.4） |
-| 测试 | Vitest 单测/契约/引擎集成/崩溃恢复/SQLite 并发（假 LLM、假节点、fake `CoreRuntimePort`）、fixture 黄金用例、Playwright 关键路径、eval 报告；无真实网络 |
+| 测试 | Vitest 单测/契约/引擎集成/崩溃恢复/SQLite 并发（假 LLM、假节点、fake `CoreRuntimePort`）、`eval/cases` 与脚本化端到端夹具、Playwright 关键路径、eval 报告；无真实网络 |
 
 ### 2.2 Should
 
@@ -121,9 +121,12 @@ code-review-workflow2/
   scripts/
     sync-agent-core.mjs    # 从 H1 仓库/本地路径同步 vendor/agent-core 并重写 VENDOR.json
     verify-vendor.mjs      # 校验 vendor 与 VENDOR.json 一致
+    vitest-setup-no-network.ts  # Vitest worker 网络拦截（仅放行 loopback）
   docs/Design.md
   README.md
 ```
+
+> 模块拆分说明：`packages/workflow/src` 与 `packages/server/src` 按域拆分为多个模块（workflow：`spec-schema`/`spec`/`compiler`/`conditions`/`state`、`context-*`/`memory-*`/`records-*`/`runtime-*`/`engine-*`/`staging-*`、`sqlite`/`persistence`/`plans`/`spec-patches`/`workflow-registry` 等；server：`app`/`context`/`http`/`errors`/`guards`/`sse`/`static`/`report`/`run-detail`/`workflows-registry` 与 `routes/*`）。下文提到的文件名是职责入口的代表；新增/拆分以实际模块为准。
 
 依赖方向：
 
@@ -225,20 +228,22 @@ sequenceDiagram
 
 ## 5. 工作流 Spec 与编译器
 
-### 5.1 Spec 结构（摘要；完整 schema 由 `workflow/spec.ts` Zod 定义为准）
+### 5.1 Spec 结构（摘要；完整 schema 由 `workflow/spec-schema.ts` Zod 定义、经 `workflow/spec.ts` 重导出并做语义校验为准）
 
 ```ts
 interface WorkflowSpec {
   specVersion: 1;
   id: string; name: string; description?: string;
-  roles: RoleSpec[];           // 引用内置或定义覆盖（promptId/tools/permission/memoryScope/model）
+  roles: RoleSpec[];           // 引用内置或定义覆盖（id/prompt/promptRef/promptVersion/tools/permissions/memory/model/thinking/orchestration）
   nodes: NodeSpec[];           // 按 type 判别的联合（Zod discriminatedUnion）
   edges: EdgeSpec[];           // from -> to, when?（命名条件/受控表达式）, label?
   entry: string;               // 起始节点
   limits: {
     maxNodeExecutions?: number; maxFixRounds?: number; maxToolRounds?: number;
     maxTotalTokens?: number; maxSteps?: number; maxDepth?: number;
+    maxSubworkflowDepth?: number; timeoutMs?: number;
   };
+  state?: Record<string, StateKeySpec>; // 声明的 state key/reducer/type/initial；引擎控制键自动合并
   orchestration?: {
     allowedTemplates: string[];
     allowedNodeTypes: NodeType[];
@@ -273,7 +278,7 @@ type NodeSpec =
 ```ts
 interface AgentNodeConfig { maxToolRounds?: number; model?: string; thinking?: string; compactionThreshold?: number; memoryWrite?: boolean; baseVersion?: string; }
 interface ToolNodeConfig { params: RegisteredToolParams }   // 每个注册 tool 声明的具体 Zod 参数类型，无通配对象
-interface GateNodeConfig { namedCondition?: 'clean' | 'not_clean' | 'limit_reached' | 'needs_fix' | 'exact_mode'; expression?: string; }
+interface GateNodeConfig { namedCondition?: 'clean' | 'not_clean' | 'limit_reached' | 'needs_fix' | 'exact_mode' | 'approved' | 'denied' | 'interrupted' | 'always'; expression?: string; }
 interface MergeNodeConfig { dedupeBy?: ['location', 'issue']; severityOrder?: ['严重', '一般', '建议']; }
 interface ApprovalNodeConfig { approvalKind: 'delete' | 'manual' | 'command'; autoPolicy?: 'never' | 'policy_allowed'; timeoutMs?: number; }
 interface SubworkflowNodeConfig { depthLimit?: number; budget?: NodeBudget; }
@@ -288,7 +293,7 @@ interface OrchestratorNodeConfig { mode: 'route' | 'plan'; planContract: 'Orches
 - 条件边使用**命名条件**（`when: 'clean' | 'not_clean' | 'limit_reached' | 'needs_fix' | ...`，由引擎注册的条件函数表求值；或受控表达式 `state.fixRounds < state.maxIterations` 的安全求值器）；禁止任意 JS 代码。
 - 校验（编译前）：节点 id 唯一、边端点存在、entry 合法、必填 role 存在、节点 config 按类型严格校验、条件名已注册、循环必须有上限、并行分支写入 key 与 reducer 冲突检查（§5.3）、预算上限、契约存在性、工具子集合法（属于 core 注册工具且被角色允许）、orchestration 白名单/上限合法（`allowedTemplates`/`allowedNodeTypes`/`allowedNodes` 必须引用已注册项）；可读错误列表。
 - 编译输出：LangGraph `StateGraph`（按 key 声明的 reducer 的 `State`）+ 节点包装器（统一处理工作日志/重试/超时/取消/usage/预算）+ 条件路由函数 + checkpointer 配置；同时输出 mermaid 与编译产物哈希（`specHash`）。
-- 内置模板（`templates/`）：
+- 内置模板（`templates.ts`）：
   1. `review-fix-loop`：`encode`（需求输入）或 `ingest`（既有代码）→ `review` → `gate(clean/limit)` → `fix` → `review` 循环；
   2. `parallel-review`：`review_correctness` ∥ `review_security` → `merge_reviews` → `fix` → 双审循环；
   3. `single-review`：输入代码/需求 → `review` → 结束（`crw2 review` 用）；
@@ -436,7 +441,7 @@ interface ReviewResult {
   - 生效优先级：CLI > 消息提取 > 会话当前 > 配置默认 > 内置 3。
 - `rounds_mode`: `up-to`（默认，干净即早退）| `exact`（跑满指定修复轮次，结尾恒为一次审查；干净后修复轮给“打磨”任务）。
 - `route_after_review` 顺序：先判达限（`fixRounds >= maxIterations`）→ 再判 exact → 再判 clean → 否则 fix；至少一次审查；未收敛 findings 标记但不中断。
-- 退出码（CLI）：`run`/`continue`/`restart-from-version`（`resume`）0=干净完成、1=达限仍有阻塞、2=运行错误；`chat` 0/1/2 由最后一轮决定（无轮次=0）；`review` 0/1/2 且**仅 `--json` 模式存在【严重】时退出 1**；`config test` 0/1/2；`graph` 0/2；`show` 0/2（缺失/损坏/取消=2）；`runs`/`sessions` 记录读取恒 0（无记录打印提示；参数/用法错误=2）；`uninstall` 0/2。
+- 退出码（CLI）：`run`/`continue`/`restart-from-version`（`resume`）0=干净完成、1=达限仍有阻塞、2=运行错误；`chat` 0/1/2 由最后一轮决定（无轮次=0）；`review` 0/1/2 且**仅 `--json` 模式存在【严重】时退出 1**；`config test` 0/1/2、`config show` 0/2；`graph` 0/2；`show` 0/2（缺失/损坏/取消=2）；`runs`/`sessions` 记录读取恒 0（无记录打印提示；参数/用法错误=2）；`eval` 0/1/2；`uninstall` 0/2。
 - 陈旧运行：`running` 且超过 30 分钟无心跳/记录写入 → 列表与 `show` 标注“可能已中断”，不自动改状态、不自动重发。
 
 ## 7. 记忆系统（按角色）
@@ -503,7 +508,7 @@ interface RoleMemoryEntry {
 
 **触发时机**（按信息类型区分）：
 
-1. **用户纠正/偏好**：会话中立即提取候选（orchestrator 或当前节点上报 `memory_candidates` 契约/事件；用户也可在 UI 标记“记住这条”，UI 直接写 `correct`/`add` 事件、actor=user）；
+1. **用户纠正/偏好**：会话中立即提取候选（orchestrator 或当前节点上报 `memory_candidates` 契约/事件；用户可在 Web 记忆页对既有条目编辑并追加 `correct` 事件、actor=user；不提供直接新增 `add` 事件的 UI 入口）；
 2. **节点任务完成**：节点成功结束后，从该节点工作日志/输出/错误中提取候选（优先确定性：如重复 findings 的主题、fix 失败原因；需要时一次轻量 LLM 提取调用，设开关）；只提取“下次可复用”的（约定、坑、有效做法），不记流水账；提取调用消耗共享预算；
 3. **轮次/会话结束**：合并重复、标记过期、把多次 episodic 归纳为 procedural（整理任务，确定性 + 可选 LLM 摘要）。
 
@@ -582,7 +587,7 @@ candidates (LLM/事件产生，schema 受限)
 ## 9. 与 H1 的复用与 vendoring 契约
 
 - **唯一真源**：`code-review-agent2/packages/core`（及其依赖的 `packages/protocol`）；H2 不 fork 修改核心逻辑，也不重写 core 的工具、LLM、配置与 Agent 运行时。
-- **同步路径**：`scripts/sync-agent-core.mjs --from <path-or-git-url> --ref <commit/tag>`：复制 `packages/core/src` + `packages/protocol/src`（及 `package.json`/tsconfig 适配文件与运行时依赖清单）到 `vendor/agent-core`、`vendor/agent-protocol`，写 `VENDOR.json`；`verify-vendor.mjs` 在 CI/测试中校验哈希与依赖方向（详见 §9.3）。
+- **同步路径**：`scripts/sync-agent-core.mjs --from <本地 H1 仓库路径> --ref <commit/tag>`：复制 `packages/core/src` + `packages/protocol/src`（及 `package.json`/tsconfig 适配文件与运行时依赖清单）到 `vendor/agent-core`、`vendor/agent-protocol`，写 `VENDOR.json`；`verify-vendor.mjs` 在 CI/测试中校验 manifest、哈希、缺失文件、`src` 下未登记的多余源码文件与 `patches` 记录形状（依赖方向由 `packages/workflow/test/boundaries.test.ts` 校验，详见 §9.3）。
 - **必要适配**：仅允许在 `vendor/` 外层做薄适配（`CoreRuntimePort` 适配、类型重导出/路径别名），不得修改 vendor 源码；确需改动时先改 H1 core 并发版，再同步。同步后 H2 跑 `pnpm -r typecheck && pnpm -r test` 全量回归。
 - **H2 使用的 core 能力**（经 `CoreRuntimePort v1`）：配置/LLM/工具注册表与权限引擎/上下文助手/usage 解析/通用 SQLite 与项目/用户记忆基础/单任务 `TaskRuntime`；角色记忆语义与节点上下文存储由 H2 实现（不使用 H1 项目/用户 `MemoryStore` 冒充角色记忆）。
 - **文档**：H2 README/Design 明示“复用项目 1 的 Agent 核心作为工作流节点执行引擎”，源码在 `vendor/agent-core` 可直接审阅。
@@ -649,13 +654,13 @@ interface TaskResult {
 ```
 
 - `ContextBuilder`（纯函数）：`buildRequestLayout`、`canonicalToolSchemas`、`computeRolePrefixFingerprint`、`computeRequestPrefixFingerprint`、`estimateTokens`、`renderStatusBar`、`buildCompactionPrompt` 等；只做纯计算，不持有节点上下文存储。
-- H2 使用 **`TaskRuntime`（无状态单任务循环）** 与 H2 自有的 `NodeContextStore` / `RoleMemoryService`；**不得假设 H1 项目/用户 `MemoryStore` 实现角色记忆**（core 的 `storage` 仅提供通用原语/索引能力）。
+- H2 使用 **`TaskRuntime`（无状态单任务循环）** 与 H2 自有的 `NodeContextStore` / `RoleMemoryService`；**不得假设 H1 项目/用户 `MemoryStore` 实现角色记忆**（core 的 `storage` 仅提供通用原语/索引能力）；H2 的数据权威连接由自有 `SqliteConnectionOwner`（`packages/workflow/src/sqlite.ts`）管理，适配器向 core 传空 storage，不打开 H1 的 SQLite schema。
 - H2 只能经 `packages/workflow` 内的端口适配层 import vendor；server/web/cli 只见自有 DTO；H1 的 `createCore({appHome, envPrefix})` 由 H2 传入 `CRW2_HOME/~/.crw2` 与 `CRW2` 前缀，core 不读取 H1 默认目录。
 - 契约要求 H1 导出真实 core 入口（`createConfigService`/`createModel`/`probe`/`createTaskRuntime`/`createWorkspace` 等）并由 `adaptCoreRuntime`/`createCoreRuntimePort` 校验端口面；H2 的 API 兼容契约测试（`m2-core-port.test.ts` 共享契约 + `m6-real-core.test.ts` 适配器路径）在同步新 vendor 后校验。
 
 ### 9.2 能力落地节奏与切换
 
-- H1 的 core 能力按 H1 里程碑 M1–M4 逐步落地（M0 当前仅有 protocol 基线 + core 占位）。H2 的 M1–M2 **先基于 fake `CoreRuntimePort`**（内存/脚本化 `ScriptedChatModel` 测试替身）开发，并维护**跨仓库契约测试**（同一套契约用例同时跑 fake port 与真实 port）。
+- H1 的 core 能力按 H1 里程碑 M1–M4 逐步落地（H1 M0 时仅有 protocol 基线 + core 占位；H1 后续完成 M1–M6 与 S1–S9，H2 已同步至最终提交，见下方同步记录）。H2 的 M1–M2 **先基于 fake `CoreRuntimePort`**（内存/脚本化 `ScriptedChatModel` 测试替身）开发，并维护**跨仓库契约测试**（同一套契约用例同时跑 fake port 与真实 port）。
 - 真实 core 可用后：重新执行 `node scripts/sync-agent-core.mjs --from ../code-review-agent2 --ref <commit>` 同步 vendor（并更新 `VENDOR.json`），跑 `verify:vendor`、API 兼容契约测试与全量回归，再把 H2 适配层切到真实 core；同步 commit 记入 PROGRESS 验收记录。
 - **H1 每个里程碑完成后同步一次 vendor**（AGENTS.md / PROGRESS.md 固定提醒）；H2 不得为了实现功能自行重写 core 的工具/LLM/配置/运行时；缺失能力记录到 H2 `docs/PROGRESS.md` 的“H1 待办建议”，由 H1 实现后再同步。
 - 切换前的 fake port 仅用于测试/离线开发，不得作为交付形态；生产路径必须绑定真实 core（M2 起契约测试锁定）。
@@ -664,10 +669,10 @@ interface TaskResult {
 ### 9.3 Vendoring 来源、适配与补丁规则
 
 - `VENDOR.json` 当前形状：`{ sourceRepo, sourceCommit, syncedAt, files: [{ path, sha256 }], patches: [] }`。
-- `files` 对**同步产出的全部文件**记录 sha256，源文件与适配文件按路径区分：上游源文件位于 `vendor/*/src/**`；适配文件为包根 `package.json`、`tsconfig*.json`（由同步脚本生成，非上游源码）；当前唯一适配为 `package.json` 的 `test` 脚本改为 `vitest run --passWithNoTests`（H1 测试不 vendoring）并复制 tsconfig。
+- `files` 对**同步产出的全部文件**记录 sha256，源文件与适配文件按路径区分：上游源文件位于 `vendor/*/src/**`；适配文件为包根 `package.json`（同步脚本生成，唯一源适配为 `test` 脚本改为 `vitest run --passWithNoTests`，H1 测试不 vendoring）与 `tsconfig*.json`（同步脚本从 H1 包原样复制）。
 - **源文件不得修改**；`patches: []` 表示当前没有任何源文件补丁。任何紧急局部适配必须写入 `patches` 并记录 `baseSha256`、`localSha256`、`diff`，且在 H1 上游修复后立即回移/移除；不得在 vendor 内直接保留 H2 改动。
 - 同步脚本复制 H1 的运行时依赖清单（`package.json` dependencies 等）；H2 在自身 pnpm workspace 中 `pnpm install` 重建/更新自己的 `pnpm-lock.yaml`（不复制 H1 的 lockfile 或测试文件）。
-- `verify-vendor.mjs` 校验 manifest、sha256、缺失/多余文件、`patches` 记录形状；契约测试（`packages/workflow/test`）校验 core 导出的真实端口构建块与共享契约（fake + real）；每次 H1 同步后必须全绿。
+- `verify-vendor.mjs` 校验 manifest、sha256、缺失文件、`src` 下未登记的多余源码文件、`patches` 记录形状（`path`/`baseSha256`/`localSha256`/`diff`，且 `localSha256` 与 `files` 登记一致）；依赖方向由 `packages/workflow/test/boundaries.test.ts` 校验；契约测试（`packages/workflow/test`）校验 core 导出的真实端口构建块与共享契约（fake + real）；每次 H1 同步后必须全绿。
 - 绝不把 H2 的改动直接写回 vendor；H1 是唯一改动入口。
 
 ## 10. 运行记录、产物与审计
@@ -676,10 +681,10 @@ interface TaskResult {
 
 ```
 runs/r-YYYYMMDD-xxxx/
-  run.json              # 输入、状态、Spec 快照引用/哈希、模型、时间、usage/缓存汇总、预算、错误
+  run.json              # 状态、Spec 快照引用/哈希（specHash/specRevision）、模型、时间、usage/缓存汇总、预算、错误
   state.json            # 终态 WorkflowState 快照（含 review_result、fixes、版本引用等）
   log.jsonl             # 事件流（node.start/end、tool、usage、retry、error、interrupt、memory、approval…）
-  spec.json             # 本次运行的不可变 Spec 快照（含 specHash、修订来源）
+  spec.json             # 本次运行的不可变 Spec 快照（原始 WorkflowSpec；specHash/修订来源记在 run.json）
   worklogs/<executionKey>/<attemptKey>.jsonl   # 每个 attempt 的不可变 WorkLogRecord（JSONL 投影）
   workspace/code_vN/    # 版本快照 + manifest.json（旧版本只读）
   .staging/<executionKey>/<attemptKey>/        # 尝试暂存写根（临时；提交/失败后清理，崩溃残留由启动对账器清理）
@@ -687,8 +692,8 @@ runs/r-YYYYMMDD-xxxx/
 
 - **按需生成的报告**：运行目录默认不写 `report.md`；`crw2 --out <dir>` 导出成对 `code_final/` + `report.md`，Web/API 通过 `GET /api/runs/:id/report`（`packages/server/src/report.ts`）即时构建 Markdown 或 JSON 报告。逐轮 `review_result` / `fixes` 保存在 `state.json`、各节点 `WorkLogRecord` 与由它们生成的报告中，不单独落 `reviews/`、`fixes/` 文件。
 - **用量口径统一**：`run.json` 的 `usage` 与 `cache`、以及终态 `state.json` 的 `usage` 均按整棵 run 树（本 run + 子 run/计划子 run）统计全部模型尝试（含 abandoned/failed 重试），三者 `calls`/`cachedTokens`/`cacheHitRate` 对齐（`usage.calls === cache.calls === state.usage.calls`）；会话 `totalUsage` 累加每轮 `state.usage`，WorkLog 逐尝试保留细目；`GET /api/usage` 汇总顶层 run（排除作为树内子节点的 `subworkflow`/`plan` run，避免与父 run 树用量重复计数）。
-- 会话：`~/.crw2/sessions/<sid>/` 含 `session.json`、`session.md`、`rounds/round-<i>/`（与 run 同构）、角色记忆引用；跨轮版本号连续。
-- 大文本/完整工具输出/快照放 artifacts 文件，SQLite 只存索引/路径/摘要；所有 JSON 写入原子（临时 + rename），runId/sessionId 使用白名单格式；损坏记录读取时降级展示并标注“记录损坏”，不崩溃。
+- 会话：`~/.crw2/sessions/<sid>/` 含 `session.json`、`session.md`（SQLite `sessions` 为权威，二者为可读投影）；每轮运行仍各自落 `runs/<runId>/`（见上），`session.json` 的 `rounds` 记录 `runId`、版本、轮次设置与结果摘要；跨轮版本号连续。
+- 大文本/完整工具输出/快照放 artifacts 文件，SQLite 只存索引/路径/摘要；所有 JSON 写入原子（临时 + rename），runId/sessionId 使用白名单格式；记录损坏时读取不崩溃：`show` 从 `log.jsonl`/产物降级展示并标注“记录损坏”，列表（Web/CLI）跳过无法解析的主记录（见 §10.4）。
 
 ### 10.2 `WorkLogRecord` schema（版本化，每次尝试一条）
 
@@ -740,26 +745,29 @@ interface WorkLogRecord {
 - **顺序规则**：事件按 run/session `seq` 单调；work log 按 `(executionNo, attemptNo, recordId)` 排序，`log.jsonl` 按 `seq`；数据库索引记录 `seq` 以支持稳定分页/回放。
 - **脱敏**：`argsSummary` 截断（≤500 字符）、路径规范化为相对/受控路径、`sk-*` 等密钥掩码、禁止写入完整环境变量/API key/用户主目录；大输出只存 `resultRef`；错误信息同样脱敏后入日志/投影。
 
-### 10.3 SQLite 存储、连接与 schema（草案）
+### 10.3 SQLite 存储、连接与 schema
 
-- **单连接所有者**：SQLite 打开/关闭/事务/checkpoint 统一由 core storage 层的单一 owner 串行管理（workflow/server/checkpointer 通过它访问）；禁止各模块自行开连接；LangGraph `SqliteSaver` 若需连接则经同一 owner 适配。
-- **PRAGMA 与策略**：`journal_mode=WAL`、`busy_timeout=5000`（5s）、`foreign_keys=ON`、`synchronous=NORMAL`；WAL checkpoint 策略：`wal_autocheckpoint=1000` 页 + 空闲/关闭时 `PASSIVE` checkpoint（不阻塞读）；不做自动 `VACUUM`。
+- **单连接所有者**：SQLite 打开/关闭/事务/checkpoint 统一由 `packages/workflow/src/sqlite.ts` 的 `SqliteConnectionOwner`（`getSqliteOwner` 按路径单例）串行管理，workflow/server/checkpointer 通过它访问，LangGraph `SqliteSaver` 复用其 `raw` 连接；禁止各模块自行开连接；H2 自有 `db.sqlite` 由该 owner 承载，不使用 H1 core 的 storage 作为数据权威。
+- **PRAGMA 与策略**：`journal_mode=WAL`、`busy_timeout=5000`（5s）、`foreign_keys=ON`、`synchronous=NORMAL`；WAL checkpoint 策略：`wal_autocheckpoint=1000` 页 + 关闭连接时 `PASSIVE` checkpoint（`checkpoint()`/`checkpointWithRetry()` 提供手动/对账调用，不阻塞读）；不做自动 `VACUUM`。
 - **Windows 重试**：对 `EPERM`/`EBUSY`/`SQLITE_BUSY`（文件替换、rename、checkpoint 竞争）做指数退避重试（例如 20ms 起、上限 1s、最多 8 次），耗尽后给出可诊断错误；测试在 Windows 语义下模拟文件占用/重试。
-- **核心表（草案，实现以迁移为准）**：
-  - `runs(id, session_id?, parent_run_id?, kind, status, spec_id, spec_revision, spec_hash, model_ref, started_at, finished_at, usage_json, budget_json, error_json, workspace_id)`；
-  - `run_events(id, run_id, seq, type, data_json, created_at)`（SSE/回放权威，`seq` 每 run 会话单调）；
+- **核心表（节选，实际以 `packages/workflow/src/sqlite.ts` 前向迁移为准）**：
+  - `runs(id, session_id?, parent_run_id?, status, spec_id, spec_revision?, spec_hash, record_json, updated_at)`（完整 `RunRecord` 存 `record_json`）；
+  - `run_events(id, run_id, seq, type, data_json, created_at)`（SSE/回放权威，`seq` 每 run 单调）；
   - `node_contexts(context_key PK, session_id?, run_id?, node_id, current_epoch, binding_spec_hash, binding_role_prompt_hash, binding_tool_schema_hash, created_at, updated_at)`；
   - `node_context_epochs(context_key, epoch_no, binding_json, status, archived_covers_seq_json, old_role_prefix_fp, new_role_prefix_fp, old_request_prefix_fp, new_request_prefix_fp, old_tokens, new_tokens, summary_message_id?, created_at)`；
   - `node_messages(id, context_key, epoch_no, execution_key, attempt_key, attempt, seq, role, content_ref, status 'committed'|'abandoned', created_at)`；
-  - `step_journal(id, run_id, context_key, execution_key, attempt_key, step_kind, step_seq, idempotency_key UNIQUE, request_fingerprint, result_ref, status, created_at, committed_at)`；
-  - `work_logs(id, run_id, record_id, execution_key, attempt_key, seq, outcome, record_json, created_at)`；
+  - `node_attempts(run_id, attempt_key, context_key, execution_key, execution_no, attempt_no, node_id, node_type, spec_hash, status, started_at, finished_at?, error_json?, result_json?, PK(run_id, attempt_key))`；
+  - `step_journal(id, run_id, context_key, execution_key, attempt_key, step_kind, step_seq, call_id, idempotency_key UNIQUE, request_fingerprint, intent_json?, result_json?, result_ref?, status 'intent'|'completed'|'failed'|'interrupted', error_json?, created_at, committed_at?)`；
+  - `work_logs(id, run_id, record_id UNIQUE, execution_key, attempt_key, seq, outcome, record_json, created_at)`；
   - `approvals(id, run_id, node_id, execution_no, attempt_no, tool_call_id, kind, payload_json, status, decision_json, consumed_at, created_at, UNIQUE(run_id,node_id,execution_no,attempt_no,tool_call_id))`；
-  - `deletion_approvals(id, run_id, node_id, path, sha256, size, reason, finding_id, status, decision_json, applied_at, created_at)`；
-  - `spec_revisions(id, workflow_id, parent_revision_id?, spec_json, spec_hash, patch_json?, diff?, actor, rationale, status 'proposed'|'approved'|'rejected', created_at, decided_at, decided_by)`；
-  - `role_memory_events(...)`（索引投影）/ `role_memory_fts`（FTS5 trigram）/ 投影 watermark/checksum 表；
-  - `budget_ledger(run_id, scope_kind, scope_id, reserved_tokens, spent_tokens, tool_rounds, node_executions, updated_at)`；
-  - `run_locks(run_id PK, owner_id, acquired_at, heartbeat_at)`；
-  - `sessions(...)`, `settings(key, value_json)`, `checkpoints(...)`（SqliteSaver）。
+  - `deletion_approvals(id, run_id, node_id, path, sha256, size, reason, finding_id?, execution_key?, attempt_key?, status, decision_json, applied_at?, applied_version?, created_at)`；
+  - `spec_revisions(id, workflow_id, parent_revision_id?, spec_json, spec_hash, patch_json?, diff?, actor, rationale, status 'proposed'|'approved'|'rejected', reason?, created_at, decided_at, decided_by)`；
+  - `role_memory_events(...)`（事件索引投影）/ `role_memory_entries(...)`（条目投影）/ `role_memory_fts`（FTS5 trigram）/ `role_memory_projection`（watermark/checksum）/ `role_memory_compactions` / `role_memory_locks`；
+  - `budget_ledger(run_id, scope_kind, scope_id, max_tokens?, max_tool_rounds?, max_node_executions?, reserved_tokens, spent_tokens, tool_rounds, node_executions, updated_at)` 与 `budget_reservations(..., kind, amount, status 'held'|'settled'|'released', idempotency_key?, ...)`；
+  - `code_versions(run_id, version_name, version_no?, fingerprint, manifest_json, commit_key?, approval_id?, execution_key?, attempt_key?, created_at)`；
+  - `plan_records(id, run_id, node_id, kind, status, plan_json, spec_hash?, spec_json?, child_run_id?, parent_run_id?, parent_spec_hash?, depth, decision_json?, reason?, created_at, decided_at?)`；
+  - `run_locks(run_id PK, owner_id, acquired_at, heartbeat_at, owner_pid?, owner_host?)`；
+  - `sessions(id PK, status, latest_version?, settings_json, record_json, created_at, updated_at)`（设置快照同时落 `settings.json` 文件，不单设 `settings` 表）；`schema_migrations(version, ...)`；LangGraph `SqliteSaver.setup()` 在同一连接内自建 checkpoint 表。
 - 所有上下文/日志/审批/步骤表均带 `contextKey`/`executionKey`/`attemptKey` 或可推导列；迁移前向兼容（v1 新库）。
 - 索引与投影重建：`role_memory_fts` 可由 `events.jsonl` 按 watermark/checksum 重建；`work_logs` 索引可由投影重建（启动对账器）；损坏单行降级不影响启动。
 - 测试：单连接所有者、WAL/busy_timeout、checkpoint 策略、Windows EPERM/EBUSY 退避、并发读写与事务原子性、对账器补齐/丢弃、schema 迁移。
@@ -768,7 +776,7 @@ interface WorkLogRecord {
 
 - 审批资源同 H1 模式（服务端持久化、可重连、带目的/预览/风险/原因）；`human_approval` 节点用 LangGraph `interrupt()` 创建；删除审批为独立资源（§5.5）；工具高风险命令审批复用 core 权限原语并映射为 H2 持久审批行。
 - 非交互 CLI 下审批一律 fail-closed 拒绝并记录原因（无 pending 悬挂）；`human_approval` 按 `onDeny` 边继续或结束；Web/交互 CLI 的决定带理由持久化。
-- `show`/列表对主记录缺失或损坏时，从 `log.jsonl` 与产物降级展示并标注；陈旧 `running` >30 分钟标注“可能已中断”；不自动改状态。
+- `show` 对主记录缺失或损坏时，从 `log.jsonl` 与产物降级展示并标注；列表（Web/CLI）跳过无法解析的主记录，不做降级展示；陈旧 `running` >30 分钟标注“可能已中断”；不自动改状态。
 
 ## 11. 会话与编排器
 
@@ -785,13 +793,13 @@ interface WorkLogRecord {
 ## 12. 服务端、协议与 Web
 
 - 与 H1 同栈：Hono + SSE + SQLite（WAL + 单连接所有者）+ 持久事件表按 seq 重放 + 启动 token/cookie + localhost 安全基线；H2 独立端口/数据目录（`~/.crw2`）。
-- **认证**：启动生成随机 token，打印一次性 URL `http://127.0.0.1:<port>/?token=<secret>`；`POST /api/auth/session` 以 token 换取 `HttpOnly; SameSite=Strict` cookie；除 `/api/health` 外所有 `/api/*` 校验 cookie 或 `Authorization: Bearer`；校验 `Origin`/`Host` 仅本机；严格 CSP；前端不使用 `dangerouslySetInnerHTML`，Markdown 经 `remark` + `rehype-sanitize`。
-- **错误信封**：所有非 2xx JSON 响应 `{ error: { code: string, message: string, details?: unknown } }`（如 `validation_failed`、`not_found`、`conflict`、`approval_pending`、`budget_exhausted`、`core_unavailable`、`internal`）；不泄漏密钥/本机路径。
-- **REST 端点（草案，实现以 protocol DTO 为准）**：`/api/bootstrap`、`/api/config*`、`/api/workspaces`、`/api/runs`（列表/详情/events/stream/cancel/continue/restart/spec）、`/api/sessions`（列表/新建/消息/取消/续跑）、`/api/workflows`（模板/规格/校验/图/修订历史；`GET` 响应 `errors[]` 暴露无效 `workflows/` 文件校验错误）、`POST /api/workflows/validate`（接受 JSON/YAML 正文 `content` 或解析对象 `spec`，返回 `{valid, errors, specId?, specHash?, mermaid?}`，不注册/不运行）、`/api/workflows/:id/patches`（GET 列表与 POST 提案；`/api/workflows/:id/patches/:revisionId/approve`、`/reject`）、`/api/memory/roles/:role`、`/api/approvals`、`/api/reviews`、`/api/usage`。
+- **认证**：启动生成随机 token，打印一次性 URL `http://127.0.0.1:<port>/?token=<secret>`；`POST /api/auth/session` 以 token 换取 `HttpOnly; SameSite=Strict` cookie；除 `GET /api/health` 与 `POST /api/auth/session` 外所有 `/api/*` 校验 cookie 或 `Authorization: Bearer`；校验 `Origin`/`Host` 仅本机；严格 CSP；前端不使用 `dangerouslySetInnerHTML`，Markdown 经 `remark` + `rehype-sanitize`。
+- **错误信封**：所有非 2xx JSON 响应 `{ error: { code: string, message: string, details?: unknown } }`（固定集合见 protocol `API_ERROR_CODES`：`validation_failed`、`not_found`、`conflict`、`bad_request`、`unauthorized`、`forbidden`、`approval_pending`、`budget_exhausted`、`core_unavailable`、`internal`）；不泄漏密钥/本机路径。
+- **REST 端点（实现以 protocol DTO 为准）**：`GET /api/health`、`POST /api/auth/session`（免认证）、`/api/bootstrap`、`/api/config`（GET/PUT）、`/api/config/test`、`/api/config/import-legacy`、`/api/workspaces`（GET/POST/DELETE `/:id`）、`/api/runs`（列表/新建/详情/events/stream/cancel/continue/restart/spec/diff/`versions/:versionName/file`/report）、`/api/sessions`（列表/新建/详情/消息/取消/`/:id/resume`）、`/api/workflows`（模板/规格/校验/图/修订历史/`:id/revisions`；`GET` 响应 `errors[]` 暴露无效 `workflows/` 文件校验错误）、`POST /api/workflows/validate`（接受 JSON/YAML 正文 `content` 或解析对象 `spec`，返回 `{valid, errors, specId?, specHash?, mermaid?}`，不注册/不运行）、`/api/workflows/:id/patches`（GET 列表与 POST 提案；`/api/workflows/:id/patches/:revisionId/approve`、`/reject`）、`/api/approvals`（GET 列表与 `POST /api/approvals/:id/decision`）、`/api/memory/roles`、`/api/memory/roles/:role`（查询与 `entries/:entryId/correct`、`compact`、`rollback`）、`/api/reviews`、`/api/usage`。
 - **运行控制语义**：
   - `POST /api/runs/:id/cancel`：协作式取消（AbortSignal 贯穿 LLM/工具/命令），终态 `cancelled`，兄弟分支中止；已终态幂等返回当前状态；
   - `POST /api/runs/:id/continue`：仅对可续跑的中断 run 有效（checkpoint/步骤日志/锁校验）；非中断或锁被占返回 `409 conflict`；不重复副作用；
-  - `POST /api/runs/:id/restart`：body `{fromVersion?: string}` 从最新/指定版本新建 run（`parent_run_id`，fresh context）；返回新 `runId`；
+  - `POST /api/runs/:id/restart`：body 以 `fromVersion?` 指定最新/指定版本新建 run（`parent_run_id`，fresh context），可选 `revisionId`/`latestRevision`、`maxIterations`/`roundsMode`/`severeOnly`/`parallelReview`/`input`/`disableExec`/`modelRef`/`thinking`/`permissionMode` 覆盖（见 `RunRestartRequestSchema`）；返回新 `runId`；
   - `POST /api/approvals/:id/decision`：body `{ decision: 'approve' | 'deny', reason?: string }`；每个审批资源仅消费一次，重复决定幂等返回既有决定；拒绝需/建议带理由。
 - **SSE 事件信封（versioned）**：
 
@@ -827,7 +835,7 @@ type EventType =
   - 设置（默认模型 `modelRef`/思考挡位/默认轮次/权限模式/禁用执行等价选项/并行审查/仅严重模式/上下文预算/外观主题、模型连通性测试、工作区管理、导入旧 `~/.crw` 配置；未保存修改提示与保存状态反馈；供应商与 API key 只经环境变量或 `~/.crw2/models.json` 配置，设置页不提供 key 输入）；
   - 审批弹窗（删除/人工确认/高风险命令/计划/补丁）：目的、预览、允许/拒绝/理由/续跑；`role=dialog`/`aria-modal`/`aria-labelledby`、Tab 焦点陷阱、Esc 稍后处理、关闭后焦点返回触发控件；
   - 异步竞态护栏：搜索/筛选/详情加载使用 latest-request gate 丢弃过期响应。
-- 流式渲染：节点输出可按节点隔离流式展示；代码/JSON 默认折叠为形状摘要，点击展开。
+- 实时事件与输出展示：Web 通过 SSE 展示持久事件表驱动的节点/工具/usage 级事件流（如 `node.started`/`node.completed`、`tool.started`/`tool.completed`、`usage.updated`），不提供逐 token 流式输出；`message.delta`/`message.completed` 为预留事件类型，当前工作流层未发出（见 §17）。代码/JSON 默认折叠为形状摘要，点击展开。
 
 ## 13. CLI
 
@@ -840,10 +848,10 @@ type EventType =
 | `crw2 chat` | 会话薄 CLI：`-f/--file <文件>`（与 `--resume` 互斥）、`--resume <sessionId>`、`--spec <id\|file>`（自定义会话 Spec，须声明 `user_message`/`orchestrator_route`）、`--no-stream`、轮次/思考/模型等参数；不提供 `--parallel-review`、`--out`；完整交互在 Web |
 | `crw2 review <路径...> \| -` | 单 Agent 快审（经 `single-review` 单审查工作流复用 core LLM/TaskRuntime 能力）：单文件/stdin 内联，多路径/目录整项目一次会话（种子为 `code_base` 供只读工具检查）；`--spec <id\|file>`（自定义单审查 Spec，须声明 `requirement`/`review_result`，整项目还须 `code_ref`）、`--per-file`、`--json`、`-o`、`--no-exec`、`--model/--provider/--thinking/--permission-mode`；`1` 仅 `--json` + 【严重】；整项目模式受 20 文件/256 KiB 单文件/1 MiB 种子限额，`--per-file` 解除批量文件数/总量限制（单文件 256 KiB，最多 2000 文件） |
 | `crw2 runs` / `crw2 sessions` / `crw2 show [id]` | 记录查询、详情（`show` 损坏降级展示退出 2；`runs`/`sessions` 记录读取恒 0，参数/用法错误=2） |
-| `crw2 continue <runId>` / `crw2 restart-from-version <runId> [--from-version <n>]` / `crw2 resume <runId>` | `continue` 续跑中断的同一 run；`restart-from-version` 旧 `resume` 语义（新 run、fresh context、`parent_run_id`、继承规则见 §5.5）；`resume` 为 `restart-from-version` 兼容别名 |
-| `crw2 graph [--spec <id>] [-o]` | 导出 mermaid（与编译图一致，快照测试锁定） |
-| `crw2 config [test\|import\|set]` | 配置/自检/旧 `~/.crw` 配置幂等导入/设置；交互式配置在 Web（CLI 保留 flags 与 `config import`） |
-| `crw2 eval [--fixture]` | 评测（工作流轨迹检查、契约、成本/缓存报告） |
+| `crw2 continue <runId>` / `crw2 restart-from-version <runId> [--from-version <n>]` / `crw2 resume <runId>` | `continue` 续跑中断的同一 run；`restart-from-version` 旧 `resume` 语义（新 run、fresh context、`parent_run_id`、继承规则见 §5.5；可选 `--max-iter`/`--rounds-mode`/`--severe-only`/`--parallel-review`/`--no-exec`/`--revision`/`--latest-revision`/`--model`/`--provider`/`--thinking`/`--permission-mode`/`--no-stream` 覆盖）；`resume` 为 `restart-from-version` 兼容别名 |
+| `crw2 graph [--spec <id\|file>] [-o]` | 导出 mermaid（`--workflow` 同 `--spec`；与编译图一致，测试锁定关键结构与确定性） |
+| `crw2 config [show\|test\|import\|set]` | 显示设置快照（`show [--json]` 或无子命令；无效 settings 退出 2）/模型连通性自检/旧 `~/.crw` 配置幂等导入/更新设置（`set` 位置参数或 flags）；交互式配置在 Web，CLI 保留 flags 与 `config show/import` |
+| `crw2 eval [--fixture <id\|file>] [--cases-dir <dir>] [--json] [-o <file>]` | 评测（工作流轨迹检查、契约、成本/缓存报告；默认 Markdown，退出码 0/1/2） |
 | `crw2 uninstall` | 分级确认卸载：程序/垫片 → PATH 条目 → 登记环境变量 → 用户数据；数据目录护栏（拒绝文件系统根/Git 仓库/主目录/当前目录上级/任何工作区）；确认前零删除；退出码 0/2 |
 | `crw2 --version` | 版本 |
 
@@ -857,11 +865,11 @@ type EventType =
 
 ## 14. 配置与数据目录
 
-- 数据目录：`CRW2_HOME` 或 `~/.crw2`；`models.json`、`settings.json`（`rounds: {default, limit}`、默认权限、thinking 等）、`env-vars.json`、`db.sqlite`、`runs/`、`sessions/`、`memory/`、`workflows/`。
-- 复用 core 配置模块，但数据目录/环境变量前缀由 H2 注入（`CRW2_` → 回退 `CRA2_`/旧 `CRA_` 仅供导入提示）；首次运行可导入旧 `~/.crw/models.json` 与 `settings.json`（只读导入，不复制旧目录）。
+- 数据目录：`CRW2_HOME` 或 `~/.crw2`；`models.json`、`settings.json`（`rounds: {default, limit}`、默认权限、thinking 等）、`env-vars.json`、`workspaces.json`、`workflow-author-state.json`、`db.sqlite`、`runs/`、`sessions/`、`memory/`、`workflows/`。
+- 复用 core 配置模块，但数据目录/环境变量前缀由 H2 注入（`CRW2_` → 回退 `CRW_`：如 `CRW2_MODEL`/`CRW2_BASE_URL` 与供应商 `CRW2_<PROVIDER>_API_KEY` 回退旧 `CRW_*`，另保留共享旧 key 变量 `SE_CodeAgent`；可由 `CRW2_DISABLE_LEGACY_IMPORT` 关闭，实际链路由 vendor core 实现）；旧 `~/.crw/models.json` 与 `settings.json` 通过 `crw2 config import` 或 Web 设置页显式只读导入（幂等；不自动导入、不复制旧目录）。
 - **设置语义一致（Web/CLI parity）**：思考挡位、轮次、权限模式、模型/供应商、禁用执行在 Web 设置与 CLI flags 中使用同一校验器、默认值与夹取规则；配置写入原子替换。运行时默认值：`thinking`/`modelRef`/`disableExec`/`memory.enabled` 直接生效；`permissionMode` 仅在角色未显式声明权限时回退；`compaction.threshold` 在节点未设置阈值时回退；`command.timeoutMs` 在 `run_command` 调用未指定超时回退；Spec/节点/CLI 显式值优先。
 - **轮次约束**：`settings.json` 的 `rounds` 允许缺席（内置 default 3 / limit 10）；给出时必须含 `default` 与 `limit` 两个整数键、无未知字段、`0 ≤ default ≤ limit ≤ 20`（20 为绝对天花板）；违规按配置错误（退出码 2）并给修复指引，不静默夹取。CLI `--max-iter` 0–10；消息提取值夹取 10 并标注（详见 §6.3）。
-- **旧数据导入规则**：`crw2 config import`（或 Web 设置页触发）仅导入旧 `~/.crw` 的 models/settings（可选只读导入 `~/.cra2` 配置）；**幂等**：重复导入不产生重复项；**冲突规则**：目标 `~/.crw2` 已有同名供应商/设置项保留目标值，冲突列出供用户选择（不静默覆盖）；不复制旧目录内容；旧 runs/sessions/角色记忆/工作区产物不导入（schema 不兼容，Won't）。导入的 key 仅写入用户侧 `~/.crw2/models.json`（权限收紧），不写日志/不进入仓库。
+- **旧数据导入规则**：`crw2 config import`（或 Web 设置页触发）仅导入旧 `~/.crw` 的 models/settings；**幂等**：重复导入不产生重复项；**冲突规则**：目标 `~/.crw2` 已有同名供应商/设置项保留目标值，冲突列出供用户选择（不静默覆盖）；不复制旧目录内容；旧 runs/sessions/角色记忆/工作区产物不导入（schema 不兼容，Won't）。导入的 key 仅写入用户侧 `~/.crw2/models.json`（权限收紧），不写日志/不进入仓库。
 - 供应商预设、key 存储、thinking、probe 均调用 core；不在 H2 重复实现。API key 只存在于用户侧配置/环境变量与进程内存；仓库内任何文件不得出现真实密钥；日志/错误文本掩码 `sk-*`。
 - `crw2 uninstall` 清理用户数据时同样遵守以上目录与工作区护栏（§13）。
 
@@ -878,11 +886,11 @@ type EventType =
   - core：fake `CoreRuntimePort` + 跨仓库契约测试（fake 与真实 core）、core 入口/适配器测试、vendor 源文件/适配文件哈希、`patches` 规则、同步脚本测试；
   - 契约/引擎：ReviewResult/FixResult/CodeResult、空 findings 证据门禁、删除审批恰好一次/拒绝语义、契约重试/abandoned、干净判定/轮次语义/退出码、陈旧运行；
   - CLI parity：`--out` 成对编号/失败不改退出码、`--no-stream`、`continue`/`restart`/`resume` 继承、`show` 降级退出 2、review 形态与退出 1 条件、config rounds 校验、chat `-f`/`--resume`、uninstall 分层与目录护栏；
-  - Web 单测（SSR/纯函数）：主题偏好规范化/循环/应用与持久化降级、latest-request gate、模态栈与 Tab 焦点陷阱、设置表单 dirty 判定与轮次输入校验、GraphView/FindingsTab/VersionsTab/ApprovalModal/MermaidBlock 渲染与可访问属性。
+  - Web 单测（SSR/纯函数）：主题偏好规范化/循环/应用与持久化降级、latest-request gate 与详情选择竞态（selection-detail）、401 会话过期/SSE 断线恢复（api-session）、模态栈与 Tab 焦点陷阱（dialog-focus/approval-modal-focus）、设置表单 dirty 判定与轮次输入校验、GraphView/FindingsTab/VersionsTab/ApprovalModal/MermaidBlock 渲染与可访问属性。
 - **假模型/假节点**：`ScriptedChatModel`（vendored core 测试工具或 H2 测试夹具）+ 确定性假节点 + fake `CoreRuntimePort`；脚本化多轮工具调用与 usage；测试禁止真实网络（所有包 Vitest worker 通过 `scripts/vitest-setup-no-network.ts` 拦截非 loopback 的全局 `fetch`，仅放行 `127.0.0.1/localhost/::1` 本地夹具）。
-- **黄金 fixture**：沿用并扩充 buggy_samples；端到端跑 `review-fix-loop` 断言产物/版本/报告/退出码；并行审查合并；删除确认；中断/恢复/崩溃重启。
+- **端到端夹具**：仓库不含独立 `buggy_samples/` 目录，夹具分三类：① `eval/cases/*.json`（7 个声明式端到端用例，含 `model.steps` 脚本化回复与 `expect` 断言）与 `eval/specs/human-approval-demo.json`；② 单测/集成测试在隔离临时目录内用 `ScriptedChatModel` + `createFakeCoreRuntime` 内联构造种子文件与 Spec（如 `packages/workflow/test/m2-e2e.test.ts`、`hardening.test.ts`、`walkthrough-regressions.test.ts`）；③ `packages/server/test/m5-e2e.test.ts` 内联 Spec 与 fake 模型驱动 Playwright。覆盖端到端跑 `review-fix-loop` 断言产物/版本/报告/退出码、并行审查合并、删除确认、中断/恢复/崩溃重启。
 - **Playwright**：Web 跑一次工作流、查看图/节点详情/计划/记忆、审批（含删除）、补丁审批、`continue`/`restart`；假模型模式可注入；并覆盖主题循环、图节点点击联动节点日志过滤、审批弹窗 `role=dialog`/`aria-modal`、finding 定位到版本文件、设置未保存提示与会话空状态示例。
-- **eval**：`crw2 eval` 断言工作流端到端（产物的确定性检查 + 契约 + 轨迹约束 + token/cache 指标）；内置 7 个用例（含 parallel-review、human_approval 批准/拒绝、chat-session 路由；`spec` 可指向自定义 JSON/YAML Spec 文件，`approvalDecisions` 驱动交互审批批准/拒绝序列）；LLM Rubric 可选不进 CI。
+- **eval**：`crw2 eval` 断言工作流端到端（产物的确定性检查 + 契约 + 轨迹约束 + token/cache 指标）；内置 7 个用例（含 parallel-review、human_approval 批准/拒绝、chat-session 路由；`spec` 可指向自定义 JSON/YAML Spec 文件，`approvalDecisions` 驱动交互审批批准/拒绝序列）；评测全部确定性、不联网，不提供 LLM rubric。
 - 质量门禁：`pnpm -r typecheck/lint/test` 全绿；`verify-vendor` 通过；文档与实现一致。
 
 ## 16. 关键决策记录（ADR）
@@ -916,6 +924,7 @@ type EventType =
 - 上下文按节点独立存储，跨节点信息只通过契约/状态/文件；设计不当会造成信息丢失（需在 Spec 中显式传递）；
 - LangGraph.js checkpoint 与 SQLite 并发/迁移、Windows EPERM/EBUSY 文件锁需回归测试；
 - SSE/长连接在代理/休眠下可能断开：持久事件表 + `Last-Event-ID` 重放兜底；
+- SSE `message.delta`/`message.completed` 为预留事件类型，当前工作流层未发出；Web 仅展示持久化的节点/工具/usage 级事件流，逐 token 流式输出未实现；
 - 命令执行仍非沙箱（同 H1 边界）；`--no-exec`/权限档案/审批缓解；
 - 编排器动态计划可能产生不可预期路径：白名单 + 预算 + 循环上限 + 不可变计划子 Spec + 全量工作日志 + 可回放快照；
 - Spec 补丁审批可能造成审批疲劳或补丁膨胀：补丁大小/路径限制、diff 审阅、不可变修订与回滚；

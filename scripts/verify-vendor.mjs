@@ -3,8 +3,9 @@
  * Verifies vendor/VENDOR.json against the vendored source tree on disk.
  *
  * Fails when the manifest is missing/malformed, a listed file is missing or
- * has a different sha256, or an unlisted source file exists under the vendored
- * src directories.
+ * has a different sha256, an unlisted source file exists under the vendored
+ * src directories, or a patches record is malformed (a patch must reference a
+ * registered file with baseSha256/localSha256/diff and a matching local hash).
  */
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -143,6 +144,70 @@ function verifyVendor(root) {
     const actualHash = sha256(absolutePath);
     if (actualHash !== entry.sha256) {
       errors.push(`哈希不匹配：${relPath}（期望 ${entry.sha256}，实际 ${actualHash}）`);
+    }
+  }
+
+  if (!Array.isArray(manifest?.patches)) {
+    errors.push('vendor/VENDOR.json 的 patches 必须是数组');
+  } else {
+    const patchedPaths = new Set();
+    for (const [index, patch] of manifest.patches.entries()) {
+      if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
+        errors.push(`vendor/VENDOR.json patches[${index}] 必须是对象`);
+        continue;
+      }
+      const patchPath = patch.path;
+      if (typeof patchPath !== 'string' || patchPath.length === 0) {
+        errors.push(`vendor/VENDOR.json patches[${index}].path 必须是非空字符串`);
+        continue;
+      }
+      if (path.isAbsolute(patchPath) || patchPath.split('/').includes('..')) {
+        errors.push(
+          `vendor/VENDOR.json patches[${index}].path 必须是仓库内相对路径：${patchPath}`,
+        );
+        continue;
+      }
+      if (!manifestPaths.has(patchPath)) {
+        errors.push(`vendor/VENDOR.json patches[${index}].path 未在 files 中登记：${patchPath}`);
+        continue;
+      }
+      if (patchedPaths.has(patchPath)) {
+        errors.push(`vendor/VENDOR.json 重复登记补丁文件：${patchPath}`);
+        continue;
+      }
+      patchedPaths.add(patchPath);
+      const baseSha = patch.baseSha256;
+      const localSha = patch.localSha256;
+      const baseValid = typeof baseSha === 'string' && /^[0-9a-f]{64}$/.test(baseSha);
+      const localValid = typeof localSha === 'string' && /^[0-9a-f]{64}$/.test(localSha);
+      if (!baseValid) {
+        errors.push(
+          `vendor/VENDOR.json patches[${index}].baseSha256 必须是 64 位小写十六进制哈希：${patchPath}`,
+        );
+      }
+      if (!localValid) {
+        errors.push(
+          `vendor/VENDOR.json patches[${index}].localSha256 必须是 64 位小写十六进制哈希：${patchPath}`,
+        );
+      }
+      if (typeof patch.diff !== 'string' || patch.diff.trim().length === 0) {
+        errors.push(`vendor/VENDOR.json patches[${index}].diff 必须是非空字符串：${patchPath}`);
+      }
+      if (localValid) {
+        const manifestEntry = manifest.files.find(
+          (entry) => entry !== null && typeof entry === 'object' && entry.path === patchPath,
+        );
+        if (manifestEntry && manifestEntry.sha256 !== localSha) {
+          errors.push(
+            `vendor/VENDOR.json patches[${index}].localSha256 与 files 登记的哈希不一致：${patchPath}`,
+          );
+        }
+      }
+      if (baseValid && localValid && baseSha === localSha) {
+        errors.push(
+          `vendor/VENDOR.json patches[${index}].baseSha256 与 localSha256 不得相同：${patchPath}`,
+        );
+      }
     }
   }
 
