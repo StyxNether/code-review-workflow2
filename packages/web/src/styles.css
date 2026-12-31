@@ -12,6 +12,7 @@
   --accent-soft: #e8efff;
   --accent-ink: #ffffff;
   --danger: #c62828;
+  --danger-ink: #ffffff;
   --danger-soft: #fdecec;
   --ok: #1b7f3b;
   --ok-soft: #e6f5eb;
@@ -47,6 +48,7 @@
   --accent-soft: #1e2c45;
   --accent-ink: #0b1220;
   --danger: #ff8a80;
+  --danger-ink: #0b1220;
   --danger-soft: #3a1f1f;
   --ok: #7ddb9a;
   --ok-soft: #173325;
@@ -73,6 +75,7 @@
     --accent-soft: #1e2c45;
     --accent-ink: #0b1220;
     --danger: #ff8a80;
+    --danger-ink: #0b1220;
     --danger-soft: #3a1f1f;
     --ok: #7ddb9a;
     --ok-soft: #173325;
@@ -449,7 +452,7 @@ textarea:focus-visible {
 .btn-danger {
   background: var(--danger);
   border-color: var(--danger);
-  color: #fff;
+  color: var(--danger-ink);
   font-weight: 600;
 }
 
@@ -554,6 +557,19 @@ textarea:focus-visible {
   border: 1px solid var(--border);
   background: var(--panel-alt);
   font-size: 13px;
+}
+
+.notice-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.field-error {
+  color: var(--danger);
+  font-size: 12px;
 }
 
 .notice-error {
@@ -761,18 +777,25 @@ textarea:focus-visible {
 }
 
 .chip {
+  display: inline-flex;
+  align-items: center;
   border: 1px solid var(--border);
   background: var(--panel);
   color: inherit;
   border-radius: 999px;
   padding: 2px 10px;
   font-size: 12px;
+  cursor: default;
+}
+
+button.chip {
   cursor: pointer;
 }
 
 .chip-active {
   border-color: var(--accent);
   background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .approval-prompt {
@@ -1207,21 +1230,6 @@ textarea:focus-visible {
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 6px;
-}
-
-.chip {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--border);
-  background: var(--panel);
-  border-radius: 999px;
-  padding: 2px 10px;
-  font-size: 12px;
-  cursor: default;
-}
-
-button.chip {
-  cursor: pointer;
 }
 
 .worklog-card-selected {

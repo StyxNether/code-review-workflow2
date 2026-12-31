@@ -1,10 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  THEME_CHANGE_EVENT,
   THEME_STORAGE_KEY,
   applyThemeToRoot,
+  getCurrentThemePreference,
+  initTheme,
   nextThemePreference,
   normalizeThemePreference,
   readStoredThemePreference,
+  readThemeFromRoot,
+  setThemePreference,
+  subscribeTheme,
   themeLabel,
   type ThemeRoot,
 } from '../src/theme';
@@ -81,5 +87,94 @@ describe('theme helpers', () => {
     expect(themeLabel('system')).toBe('跟随系统');
     expect(themeLabel('light')).toBe('浅色');
     expect(themeLabel('dark')).toBe('深色');
+  });
+});
+
+class FakeDocumentRoot implements ThemeRoot {
+  attrs = new Map<string, string>();
+  style = { colorScheme: '' };
+
+  setAttribute(name: string, value: string): void {
+    this.attrs.set(name, value);
+  }
+
+  removeAttribute(name: string): void {
+    this.attrs.delete(name);
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name) ?? null;
+  }
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('shared theme initialization and current-root reading', () => {
+  it('reads the live theme from the root element', () => {
+    expect(readThemeFromRoot({ getAttribute: () => 'dark' })).toBe('dark');
+    expect(readThemeFromRoot({ getAttribute: () => 'light' })).toBe('light');
+    expect(readThemeFromRoot({ getAttribute: () => null })).toBe('system');
+    expect(readThemeFromRoot({ getAttribute: () => 'sepia' })).toBe('system');
+    expect(readThemeFromRoot(null)).toBe('system');
+    expect(
+      readThemeFromRoot({
+        getAttribute: () => {
+          throw new Error('denied');
+        },
+      }),
+    ).toBe('system');
+    expect(getCurrentThemePreference({ getAttribute: () => 'dark' })).toBe('dark');
+  });
+
+  it('keeps state consistent when storage is disabled by reading/updating the root', () => {
+    const root = new FakeDocumentRoot();
+    const target = new EventTarget();
+    const fakeWindow = {
+      addEventListener: target.addEventListener.bind(target),
+      removeEventListener: target.removeEventListener.bind(target),
+      dispatchEvent: target.dispatchEvent.bind(target),
+    };
+    const disabledStorage = {
+      getItem: () => {
+        throw new Error('storage disabled');
+      },
+      setItem: () => {
+        throw new Error('storage disabled');
+      },
+    };
+    vi.stubGlobal('document', { documentElement: root });
+    vi.stubGlobal('window', fakeWindow);
+    vi.stubGlobal('localStorage', disabledStorage);
+
+    const seen: string[] = [];
+    const unsubscribe = subscribeTheme((preference) => seen.push(preference));
+    try {
+      // initTheme falls back to system without throwing when storage is blocked.
+      expect(initTheme()).toBe('system');
+      expect(root.getAttribute('data-theme')).toBeNull();
+
+      setThemePreference('dark');
+      expect(root.getAttribute('data-theme')).toBe('dark');
+      expect(getCurrentThemePreference()).toBe('dark');
+      expect(seen).toEqual(['dark']);
+
+      // A late-mounting page (Settings) reads the shared root state rather than
+      // storage, so it sees the same preference.
+      expect(getCurrentThemePreference()).toBe('dark');
+
+      let dispatchedDetail: unknown = null;
+      const listener = (event: Event): void => {
+        dispatchedDetail = (event as CustomEvent<unknown>).detail;
+      };
+      target.addEventListener(THEME_CHANGE_EVENT, listener);
+      setThemePreference('light');
+      expect(dispatchedDetail).toBe('light');
+      expect(root.getAttribute('data-theme')).toBe('light');
+      expect(getCurrentThemePreference()).toBe('light');
+    } finally {
+      unsubscribe();
+    }
   });
 });

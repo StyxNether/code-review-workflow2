@@ -98,3 +98,105 @@ export function trapTabKey(
   }
   return false;
 }
+
+/** Minimal document surface used by the modal focus lifecycle. */
+export interface ModalDocumentLike {
+  activeElement: unknown;
+  addEventListener(type: string, listener: (event: KeyboardEvent) => void, capture?: boolean): void;
+  removeEventListener(
+    type: string,
+    listener: (event: KeyboardEvent) => void,
+    capture?: boolean,
+  ): void;
+}
+
+export interface ModalFocusController {
+  /**
+   * Synchronizes the focus lifecycle with the latest render. Repeating
+   * `open=true` while already open is a no-op, so approval list updates do not
+   * restore/refocus and steal the user's current focus.
+   */
+  sync(
+    open: boolean,
+    dialog: (FocusableElement & FocusableContainer) | null,
+    onEscape: () => void,
+  ): void;
+  /** Ends the session, removes global listeners and restores previous focus. */
+  close(): void;
+  isOpen(): boolean;
+}
+
+function captureFocusTarget(value: unknown): FocusableElement | null {
+  if (value === null || typeof value !== 'object') return null;
+  const candidate = value as { focus?: unknown };
+  if (typeof candidate.focus !== 'function') return null;
+  return candidate as unknown as FocusableElement;
+}
+
+/** Creates the focus trap/Escape/restore lifecycle used by modal dialogs. */
+export function createModalFocusController(
+  options: { document?: ModalDocumentLike } = {},
+): ModalFocusController {
+  const doc =
+    options.document ??
+    (typeof document !== 'undefined' ? (document as unknown as ModalDocumentLike) : null);
+  let open = false;
+  let token: symbol | null = null;
+  let previousFocus: FocusableElement | null = null;
+  let activeDialog: (FocusableElement & FocusableContainer) | null = null;
+  let keydown: ((event: KeyboardEvent) => void) | null = null;
+
+  const close = (): void => {
+    if (!open) return;
+    open = false;
+    if (doc !== null && keydown !== null) {
+      doc.removeEventListener('keydown', keydown, true);
+    }
+    if (token !== null) removeModal(token);
+    keydown = null;
+    token = null;
+    activeDialog = null;
+    const target = previousFocus;
+    previousFocus = null;
+    const targetConnected = (target as unknown as { isConnected?: boolean } | null)?.isConnected;
+    if (target !== null && targetConnected !== false) {
+      try {
+        target.focus();
+      } catch {
+        // The trigger may have been removed after the state transition.
+      }
+    }
+  };
+
+  return {
+    sync(nextOpen, dialog, onEscape) {
+      if (nextOpen === open) return;
+      if (!nextOpen) {
+        close();
+        return;
+      }
+      open = true;
+      token = Symbol('approval-modal');
+      previousFocus = captureFocusTarget(doc?.activeElement ?? null);
+      pushModal(token);
+      activeDialog = dialog;
+      if (dialog !== null) focusInsideDialog(dialog);
+      keydown = (event: KeyboardEvent): void => {
+        if (token === null || !isTopModal(token)) return;
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          onEscape();
+          return;
+        }
+        if (event.key === 'Tab' && activeDialog !== null) {
+          trapTabKey(event, activeDialog);
+        }
+      };
+      doc?.addEventListener('keydown', keydown, true);
+    },
+    close,
+    isOpen() {
+      return open;
+    },
+  };
+}

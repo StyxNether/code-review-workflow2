@@ -3,18 +3,13 @@ import type { SettingsSnapshotDto } from '@crw2/workflow/protocol';
 import { api, errorMessage } from '../api';
 import { JsonView } from '../components/JsonView';
 import { isSettingsDirty, type SettingsFormValues } from '../settings-form';
-import {
-  readStoredThemePreference,
-  setThemePreference,
-  subscribeTheme,
-  themeLabel,
-  type ThemePreference,
-} from '../theme';
+import { themeLabel, type ThemePreference } from '../theme';
+import { validateSettingsForm, type FieldErrors } from '../validation';
 import { useApp } from '../App';
 
 /** Settings page: shared CLI/Web validation semantics, model probe, legacy import, workspaces. */
 export function SettingsPage(): React.JSX.Element {
-  const { bootstrap, refreshBootstrap } = useApp();
+  const { bootstrap, refreshBootstrap, theme, changeTheme } = useApp();
   const [snapshot, setSnapshot] = useState<SettingsSnapshotDto | null>(null);
   const [modelRef, setModelRef] = useState('');
   const [thinking, setThinking] = useState('');
@@ -27,20 +22,21 @@ export function SettingsPage(): React.JSX.Element {
   const [contextTokenBudget, setContextTokenBudget] = useState('');
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [probeResult, setProbeResult] = useState<string | null>(null);
   const [importResult, setImportResult] = useState<unknown>(null);
   const [workspacePath, setWorkspacePath] = useState('');
   const [workspaceName, setWorkspaceName] = useState('');
   const [saving, setSaving] = useState(false);
-  const [theme, setTheme] = useState<ThemePreference>(() => {
-    try {
-      return readStoredThemePreference(typeof localStorage === 'undefined' ? null : localStorage);
-    } catch {
-      return 'system';
-    }
-  });
 
-  useEffect(() => subscribeTheme(setTheme), []);
+  const clearFieldError = useCallback((field: string): void => {
+    setFieldErrors((prev) => {
+      if (prev[field] === undefined) return prev;
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
+  }, []);
 
   const applySnapshot = useCallback((data: SettingsSnapshotDto): void => {
     setSnapshot(data);
@@ -75,35 +71,32 @@ export function SettingsPage(): React.JSX.Element {
     event.preventDefault();
     setMessage(null);
     setError(null);
-    if (roundDefault.trim() === '' || roundLimit.trim() === '') {
-      setError('轮次必须填写 0–20 的整数');
+    const values: SettingsFormValues = {
+      modelRef,
+      thinking,
+      roundDefault,
+      roundLimit,
+      permissionMode,
+      disableExec,
+      parallelReview,
+      severeOnly,
+      contextTokenBudget,
+    };
+    const validation = validateSettingsForm(values, {
+      thinkingLevels: snapshot?.defaults.thinkingLevels ?? [],
+    });
+    if (!validation.ok) {
+      setFieldErrors(validation.fieldErrors);
+      const messages = Object.values(validation.fieldErrors);
+      setError(`设置校验失败：${messages.join('；')}`);
       return;
     }
-    const defaultNumber = Number(roundDefault);
-    const limitNumber = Number(roundLimit);
-    if (!Number.isInteger(defaultNumber) || !Number.isInteger(limitNumber)) {
-      setError('轮次必须填写 0–20 的整数');
-      return;
-    }
-    if (contextTokenBudget.trim() !== '' && !Number.isInteger(Number(contextTokenBudget))) {
-      setError('上下文 token 预算必须是整数');
-      return;
-    }
-    const budget = contextTokenBudget.trim();
+    setFieldErrors({});
     setSaving(true);
     try {
       const data = await api<SettingsSnapshotDto>('/api/config', {
         method: 'PUT',
-        body: {
-          modelRef: modelRef.trim().length > 0 ? modelRef.trim() : null,
-          thinking: thinking.trim().length > 0 ? thinking.trim() : null,
-          rounds: { default: defaultNumber, limit: limitNumber },
-          permissionMode,
-          disableExec,
-          parallelReview,
-          severeOnly,
-          contextTokenBudget: budget.length > 0 ? Number(budget) : null,
-        },
+        body: validation.payload,
       });
       applySnapshot(data);
       setMessage('设置已保存');
@@ -229,11 +222,7 @@ export function SettingsPage(): React.JSX.Element {
           <select
             data-testid="settings-theme"
             value={theme}
-            onChange={(event) => {
-              const next = event.target.value as ThemePreference;
-              setThemePreference(next);
-              setTheme(next);
-            }}
+            onChange={(event) => changeTheme(event.target.value as ThemePreference)}
           >
             <option value="system">跟随系统</option>
             <option value="light">浅色</option>
@@ -245,18 +234,31 @@ export function SettingsPage(): React.JSX.Element {
           <span>默认模型（modelRef）</span>
           <input
             data-testid="settings-model-ref"
+            aria-invalid={fieldErrors.modelRef !== undefined}
             value={modelRef}
-            onChange={(event) => setModelRef(event.target.value)}
+            onChange={(event) => {
+              setModelRef(event.target.value);
+              clearFieldError('modelRef');
+            }}
             placeholder="例如 Provider/model-name"
           />
+          {fieldErrors.modelRef !== undefined && (
+            <span className="field-error" role="alert" data-testid="settings-model-ref-error">
+              {fieldErrors.modelRef}
+            </span>
+          )}
         </label>
         <label className="field">
           <span>思考挡位（thinking；可填已知挡位或 budget:&lt;n&gt;）</span>
           <input
             data-testid="settings-thinking"
+            aria-invalid={fieldErrors.thinking !== undefined}
             list="thinking-levels"
             value={thinking}
-            onChange={(event) => setThinking(event.target.value)}
+            onChange={(event) => {
+              setThinking(event.target.value);
+              clearFieldError('thinking');
+            }}
             placeholder="留空不设置"
           />
           <datalist id="thinking-levels">
@@ -264,52 +266,93 @@ export function SettingsPage(): React.JSX.Element {
               <option key={level} value={level} />
             ))}
           </datalist>
+          {fieldErrors.thinking !== undefined && (
+            <span className="field-error" role="alert" data-testid="settings-thinking-error">
+              {fieldErrors.thinking}
+            </span>
+          )}
         </label>
         <label className="field">
           <span>默认轮次 default（0–20）</span>
           <input
             data-testid="settings-rounds-default"
+            aria-invalid={fieldErrors.roundDefault !== undefined}
             type="number"
             min={0}
             max={20}
             value={roundDefault}
-            onChange={(event) => setRoundDefault(event.target.value)}
+            onChange={(event) => {
+              setRoundDefault(event.target.value);
+              clearFieldError('roundDefault');
+            }}
           />
+          {fieldErrors.roundDefault !== undefined && (
+            <span className="field-error" role="alert" data-testid="settings-round-default-error">
+              {fieldErrors.roundDefault}
+            </span>
+          )}
         </label>
         <label className="field">
           <span>轮次上限 limit（0–20）</span>
           <input
             data-testid="settings-rounds-limit"
+            aria-invalid={fieldErrors.roundLimit !== undefined}
             type="number"
             min={0}
             max={20}
             value={roundLimit}
-            onChange={(event) => setRoundLimit(event.target.value)}
+            onChange={(event) => {
+              setRoundLimit(event.target.value);
+              clearFieldError('roundLimit');
+            }}
           />
+          {fieldErrors.roundLimit !== undefined && (
+            <span className="field-error" role="alert" data-testid="settings-round-limit-error">
+              {fieldErrors.roundLimit}
+            </span>
+          )}
         </label>
         <label className="field">
           <span>权限模式</span>
           <select
             data-testid="settings-permission-mode"
+            aria-invalid={fieldErrors.permissionMode !== undefined}
             value={permissionMode}
-            onChange={(event) => setPermissionMode(event.target.value)}
+            onChange={(event) => {
+              setPermissionMode(event.target.value);
+              clearFieldError('permissionMode');
+            }}
           >
             <option value="ask">ask（高风险操作询问）</option>
             <option value="auto">auto（自动允许）</option>
             <option value="full">full（完全放行）</option>
           </select>
+          {fieldErrors.permissionMode !== undefined && (
+            <span className="field-error" role="alert" data-testid="settings-permission-mode-error">
+              {fieldErrors.permissionMode}
+            </span>
+          )}
         </label>
         <label className="field">
           <span>上下文 token 预算（可选）</span>
           <input
             data-testid="settings-context-budget"
+            aria-invalid={fieldErrors.contextTokenBudget !== undefined}
             type="number"
             min={1024}
             max={1000000}
             value={contextTokenBudget}
-            onChange={(event) => setContextTokenBudget(event.target.value)}
+            onChange={(event) => {
+              setContextTokenBudget(event.target.value);
+              clearFieldError('contextTokenBudget');
+            }}
             placeholder="留空使用默认"
           />
+          {fieldErrors.contextTokenBudget !== undefined && (
+            <span className="field-error" role="alert" data-testid="settings-context-budget-error">
+              {fieldErrors.contextTokenBudget}
+            </span>
+          )}
         </label>
         <label className="checkbox-row">
           <input
@@ -375,11 +418,13 @@ export function SettingsPage(): React.JSX.Element {
         <form className="inline-form" onSubmit={(event) => void addWorkspace(event)}>
           <input
             data-testid="workspace-path-input"
+            aria-label="工作区路径"
             value={workspacePath}
             onChange={(event) => setWorkspacePath(event.target.value)}
             placeholder="本地目录绝对路径"
           />
           <input
+            aria-label="工作区名称（可选）"
             value={workspaceName}
             onChange={(event) => setWorkspaceName(event.target.value)}
             placeholder="名称（可选）"

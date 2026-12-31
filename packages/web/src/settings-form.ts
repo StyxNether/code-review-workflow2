@@ -52,16 +52,32 @@ export function isSettingsDirty(values: SettingsFormValues, snapshot: SettingsSn
   return saved.some((value, index) => value !== current[index]);
 }
 
-/** Validates the optional 0–10 max-iterations input shared by run/session forms. */
-export function parseOptionalMaxIterations(raw: string): { ok: true; value?: number } | { ok: false; message: string } {
+function parseOptionalIntInRange(
+  raw: string,
+  min: number,
+  max: number,
+  label: string,
+): { ok: true; value?: number } | { ok: false; message: string } {
   const trimmed = raw.trim();
   if (trimmed === '') return { ok: true };
   if (!/^\d+$/.test(trimmed)) {
-    return { ok: false, message: '最大轮次必须是 0–10 的整数' };
+    return { ok: false, message: `${label}必须是 ${min}–${max} 的整数` };
   }
   const value = Number(trimmed);
-  if (!Number.isInteger(value) || value < 0 || value > 10) {
-    return { ok: false, message: '最大轮次必须是 0–10 的整数' };
+  if (!Number.isInteger(value) || value < min || value > max) {
+    return { ok: false, message: `${label}必须是 ${min}–${max} 的整数` };
   }
   return { ok: true, value };
+}
+
+/** Validates the optional 0–10 max-iterations input shared by run/session forms. */
+export function parseOptionalMaxIterations(raw: string): { ok: true; value?: number } | { ok: false; message: string } {
+  return parseOptionalIntInRange(raw, 0, 10, '最大轮次');
+}
+
+/** Validates the optional 0–20 initial-rounds input for session creation. */
+export function parseOptionalSessionMaxIterations(
+  raw: string,
+): { ok: true; value?: number } | { ok: false; message: string } {
+  return parseOptionalIntInRange(raw, 0, 20, '初始轮次');
 }

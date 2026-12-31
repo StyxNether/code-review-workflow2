@@ -10,10 +10,10 @@ import {
   useState,
 } from 'react';
 import type { ApprovalDto, BootstrapDto } from '@crw2/workflow/protocol';
-import { api, errorMessage } from './api';
+import { api, errorMessage, startPolling, subscribeUnauthorized } from './api';
 import { ApprovalModal } from './components/ApprovalModal';
 import {
-  initTheme,
+  getCurrentThemePreference,
   nextThemePreference,
   setThemePreference,
   subscribeTheme,
@@ -48,9 +48,11 @@ export interface AppContextValue {
   refreshApprovals: () => Promise<void>;
   navigate: (to: string) => void;
   pathname: string;
+  theme: ThemePreference;
+  changeTheme: (preference: ThemePreference) => void;
 }
 
-const AppContext = createContext<AppContextValue | null>(null);
+export const AppContext = createContext<AppContextValue | null>(null);
 
 export function useApp(): AppContextValue {
   const value = useContext(AppContext);
@@ -119,7 +121,7 @@ export function App(): React.JSX.Element {
   const [pathname, setPathname] = useState(() => window.location.pathname);
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalDto[]>([]);
   const [dismissedSignature, setDismissedSignature] = useState<string | null>(null);
-  const [theme, setTheme] = useState<ThemePreference>(() => initTheme());
+  const [theme, setTheme] = useState<ThemePreference>(() => getCurrentThemePreference());
   const initialized = useRef(false);
 
   useEffect(() => subscribeTheme(setTheme), []);
@@ -127,6 +129,7 @@ export function App(): React.JSX.Element {
   const loadBootstrap = useCallback(async (): Promise<void> => {
     const data = await api<BootstrapDto>('/api/bootstrap');
     setBootstrap(data);
+    setLoginError(null);
     setStatus('ready');
   }, []);
 
@@ -179,13 +182,23 @@ export function App(): React.JSX.Element {
     document.title = `${pageTitle(pathname)} · crw2`;
   }, [pathname]);
 
+  useEffect(
+    () =>
+      subscribeUnauthorized(() => {
+        // Cookie expired or the server restarted with a new token: drop all
+        // session-bound UI state and return to the login gate.
+        setStatus('login');
+        setBootstrap(null);
+        setPendingApprovals([]);
+        setDismissedSignature(null);
+        setLoginError('登录状态已失效，请重新输入访问 token');
+      }),
+    [],
+  );
+
   useEffect(() => {
     if (status !== 'ready') return;
-    void refreshApprovals();
-    const timer = setInterval(() => {
-      void refreshApprovals();
-    }, 3000);
-    return () => clearInterval(timer);
+    return startPolling(() => refreshApprovals(), 3000);
   }, [status, refreshApprovals]);
 
   const navigate = useCallback((to: string): void => {
@@ -229,10 +242,13 @@ export function App(): React.JSX.Element {
     await refreshBootstrap();
   };
 
-  const cycleTheme = (): void => {
-    const next = nextThemePreference(theme);
+  const changeTheme = useCallback((next: ThemePreference): void => {
     setThemePreference(next);
     setTheme(next);
+  }, []);
+
+  const cycleTheme = (): void => {
+    changeTheme(nextThemePreference(theme));
   };
 
   if (status === 'loading') {
@@ -286,6 +302,8 @@ export function App(): React.JSX.Element {
     refreshApprovals,
     navigate,
     pathname,
+    theme,
+    changeTheme,
   };
   const modalVisible = pendingApprovals.length > 0 && dismissedSignature !== pendingSignature;
 

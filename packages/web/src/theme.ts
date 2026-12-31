@@ -39,6 +39,38 @@ export interface ThemeRoot {
   style: { colorScheme: string };
 }
 
+export interface ThemeRootReadable {
+  getAttribute?(name: string): string | null;
+}
+
+let currentPreference: ThemePreference = 'system';
+
+/** Reads the theme currently applied to a root element (`data-theme`). */
+export function readThemeFromRoot(root: ThemeRootReadable | null | undefined): ThemePreference {
+  if (root === null || root === undefined || typeof root.getAttribute !== 'function') {
+    return 'system';
+  }
+  try {
+    const value = root.getAttribute('data-theme');
+    return value === 'light' || value === 'dark' ? value : 'system';
+  } catch {
+    return 'system';
+  }
+}
+
+/**
+ * Shared current theme reader. Prefers the live document root so storage being
+ * unavailable cannot leave a late-mounting page on a different preference.
+ */
+export function getCurrentThemePreference(root?: ThemeRootReadable | null): ThemePreference {
+  if (root !== undefined) return readThemeFromRoot(root);
+  if (typeof document !== 'undefined') {
+    const rootElement = document.documentElement as unknown as ThemeRootReadable;
+    if (typeof rootElement?.getAttribute === 'function') return readThemeFromRoot(rootElement);
+  }
+  return currentPreference;
+}
+
 /** Reads the persisted preference; storage errors (private mode) degrade to system. */
 export function readStoredThemePreference(storage: ThemeStorage | null | undefined): ThemePreference {
   if (storage === null || storage === undefined) return 'system';
@@ -74,6 +106,7 @@ function safeLocalStorage(): ThemeStorage | null {
 /** Reads, applies and returns the current browser theme preference. */
 export function initTheme(): ThemePreference {
   const preference = readStoredThemePreference(safeLocalStorage());
+  currentPreference = preference;
   if (typeof document !== 'undefined') {
     applyThemeToRoot(document.documentElement, preference);
   }
@@ -82,10 +115,12 @@ export function initTheme(): ThemePreference {
 
 /** Persists, applies and notifies listeners about a new theme preference. */
 export function setThemePreference(preference: ThemePreference): void {
+  currentPreference = preference;
   try {
     safeLocalStorage()?.setItem(THEME_STORAGE_KEY, preference);
   } catch {
-    // Storage may be unavailable (private mode); still apply for this page view.
+    // Storage may be unavailable (private mode); the root element and shared
+    // in-memory state still update for this page view.
   }
   if (typeof document !== 'undefined') {
     applyThemeToRoot(document.documentElement, preference);

@@ -1,9 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RunSummaryDto, WorkflowCatalogSummaryDto } from '@crw2/workflow/protocol';
 import { api, errorMessage } from '../api';
+import { LoadStateNotice } from '../components/LoadState';
 import { StatusBadge } from '../components/StatusBadge';
+import { buildRunCreateBody, defaultsFromSettings } from '../form-defaults';
 import { createLatestRequestGate } from '../latest-request';
-import { parseOptionalMaxIterations } from '../settings-form';
+import { loadPhase } from '../load-state';
+import {
+  clearActionError,
+  clearLoadError,
+  createPageErrorState,
+  setActionError,
+  setLoadError,
+  visibleError,
+} from '../page-errors';
 import { useApp } from '../App';
 
 /** Run record list/search + direct workflow launch form. */
@@ -13,20 +23,33 @@ export function RunsPage(): React.JSX.Element {
   const [search, setSearch] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
-  const [error, setError] = useState<string | null>(null);
+  const [errors, setErrors] = useState(createPageErrorState);
+  const [runsLoaded, setRunsLoaded] = useState(false);
+  const [runsLoading, setRunsLoading] = useState(true);
   const [workflowId, setWorkflowId] = useState('review-fix-loop');
   const [requirement, setRequirement] = useState('');
   const [maxIterations, setMaxIterations] = useState('');
   const [roundsMode, setRoundsMode] = useState('up-to');
-  const [severeOnly, setSevereOnly] = useState(false);
-  const [parallelReview, setParallelReview] = useState(false);
-  const [disableExec, setDisableExec] = useState(false);
+  const [severeOnly, setSevereOnly] = useState(
+    () => defaultsFromSettings(bootstrap.config.settings).severeOnly,
+  );
+  const [parallelReview, setParallelReview] = useState(
+    () => defaultsFromSettings(bootstrap.config.settings).parallelReview,
+  );
+  const [disableExec, setDisableExec] = useState(
+    () => defaultsFromSettings(bootstrap.config.settings).disableExec,
+  );
+  const [touchedFlags, setTouchedFlags] = useState<{
+    severeOnly?: boolean;
+    disableExec?: boolean;
+  }>({});
   const [modelRef, setModelRef] = useState('');
   const [starting, setStarting] = useState(false);
   const requestGate = useRef(createLatestRequestGate());
 
   const loadRuns = useCallback(async (): Promise<void> => {
     const seq = requestGate.current.next();
+    setRunsLoading(true);
     const params = new URLSearchParams();
     if (appliedSearch.trim().length > 0) params.set('search', appliedSearch.trim());
     if (statusFilter !== '') params.set('status', statusFilter);
@@ -35,8 +58,14 @@ export function RunsPage(): React.JSX.Element {
       const data = await api<{ runs: RunSummaryDto[] }>(`/api/runs${query.length > 0 ? `?${query}` : ''}`);
       if (!requestGate.current.isCurrent(seq)) return;
       setRuns(data.runs);
+      setRunsLoaded(true);
+      setRunsLoading(false);
+      setErrors((prev) => clearLoadError(prev, 'list'));
     } catch (caught) {
-      if (requestGate.current.isCurrent(seq)) setError(errorMessage(caught));
+      if (requestGate.current.isCurrent(seq)) {
+        setRunsLoading(false);
+        setErrors((prev) => setLoadError(prev, 'list', errorMessage(caught)));
+      }
     }
   }, [appliedSearch, statusFilter]);
 
@@ -58,30 +87,38 @@ export function RunsPage(): React.JSX.Element {
 
   const workflows: WorkflowCatalogSummaryDto[] = bootstrap.workflows;
 
+  const error = visibleError(errors, ['list']);
+  const listPhase = loadPhase({
+    loading: runsLoading,
+    loaded: runsLoaded,
+    error: errors.loadErrors.list ?? null,
+  });
+
   const startRun = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
-    setError(null);
-    const parsedIterations = parseOptionalMaxIterations(maxIterations);
-    if (!parsedIterations.ok) {
-      setError(parsedIterations.message);
+    setErrors((prev) => clearActionError(prev));
+    const built = buildRunCreateBody({
+      workflowId,
+      requirement,
+      maxIterationsRaw: maxIterations,
+      roundsMode,
+      severeOnly,
+      parallelReview,
+      disableExec,
+      touched: touchedFlags,
+      modelRef,
+    });
+    if (!built.ok) {
+      setErrors((prev) => setActionError(prev, built.message));
       return;
     }
     setStarting(true);
     try {
-      const body: Record<string, unknown> = {
-        workflowId: parallelReview && workflowId === 'review-fix-loop' ? 'parallel-review' : workflowId,
-        severeOnly,
-        disableExec,
-        roundsMode,
-      };
-      if (requirement.trim().length > 0) body.requirement = requirement.trim();
-      if (parsedIterations.value !== undefined) body.maxIterations = parsedIterations.value;
-      if (modelRef.trim().length > 0) body.modelRef = modelRef.trim();
-      const result = await api<{ runId: string }>('/api/runs', { method: 'POST', body });
+      const result = await api<{ runId: string }>('/api/runs', { method: 'POST', body: built.body });
       await refreshBootstrap();
       navigate(`/runs/${encodeURIComponent(result.runId)}`);
     } catch (caught) {
-      setError(errorMessage(caught));
+      setErrors((prev) => setActionError(prev, errorMessage(caught)));
     } finally {
       setStarting(false);
     }
@@ -91,8 +128,23 @@ export function RunsPage(): React.JSX.Element {
     <div className="page" data-testid="runs-page">
       <h1>运行记录</h1>
       {error !== null && (
-        <div className="notice notice-error" role="alert" data-testid="runs-error">
-          {error}
+        <div
+          className="notice notice-error notice-row"
+          role="alert"
+          data-testid="runs-error"
+          data-error-source={errors.actionError !== null ? 'action' : 'load'}
+        >
+          <span>{error}</span>
+          {errors.actionError === null && (
+            <button
+              type="button"
+              className="btn btn-small"
+              data-testid="runs-retry"
+              onClick={() => void loadRuns()}
+            >
+              重试
+            </button>
+          )}
         </div>
       )}
       <form className="card form-grid" onSubmit={(event) => void startRun(event)} data-testid="start-run-form">
@@ -159,8 +211,12 @@ export function RunsPage(): React.JSX.Element {
           <label className="checkbox-row">
             <input
               type="checkbox"
+              data-testid="run-severe-only"
               checked={severeOnly}
-              onChange={(event) => setSevereOnly(event.target.checked)}
+              onChange={(event) => {
+                setSevereOnly(event.target.checked);
+                setTouchedFlags((prev) => ({ ...prev, severeOnly: true }));
+              }}
             />
             <span>仅严重阻塞（severe-only）</span>
           </label>
@@ -177,7 +233,10 @@ export function RunsPage(): React.JSX.Element {
               type="checkbox"
               data-testid="run-disable-exec"
               checked={disableExec}
-              onChange={(event) => setDisableExec(event.target.checked)}
+              onChange={(event) => {
+                setDisableExec(event.target.checked);
+                setTouchedFlags((prev) => ({ ...prev, disableExec: true }));
+              }}
             />
             <span>禁用命令执行（--no-exec）</span>
           </label>
@@ -195,11 +254,16 @@ export function RunsPage(): React.JSX.Element {
           <div className="inline-form">
             <input
               data-testid="run-search-input"
+              aria-label="搜索运行记录"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
               placeholder="搜索 runId / 工作流 / 状态 / 会话"
             />
-            <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
+            <select
+              aria-label="按状态筛选运行记录"
+              value={statusFilter}
+              onChange={(event) => setStatusFilter(event.target.value)}
+            >
               <option value="">全部状态</option>
               <option value="running">running</option>
               <option value="interrupted">interrupted</option>
@@ -213,10 +277,18 @@ export function RunsPage(): React.JSX.Element {
             </button>
           </div>
         </div>
-        {runs.length === 0 ? (
-          <p className="muted">暂无运行记录</p>
-        ) : (
-          <table className="table" data-testid="runs-table">
+        <LoadStateNotice
+          phase={listPhase}
+          loadingText="正在加载运行记录…"
+          errorText={errors.loadErrors.list ?? null}
+          onRetry={() => void loadRuns()}
+          testId="runs"
+        />
+        {listPhase === 'ready' &&
+          (runs.length === 0 ? (
+            <p className="muted">暂无运行记录</p>
+          ) : (
+            <table className="table" data-testid="runs-table">
             <thead>
               <tr>
                 <th>runId</th>
@@ -261,7 +333,7 @@ export function RunsPage(): React.JSX.Element {
               ))}
             </tbody>
           </table>
-        )}
+          ))}
       </section>
     </div>
   );

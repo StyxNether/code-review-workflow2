@@ -1,8 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { EventEnvelopeV1, RunDiffResponseDto } from '@crw2/workflow/protocol';
-import { api, errorMessage, subscribeRunEvents } from '../../api';
+import {
+  api,
+  apiErrorFromResponse,
+  errorMessage,
+  fetchAllRunEvents,
+  subscribeRunEvents,
+} from '../../api';
+import { LoadStateNotice } from '../../components/LoadState';
 import { StatusBadge } from '../../components/StatusBadge';
+import { Tabs } from '../../components/Tabs';
 import { createLatestRequestGate } from '../../latest-request';
+import { loadPhase } from '../../load-state';
+import {
+  clearActionError,
+  clearLoadError,
+  createPageErrorState,
+  setActionError,
+  setLoadError,
+  visibleError,
+} from '../../page-errors';
 import { useApp } from '../../App';
 import { ApprovalsTab } from './ApprovalsTab';
 import { FindingsTab } from './FindingsTab';
@@ -29,7 +46,8 @@ type TabId = (typeof TABS)[number]['id'];
 export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
   const { navigate, refreshApprovals } = useApp();
   const [detail, setDetail] = useState<Detail | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [errors, setErrors] = useState(createPageErrorState);
+  const [detailLoading, setDetailLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [tab, setTab] = useState<TabId>('overview');
   const [eventsMap, setEventsMap] = useState<Map<number, EventEnvelopeV1>>(new Map());
@@ -52,40 +70,46 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
 
   const loadDetail = useCallback(async (): Promise<void> => {
     const seq = detailGate.current.next();
+    setDetailLoading(true);
     try {
       const data = await api<Detail>(`/api/runs/${encodeURIComponent(runId)}`);
       if (!detailGate.current.isCurrent(seq)) return;
       setDetail(data);
+      setDetailLoading(false);
+      setErrors((prev) => clearLoadError(prev, 'detail'));
       setDiffFrom((prev) => prev || data.versions[0]?.versionName || '');
       setDiffTo((prev) => prev || data.versions[data.versions.length - 1]?.versionName || '');
     } catch (caught) {
-      if (detailGate.current.isCurrent(seq)) setError(errorMessage(caught));
+      if (detailGate.current.isCurrent(seq)) {
+        setDetailLoading(false);
+        setErrors((prev) => setLoadError(prev, 'detail', errorMessage(caught)));
+      }
     }
   }, [runId]);
 
   useEffect(() => {
     detailGate.current.invalidate();
     setDetail(null);
+    setDetailLoading(true);
     setEventsMap(new Map());
     setDiff(null);
     setFileViewer(null);
-    setError(null);
+    setErrors(createPageErrorState());
     setNotice(null);
     setSelectedNodeId(null);
     setOnlySelectedNode(true);
     setLocateHint(null);
     setSeverityFilter('');
     void loadDetail();
+    let eventsCancelled = false;
     void (async () => {
       try {
-        const data = await api<{ events: EventEnvelopeV1[] }>(
-          `/api/runs/${encodeURIComponent(runId)}/events`,
-        );
-        const next = new Map<number, EventEnvelopeV1>();
-        for (const event of data.events) next.set(event.seq, event);
+        // Fetch all pages so long runs (>1000 events) keep a complete timeline.
+        const loaded = await fetchAllRunEvents(runId);
+        if (eventsCancelled) return;
         setEventsMap((prev) => {
           const merged = new Map(prev);
-          for (const [seq, event] of next) if (!merged.has(seq)) merged.set(seq, event);
+          for (const event of loaded) if (!merged.has(event.seq)) merged.set(event.seq, event);
           return merged;
         });
       } catch {
@@ -134,8 +158,10 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
         }
       },
       onConnectionError: () => setSseError(true),
+      onOpen: () => setSseError(false),
     });
     return () => {
+      eventsCancelled = true;
       detailGate.current.invalidate();
       fileGate.current.invalidate();
       diffGate.current.invalidate();
@@ -169,7 +195,7 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
     action: 'cancel' | 'continue' | 'restart',
   ): Promise<void> => {
     setBusy(action);
-    setError(null);
+    setErrors((prev) => clearActionError(prev));
     setNotice(null);
     try {
       if (action === 'cancel') {
@@ -202,20 +228,20 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
         navigate(`/runs/${encodeURIComponent(result.runId)}`);
       }
     } catch (caught) {
-      setError(errorMessage(caught));
+      setErrors((prev) => setActionError(prev, errorMessage(caught)));
     } finally {
       setBusy(null);
     }
   };
 
   const downloadReport = async (format: 'md' | 'json'): Promise<void> => {
-    setError(null);
+    setErrors((prev) => clearActionError(prev));
     try {
       const response = await fetch(
         `/api/runs/${encodeURIComponent(runId)}/report?format=${format}`,
         { credentials: 'same-origin' },
       );
-      if (!response.ok) throw new Error(`导出失败（${response.status}）`);
+      if (!response.ok) throw await apiErrorFromResponse(response);
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
@@ -227,13 +253,13 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       setNotice(`已导出报告（${format}）`);
     } catch (caught) {
-      setError(errorMessage(caught));
+      setErrors((prev) => setActionError(prev, errorMessage(caught)));
     }
   };
 
   const loadFile = async (versionName: string, path: string): Promise<void> => {
     const seq = fileGate.current.next();
-    setError(null);
+    setErrors((prev) => clearActionError(prev));
     try {
       const data = await api<{ versionName: string; path: string; content: string }>(
         `/api/runs/${encodeURIComponent(runId)}/versions/${encodeURIComponent(versionName)}/file?path=${encodeURIComponent(path)}`,
@@ -241,15 +267,17 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
       if (!fileGate.current.isCurrent(seq)) return;
       setFileViewer(data);
     } catch (caught) {
-      if (fileGate.current.isCurrent(seq)) setError(errorMessage(caught));
+      if (fileGate.current.isCurrent(seq)) {
+        setErrors((prev) => setActionError(prev, errorMessage(caught)));
+      }
     }
   };
 
   const loadDiffWith = async (from: string, to: string): Promise<void> => {
     const seq = diffGate.current.next();
-    setError(null);
+    setErrors((prev) => clearActionError(prev));
     if (from === '' || to === '') {
-      setError('请选择要比较的两个版本');
+      setErrors((prev) => setActionError(prev, '请选择要比较的两个版本'));
       return;
     }
     try {
@@ -259,7 +287,9 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
       if (!diffGate.current.isCurrent(seq)) return;
       setDiff(data);
     } catch (caught) {
-      if (diffGate.current.isCurrent(seq)) setError(errorMessage(caught));
+      if (diffGate.current.isCurrent(seq)) {
+        setErrors((prev) => setActionError(prev, errorMessage(caught)));
+      }
     }
   };
 
@@ -304,16 +334,25 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
     }
   };
 
+  const error = visibleError(errors, ['detail']);
+  const detailPhase = loadPhase({
+    loading: detailLoading,
+    loaded: detail !== null,
+    error: errors.loadErrors.detail ?? null,
+  });
+
   if (detail === null) {
     return (
       <div className="page" data-testid="run-detail">
-        {error !== null ? (
-          <div className="notice notice-error" role="alert">
-            {error}
-          </div>
-        ) : (
-          <p className="muted">正在加载运行详情…</p>
-        )}
+        <div className="card">
+          <LoadStateNotice
+            phase={detailPhase}
+            loadingText="正在加载运行详情…"
+            errorText={errors.loadErrors.detail ?? null}
+            onRetry={() => void loadDetail()}
+            testId="run-detail"
+          />
+        </div>
       </div>
     );
   }
@@ -338,6 +377,66 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
   const usage = record.usage;
   const cacheRate =
     usage?.cacheHitRate !== undefined ? `${(usage.cacheHitRate * 100).toFixed(1)}%` : '—';
+
+  const renderTabPanel = (panelId: TabId): React.ReactNode => {
+    if (panelId === 'overview') {
+      return (
+        <OverviewTab
+          detail={detail}
+          record={record}
+          graph={graph}
+          selectedNodeId={selectedNodeId}
+          onSelectNode={selectNodeForLogs}
+          navigate={navigate}
+        />
+      );
+    }
+    if (panelId === 'timeline') return <TimelineTab events={events} />;
+    if (panelId === 'nodes') {
+      return (
+        <NodesTab
+          logs={detail.workLogs}
+          selectedNodeId={selectedNodeId}
+          onlySelected={onlySelectedNode}
+          onOnlySelectedChange={setOnlySelectedNode}
+          onSelectNode={(nodeId) => {
+            setSelectedNodeId(nodeId);
+            if (nodeId === null) setOnlySelectedNode(true);
+          }}
+        />
+      );
+    }
+    if (panelId === 'plans') return <PlansTab plans={detail.plans} navigate={navigate} />;
+    if (panelId === 'findings') {
+      return (
+        <FindingsTab
+          findings={detail.findings}
+          fixes={detail.fixes}
+          fixesDeleted={fixesDeleted}
+          severityFilter={severityFilter}
+          onSeverityFilter={setSeverityFilter}
+          onLocateFinding={locateFinding}
+        />
+      );
+    }
+    if (panelId === 'versions') {
+      return (
+        <VersionsTab
+          versions={detail.versions}
+          diffFrom={diffFrom}
+          diffTo={diffTo}
+          diff={diff}
+          fileViewer={fileViewer}
+          locateHint={locateHint}
+          onDiffFromChange={setDiffFrom}
+          onDiffToChange={setDiffTo}
+          onLoadDiff={() => void loadDiff()}
+          onLoadFile={(versionName, path) => void loadFile(versionName, path)}
+        />
+      );
+    }
+    return <ApprovalsTab approvals={allApprovals} />;
+  };
 
   return (
     <div className="page page-wide" data-testid="run-detail" data-run-id={runId}>
@@ -465,8 +564,23 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
         </div>
       )}
       {error !== null && (
-        <div className="notice notice-error" role="alert" data-testid="run-action-error">
-          {error}
+        <div
+          className="notice notice-error notice-row"
+          role="alert"
+          data-testid="run-action-error"
+          data-error-source={errors.actionError !== null ? 'action' : 'load'}
+        >
+          <span>{error}</span>
+          {errors.actionError === null && (
+            <button
+              type="button"
+              className="btn btn-small"
+              data-testid="run-detail-retry"
+              onClick={() => void loadDetail()}
+            >
+              重试
+            </button>
+          )}
         </div>
       )}
       {notice !== null && (
@@ -480,75 +594,16 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
         </div>
       )}
 
-      <div className="tabs" role="tablist" aria-label="运行详情视图">
-        {TABS.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            role="tab"
-            id={`tab-${item.id}`}
-            aria-selected={tab === item.id}
-            aria-controls={`panel-${item.id}`}
-            data-testid={`tab-${item.id}`}
-            className={`tab ${tab === item.id ? 'tab-active' : ''}`}
-            onClick={() => setTab(item.id)}
-          >
-            {item.label}
-          </button>
-        ))}
-      </div>
-
-      <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
-        {tab === 'overview' && (
-          <OverviewTab
-            detail={detail}
-            record={record}
-            graph={graph}
-            selectedNodeId={selectedNodeId}
-            onSelectNode={selectNodeForLogs}
-            navigate={navigate}
-          />
-        )}
-        {tab === 'timeline' && <TimelineTab events={events} />}
-        {tab === 'nodes' && (
-          <NodesTab
-            logs={detail.workLogs}
-            selectedNodeId={selectedNodeId}
-            onlySelected={onlySelectedNode}
-            onOnlySelectedChange={setOnlySelectedNode}
-            onSelectNode={(nodeId) => {
-              setSelectedNodeId(nodeId);
-              if (nodeId === null) setOnlySelectedNode(true);
-            }}
-          />
-        )}
-        {tab === 'plans' && <PlansTab plans={detail.plans} navigate={navigate} />}
-        {tab === 'findings' && (
-          <FindingsTab
-            findings={detail.findings}
-            fixes={detail.fixes}
-            fixesDeleted={fixesDeleted}
-            severityFilter={severityFilter}
-            onSeverityFilter={setSeverityFilter}
-            onLocateFinding={locateFinding}
-          />
-        )}
-        {tab === 'versions' && (
-          <VersionsTab
-            versions={detail.versions}
-            diffFrom={diffFrom}
-            diffTo={diffTo}
-            diff={diff}
-            fileViewer={fileViewer}
-            locateHint={locateHint}
-            onDiffFromChange={setDiffFrom}
-            onDiffToChange={setDiffTo}
-            onLoadDiff={() => void loadDiff()}
-            onLoadFile={(versionName, path) => void loadFile(versionName, path)}
-          />
-        )}
-        {tab === 'approvals' && <ApprovalsTab approvals={allApprovals} />}
-      </div>
+      <Tabs
+        items={TABS}
+        active={tab}
+        onChange={setTab}
+        ariaLabel="运行详情视图"
+        tabIdPrefix="tab"
+        panelIdPrefix="panel"
+        testIdPrefix="tab"
+        renderPanel={renderTabPanel}
+      />
     </div>
   );
 }

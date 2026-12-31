@@ -1,7 +1,13 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useReducer, useRef, useState } from 'react';
 import type { ApprovalDto } from '@crw2/workflow/protocol';
+import {
+  approvalFormReducer,
+  createApprovalFormState,
+  isApprovalFormBusy,
+} from '../approval-state';
 import { errorMessage } from '../api';
-import { focusInsideDialog, isTopModal, pushModal, removeModal, trapTabKey } from '../dialog-focus';
+import { createModalFocusController, type ModalFocusController } from '../dialog-focus';
+import { nextTabIndex } from '../tabs';
 import { JsonView } from './JsonView';
 
 export interface ApprovalModalProps {
@@ -38,13 +44,17 @@ export function ApprovalModal({
   onDecide,
   onDismiss,
 }: ApprovalModalProps): React.JSX.Element | null {
-  const [reason, setReason] = useState('');
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [form, dispatch] = useReducer(approvalFormReducer, undefined, createApprovalFormState);
   const [index, setIndex] = useState(0);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const titleId = useId();
+  const tabBaseId = useId().replace(/:/g, '');
   const onDismissRef = useRef(onDismiss);
+  const focusController = useRef<ModalFocusController | null>(null);
+  if (focusController.current === null) {
+    focusController.current = createModalFocusController();
+  }
+  const isOpen = visible && approvals.length > 0;
 
   useEffect(() => {
     onDismissRef.current = onDismiss;
@@ -53,58 +63,57 @@ export function ApprovalModal({
   useEffect(() => {
     if (index >= approvals.length) setIndex(0);
   }, [approvals.length, index]);
-  useEffect(() => {
-    setReason('');
-    setError(null);
-  }, [approvals[index]?.id]);
 
   useEffect(() => {
-    if (!visible || approvals.length === 0) return;
-    const token = Symbol('approval-modal');
-    const previousFocus =
-      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-    pushModal(token);
-    const dialog = dialogRef.current;
-    if (dialog !== null) focusInsideDialog(dialog);
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (!isTopModal(token)) return;
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onDismissRef.current();
-        return;
-      }
-      if (event.key === 'Tab' && dialogRef.current !== null) {
-        trapTabKey(event, dialogRef.current);
-      }
-    };
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      document.removeEventListener('keydown', onKeyDown, true);
-      removeModal(token);
-      if (previousFocus !== null && previousFocus.isConnected) {
-        try {
-          previousFocus.focus();
-        } catch {
-          // The trigger may have been removed after the state transition.
-        }
-      }
-    };
-  }, [visible, approvals.length]);
+    // Runs after every render, but the controller only opens/closes when the
+    // open state itself flips. Approval list updates therefore keep the
+    // current focus (e.g. a reason being typed) inside the dialog.
+    focusController.current?.sync(isOpen, dialogRef.current, () => onDismissRef.current());
+  });
+  useEffect(() => () => focusController.current?.close(), []);
 
-  if (!visible || approvals.length === 0) return null;
-  const current = approvals[Math.min(index, approvals.length - 1)]!;
+  if (!isOpen) return null;
+  const currentIndex = Math.min(index, approvals.length - 1);
+  const current = approvals[currentIndex]!;
+  const hasTabs = approvals.length > 1;
+  const panelId = `approval-panel-${tabBaseId}`;
+  const tabId = (itemIndex: number): string => `approval-tab-${tabBaseId}-${itemIndex}`;
+  const busy = isApprovalFormBusy(form);
+  const reason = form.reasons[current.id] ?? '';
+  const error = form.errors[current.id] ?? null;
+
+  const selectTab = (nextIndex: number): void => {
+    if (busy) return;
+    setIndex(nextIndex);
+  };
+
+  const handleTabKeyDown = (
+    event: React.KeyboardEvent<HTMLButtonElement>,
+    itemIndex: number,
+  ): void => {
+    if (busy) return;
+    const next = nextTabIndex(itemIndex, event.key, approvals.length);
+    if (next === null) return;
+    event.preventDefault();
+    selectTab(next);
+    if (typeof document !== 'undefined') document.getElementById(tabId(next))?.focus();
+  };
+
   const submit = async (decision: 'approve' | 'deny'): Promise<void> => {
-    setBusyId(current.id);
-    setError(null);
+    const approvalId = current.id;
+    const trimmedReason = reason.trim();
+    dispatch({ type: 'submitStarted', approvalId });
     try {
-      await onDecide(current.id, decision, reason.trim().length > 0 ? reason.trim() : undefined);
-      setReason('');
+      await onDecide(
+        approvalId,
+        decision,
+        trimmedReason.length > 0 ? trimmedReason : undefined,
+      );
+      dispatch({ type: 'submitSucceeded', approvalId });
     } catch (caught) {
-      setError(errorMessage(caught));
+      dispatch({ type: 'submitFailed', approvalId, message: errorMessage(caught) });
     } finally {
-      setBusyId(null);
+      dispatch({ type: 'submitFinished', approvalId });
     }
   };
 
@@ -130,23 +139,33 @@ export function ApprovalModal({
             稍后处理
           </button>
         </div>
-        {approvals.length > 1 && (
+        {hasTabs && (
           <div className="modal-tabs" role="tablist" aria-label="待审批列表">
             {approvals.map((item, itemIndex) => (
               <button
                 key={item.id}
                 type="button"
                 role="tab"
-                aria-selected={itemIndex === index}
-                className={`chip ${itemIndex === index ? 'chip-active' : ''}`}
-                onClick={() => setIndex(itemIndex)}
+                id={tabId(itemIndex)}
+                aria-selected={itemIndex === currentIndex}
+                aria-controls={panelId}
+                tabIndex={itemIndex === currentIndex ? 0 : -1}
+                disabled={busy}
+                className={`chip ${itemIndex === currentIndex ? 'chip-active' : ''}`}
+                onClick={() => selectTab(itemIndex)}
+                onKeyDown={(event) => handleTabKeyDown(event, itemIndex)}
               >
                 {KIND_LABEL[item.kind] ?? item.kind} · {item.runId}
               </button>
             ))}
           </div>
         )}
-        <div className="modal-body">
+        <div
+          className="modal-body"
+          role={hasTabs ? 'tabpanel' : undefined}
+          id={hasTabs ? panelId : undefined}
+          aria-labelledby={hasTabs ? tabId(currentIndex) : undefined}
+        >
           <div className="approval-header">
             <span className={`badge badge-${current.kind}`}>{KIND_LABEL[current.kind] ?? current.kind}</span>
             <span className="muted">
@@ -181,8 +200,11 @@ export function ApprovalModal({
               data-testid="approval-reason"
               value={reason}
               rows={3}
+              disabled={busy}
               placeholder="填写批准或拒绝的理由"
-              onChange={(event) => setReason(event.target.value)}
+              onChange={(event) =>
+                dispatch({ type: 'reasonChanged', approvalId: current.id, reason: event.target.value })
+              }
             />
           </label>
           {error !== null && (
@@ -196,7 +218,7 @@ export function ApprovalModal({
             type="button"
             className="btn btn-danger"
             data-testid="deny-btn"
-            disabled={busyId !== null}
+            disabled={busy}
             onClick={() => void submit('deny')}
           >
             拒绝
@@ -205,7 +227,7 @@ export function ApprovalModal({
             type="button"
             className="btn btn-primary"
             data-testid="approve-btn"
-            disabled={busyId !== null}
+            disabled={busy}
             onClick={() => void submit('approve')}
           >
             批准

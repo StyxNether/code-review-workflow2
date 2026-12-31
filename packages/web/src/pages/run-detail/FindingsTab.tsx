@@ -29,6 +29,7 @@ export function FindingsTab({
           <h2>Findings（{filteredFindings.length}/{findings.length}）</h2>
           <select
             data-testid="findings-severity-filter"
+            aria-label="按严重度筛选 findings"
             value={severityFilter}
             onChange={(event) => onSeverityFilter(event.target.value)}
           >
