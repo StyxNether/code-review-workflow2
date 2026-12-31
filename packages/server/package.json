@@ -16,8 +16,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "lint": "eslint .",
     "test": "vitest run",
-    "build": "tsc -p tsconfig.build.json",
-    "record:demo": "node scripts/record-demo.mjs"
+    "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
     "@crw2/workflow": "workspace:*",

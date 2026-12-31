@@ -7,13 +7,12 @@ test-results/
 *.tsbuildinfo
 .env
 .env.*
-AGENTS.md
-docs/PROGRESS.md
 .DS_Store
 Thumbs.db
 *.log
 .vite/
 .turbo/
+.zcode/
 .v2c/
 .video_agent/
 *.ppt
