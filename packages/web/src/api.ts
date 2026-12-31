@@ -1,5 +1,7 @@
 import {
+  EPHEMERAL_WORKFLOW_EVENT_TYPES,
   WORKFLOW_EVENT_TYPES,
+  type EphemeralEventEnvelopeV1,
   type EventEnvelopeV1,
   type RunEventsResponseDto,
 } from '@crw2/workflow/protocol';
@@ -155,9 +157,10 @@ export function startPolling(task: () => void | Promise<void>, intervalMs: numbe
 }
 
 /**
- * Subscribes to a run's durable SSE stream via EventSource. EventSource handles
- * `Last-Event-ID` reconnection automatically; the server replays persisted
- * events from SQLite when reconnecting. On connection errors we probe a
+ * Subscribes to a run's SSE stream via EventSource. Durable frames carry an
+ * `id`/`seq` and are replayed from SQLite on reconnect (native `Last-Event-ID`
+ * behavior). Live-only frames (`ephemeral: true`, no `id`) are delivered to
+ * `onEphemeralEvent` and never replayed. On connection errors we probe a
  * lightweight authenticated endpoint so an expired session does not loop on
  * EventSource reconnects; network failures keep the native retry behavior.
  */
@@ -165,6 +168,7 @@ export function subscribeRunEvents(
   runId: string,
   handlers: {
     onEvent: (event: EventEnvelopeV1) => void;
+    onEphemeralEvent?: (event: EphemeralEventEnvelopeV1) => void;
     onConnectionError?: () => void;
     onOpen?: () => void;
   },
@@ -172,11 +176,29 @@ export function subscribeRunEvents(
   const source = new EventSource(`/api/runs/${encodeURIComponent(runId)}/stream`);
   let closed = false;
   let probing = false;
-  for (const type of WORKFLOW_EVENT_TYPES) {
+  const listenedTypes = new Set<string>([
+    ...WORKFLOW_EVENT_TYPES,
+    ...EPHEMERAL_WORKFLOW_EVENT_TYPES,
+  ]);
+  for (const type of listenedTypes) {
     source.addEventListener(type, (rawEvent) => {
       try {
-        const parsed = JSON.parse((rawEvent as MessageEvent).data) as EventEnvelopeV1;
-        handlers.onEvent(parsed);
+        const parsed = JSON.parse((rawEvent as MessageEvent).data) as unknown;
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        const record = parsed as Record<string, unknown>;
+        if (record.ephemeral === true) {
+          if (
+            typeof record.runId === 'string' &&
+            typeof record.ts === 'string' &&
+            typeof record.type === 'string'
+          ) {
+            handlers.onEphemeralEvent?.(parsed as EphemeralEventEnvelopeV1);
+          }
+          return;
+        }
+        if (typeof record.seq === 'number' && typeof record.type === 'string') {
+          handlers.onEvent(parsed as EventEnvelopeV1);
+        }
       } catch {
         // Ignore malformed frames; durable replay will resend on reconnect.
       }

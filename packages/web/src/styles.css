@@ -1046,6 +1046,63 @@ button.chip {
   gap: 6px;
 }
 
+.live-activity-section {
+  margin-bottom: 14px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed var(--border);
+}
+
+.live-activity-section h3 {
+  margin: 0 0 4px;
+}
+
+.live-card {
+  border: 1px solid var(--accent);
+  border-left-width: 4px;
+  border-radius: 8px;
+  padding: 10px;
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--accent-soft);
+}
+
+.live-card pre,
+.worklog-card pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 280px;
+  overflow: auto;
+  margin: 4px 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--surface-2, var(--accent-soft));
+  font-size: 12px;
+}
+
+.badge-live {
+  background: var(--accent);
+  color: var(--accent-ink);
+  animation: live-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes live-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .badge-live {
+    animation: none;
+  }
+}
+
 .compact-list {
   margin: 0;
   padding-left: 18px;

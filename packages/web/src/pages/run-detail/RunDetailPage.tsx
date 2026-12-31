@@ -28,6 +28,11 @@ import { OverviewTab } from './OverviewTab';
 import { PlansTab } from './PlansTab';
 import { TimelineTab } from './TimelineTab';
 import { VersionsTab } from './VersionsTab';
+import {
+  applyDurableToLiveActivity,
+  applyEphemeralToLiveActivity,
+  type LiveActivityMap,
+} from './live-activity';
 import { findingLocationPath, type ApprovalDto, type Detail, type FindingDto, type NodeStatus } from './types';
 
 const TABS = [
@@ -51,6 +56,7 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
   const [notice, setNotice] = useState<string | null>(null);
   const [tab, setTab] = useState<TabId>('overview');
   const [eventsMap, setEventsMap] = useState<Map<number, EventEnvelopeV1>>(new Map());
+  const [liveActivity, setLiveActivity] = useState<LiveActivityMap>({});
   const [sseError, setSseError] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [restartVersion, setRestartVersion] = useState('');
@@ -92,6 +98,7 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
     setDetail(null);
     setDetailLoading(true);
     setEventsMap(new Map());
+    setLiveActivity({});
     setDiff(null);
     setFileViewer(null);
     setErrors(createPageErrorState());
@@ -131,6 +138,7 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
           next.set(event.seq, event);
           return next;
         });
+        setLiveActivity((prev) => applyDurableToLiveActivity(prev, event, Date.now()));
         setSseError(false);
         if (event.type.startsWith('approval.')) {
           void refreshApprovals();
@@ -156,6 +164,9 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
           // every durable event up to the terminal event.
           subscription.unsubscribe?.();
         }
+      },
+      onEphemeralEvent: (event) => {
+        setLiveActivity((prev) => applyEphemeralToLiveActivity(prev, event, Date.now()));
       },
       onConnectionError: () => setSseError(true),
       onOpen: () => setSseError(false),
@@ -396,6 +407,7 @@ export function RunDetailPage({ runId }: { runId: string }): React.JSX.Element {
       return (
         <NodesTab
           logs={detail.workLogs}
+          liveActivity={liveActivity}
           selectedNodeId={selectedNodeId}
           onlySelected={onlySelectedNode}
           onOnlySelectedChange={setOnlySelectedNode}

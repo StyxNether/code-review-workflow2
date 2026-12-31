@@ -1,18 +1,107 @@
+import { useEffect, useState } from 'react';
 import { JsonView } from '../../components/JsonView';
 import { StatusBadge } from '../../components/StatusBadge';
 import type { WorkLog } from './types';
+import {
+  formatElapsed,
+  visibleLiveEntries,
+  type LiveActivityMap,
+  type LiveNodeActivity,
+} from './live-activity';
 
 export interface NodesTabProps {
   logs: WorkLog[];
+  liveActivity?: LiveActivityMap;
   selectedNodeId: string | null;
   onlySelected: boolean;
   onOnlySelectedChange: (value: boolean) => void;
   onSelectNode: (nodeId: string | null) => void;
 }
 
-/** Per-attempt node work logs with tool calls, model usage and memory refs. */
+function LiveActivityCard({ entry, nowMs }: { entry: LiveNodeActivity; nowMs: number }): React.JSX.Element {
+  const elapsed = formatElapsed(nowMs - entry.startedAtMs);
+  return (
+    <div
+      className="live-card"
+      data-testid="live-activity"
+      data-node-id={entry.nodeId}
+      data-running={entry.completed ? 'false' : 'true'}
+      aria-live="polite"
+    >
+      <div className="worklog-head">
+        <strong>{entry.nodeId}</strong>
+        {entry.nodeType !== undefined && <span className="badge">{entry.nodeType}</span>}
+        <span className={`badge ${entry.completed ? '' : 'badge-live'}`}>
+          {entry.completed ? '节点已结束' : '运行中'}
+        </span>
+        <span className="muted small">
+          {entry.executionKey ?? '-'} / {entry.attemptKey ?? '-'}
+          {entry.attempt !== undefined ? `（attempt ${entry.attempt}）` : ''} · 耗时 {elapsed}
+        </span>
+      </div>
+      {entry.reasoning.length > 0 && (
+        <details className="reasoning" open data-testid="live-reasoning">
+          <summary>模型思考过程（provider reasoning）</summary>
+          <pre>{entry.reasoning}</pre>
+        </details>
+      )}
+      {entry.finalText !== undefined || entry.text.length > 0 ? (
+        <div data-testid="live-output">
+          <h4>{entry.finalText !== undefined ? '最终回答' : '输出增量'}</h4>
+          <pre>{entry.finalText ?? entry.text}</pre>
+        </div>
+      ) : null}
+      {entry.tools.length > 0 && (
+        <div data-testid="live-tools">
+          <h4>工具调用（{entry.tools.length}）</h4>
+          <table className="table table-compact">
+            <thead>
+              <tr>
+                <th>callId</th>
+                <th>工具</th>
+                <th>状态</th>
+                <th>耗时</th>
+                <th>参数</th>
+              </tr>
+            </thead>
+            <tbody>
+              {entry.tools.map((tool) => (
+                <tr key={tool.callId} data-testid="live-tool" data-call-id={tool.callId} data-status={tool.status}>
+                  <td>{tool.callId}</td>
+                  <td>{tool.tool}</td>
+                  <td>
+                    <StatusBadge status={tool.status} />
+                  </td>
+                  <td>{tool.durationMs !== undefined ? `${Math.round(tool.durationMs)} ms` : '-'}</td>
+                  <td>
+                    <code className="args-summary">{tool.argsSummary}</code>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {entry.tools.map((tool) =>
+            tool.preview !== undefined || tool.error !== undefined ? (
+              <details key={`result-${tool.callId}`} data-testid="live-tool-result" data-call-id={tool.callId}>
+                <summary>工具结果：{tool.tool}（{tool.callId}）</summary>
+                <pre>{tool.error ?? tool.preview}</pre>
+              </details>
+            ) : null,
+          )}
+        </div>
+      )}
+      {entry.reasoning.length === 0 &&
+        entry.text.length === 0 &&
+        entry.finalText === undefined &&
+        entry.tools.length === 0 && <p className="muted small">等待模型输出…</p>}
+    </div>
+  );
+}
+
+/** Live per-node activity plus per-attempt work logs with JSON view/download. */
 export function NodesTab({
   logs,
+  liveActivity,
   selectedNodeId,
   onlySelected,
   onOnlySelectedChange,
@@ -21,6 +110,18 @@ export function NodesTab({
   const matching = selectedNodeId === null ? logs : logs.filter((log) => log.nodeId === selectedNodeId);
   const filtered = selectedNodeId !== null && onlySelected;
   const visible = filtered ? matching : logs;
+  const loggedAttemptKeys = new Set(logs.map((log) => log.attemptKey));
+  const liveVisible = visibleLiveEntries(liveActivity ?? {}, selectedNodeId).filter(
+    (entry) => entry.attemptKey === undefined || !loggedAttemptKeys.has(entry.attemptKey),
+  );
+  const hasRunning = liveVisible.some((entry) => !entry.completed);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (!hasRunning) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, [hasRunning]);
 
   return (
     <div className="card" data-testid="worklog-list">
@@ -56,8 +157,21 @@ export function NodesTab({
           </div>
         )}
       </div>
+      {liveVisible.length > 0 && (
+        <div className="live-activity-section" data-testid="live-activity-section">
+          <h3>实时工作（{liveVisible.length}）</h3>
+          <p className="muted small">
+            实时增量经 SSE 推送，不落盘不重放；节点结束后以不可变工作日志为准。
+          </p>
+          {liveVisible.map((entry) => (
+            <LiveActivityCard key={entry.attemptKey ?? entry.nodeId} entry={entry} nowMs={nowMs} />
+          ))}
+        </div>
+      )}
       {logs.length === 0 ? (
-        <p className="muted">暂无节点日志</p>
+        <p className="muted">
+          {liveVisible.length > 0 ? '节点尚未结束，暂无持久化工作日志' : '暂无节点日志'}
+        </p>
       ) : visible.length === 0 ? (
         <div className="notice" role="status" data-testid="node-filter-empty">
           节点 {selectedNodeId} 暂无工作日志（可能尚未执行）。
@@ -87,6 +201,14 @@ export function NodesTab({
               <span className="muted small">
                 {log.executionKey} / {log.attemptKey}（attempt {log.attempt}） · {Math.round(log.durationMs)} ms
               </span>
+              <a
+                className="btn btn-small"
+                data-testid="worklog-download-json"
+                href={`/api/runs/${encodeURIComponent(log.runId)}/worklogs/${encodeURIComponent(log.recordId)}?download=1`}
+                download={`worklog-${log.nodeId}-${log.attemptKey}.json`}
+              >
+                下载 JSON
+              </a>
             </div>
             <div className="muted small">
               上下文纪元：contextKey <code>{log.contextKey}</code> · executionKey <code>{log.executionKey}</code> ·
@@ -99,6 +221,25 @@ export function NodesTab({
                 错误：{log.error.code} — {log.error.message}
                 {log.error.category !== undefined ? `（${log.error.category}）` : ''}
                 {log.error.retryable === true ? ' · 可重试' : ''}
+              </div>
+            )}
+            {log.modelOutput !== undefined && (
+              <div data-testid="worklog-model-output">
+                <h4>模型输出</h4>
+                {log.modelOutput.reasoning !== undefined && (
+                  <details className="reasoning">
+                    <summary>
+                      模型思考过程{log.modelOutput.reasoningTruncated === true ? '（已截断）' : ''}
+                    </summary>
+                    <pre>{log.modelOutput.reasoning}</pre>
+                  </details>
+                )}
+                {log.modelOutput.text.length > 0 && (
+                  <pre data-testid="worklog-model-text">
+                    {log.modelOutput.text}
+                    {log.modelOutput.textTruncated === true ? '\n…（已截断）' : ''}
+                  </pre>
+                )}
               </div>
             )}
             {log.decisions.length > 0 && (
@@ -195,6 +336,10 @@ export function NodesTab({
               <JsonView value={log.outputRefs} label="输出引用" defaultOpen />
               <JsonView value={log.budgetDelta} label="预算变化" />
             </div>
+            <details data-testid="worklog-json">
+              <summary>查看规范 JSON（WorkLogRecord v1）</summary>
+              <JsonView value={log} label="完整 JSON" defaultOpen />
+            </details>
           </div>
         ))
       )}
