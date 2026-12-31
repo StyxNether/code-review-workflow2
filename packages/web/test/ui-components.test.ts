@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { ApprovalDto, RunDetailDto } from '@crw2/workflow/protocol';
 import { ApprovalModal } from '../src/components/ApprovalModal';
-import { GraphView } from '../src/components/GraphView';
+import { GraphView, layoutGraph } from '../src/components/GraphView';
 import { MermaidBlock } from '../src/components/MermaidBlock';
 import { FindingsTab } from '../src/pages/run-detail/FindingsTab';
 import { VersionsTab } from '../src/pages/run-detail/VersionsTab';
@@ -76,6 +76,57 @@ describe('run-detail helpers and tabs (SSR)', () => {
     expect(html).toContain('data-testid="graph-zoom-in"');
     expect(html).toContain('data-testid="graph-zoom-reset"');
     expect(html).toContain('loop');
+  });
+
+  it('lays out loop workflows in execution order and separates parallel edges', () => {
+    const loopGraph = {
+      nodes: [
+        { id: 'start', label: 'start', type: 'gate', status: 'completed', executions: 1, entry: true },
+        { id: 'encode', label: 'encode', type: 'agent', role: 'encoder', status: 'completed', executions: 1, entry: false },
+        { id: 'ingest', label: 'ingest', type: 'tool', status: 'idle', executions: 0, entry: false },
+        { id: 'review', label: 'review', type: 'agent', role: 'reviewer', status: 'completed', executions: 2, entry: false },
+        { id: 'gate', label: 'gate', type: 'gate', status: 'completed', executions: 2, entry: false },
+        { id: 'fix', label: 'fix', type: 'agent', role: 'fixer', status: 'completed', executions: 1, entry: false },
+      ],
+      edges: [
+        { from: 'start', to: 'encode', label: '需求输入' },
+        { from: 'start', to: 'ingest', label: '既有代码输入' },
+        { from: 'encode', to: 'review', label: '编码完成' },
+        { from: 'ingest', to: 'review', label: '摄入完成' },
+        { from: 'review', to: 'gate', label: '审查完成' },
+        { from: 'gate', to: 'fix', label: '需要修复' },
+        { from: 'gate', to: 'fix', label: '打磨轮' },
+        { from: 'fix', to: 'review', label: '修复后复审' },
+      ],
+      mermaid: 'flowchart TD',
+    } as unknown as Graph;
+    const layout = layoutGraph(loopGraph.nodes, loopGraph.edges);
+    const x = (id: string): number => layout.byId.get(id)!.x;
+    const y = (id: string): number => layout.byId.get(id)!.y;
+    expect(x('start')).toBeLessThan(x('encode'));
+    expect(x('encode')).toBe(x('ingest'));
+    expect(x('encode')).toBeLessThan(x('review'));
+    expect(x('review')).toBeLessThan(x('gate'));
+    expect(x('gate')).toBeLessThan(x('fix'));
+    // Single-node ranks are vertically centered between the two start branches.
+    expect(y('review')).toBeGreaterThan(y('encode'));
+    expect(y('review')).toBeLessThan(y('ingest'));
+    expect(y('review')).toBe(y('gate'));
+    expect(y('review')).toBe(y('fix'));
+
+    const html = renderToStaticMarkup(createElement(GraphView, { graph: loopGraph }));
+    expect(html).toContain('graph-edge-back');
+    expect(html).toContain('data-edge="gate-&gt;fix"');
+    expect(html).toContain('需要修复');
+    expect(html).toContain('打磨轮');
+    const labelY = (label: string): string => {
+      const match = new RegExp(`<text[^>]*y="([^"]+)"[^>]*>${label}</text>`).exec(html);
+      const y = match?.[1];
+      expect(y).toBeDefined();
+      return y ?? '';
+    };
+    // Parallel gate→fix edges must get distinct curves/labels.
+    expect(labelY('需要修复')).not.toBe(labelY('打磨轮'));
   });
 
   it('renders findings with locate action and fixes', () => {

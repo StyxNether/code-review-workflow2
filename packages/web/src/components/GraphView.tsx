@@ -19,20 +19,47 @@ const MIN_ZOOM = 0.6;
 const MAX_ZOOM = 1.8;
 const ZOOM_STEP = 0.2;
 
-/** Layered left-to-right layout based on edge direction (ignores cycles safely). */
-function layoutGraph(nodes: GraphNode[], edges: GraphEdge[]): {
+/**
+ * Layered left-to-right layout based on forward edge direction. Back edges
+ * found by a DFS from the entry node are ignored for ranking so loop bodies
+ * (e.g. review → gate → fix → review) stay in logical order instead of pulling
+ * the loop target behind nodes that execute after it.
+ */
+export function layoutGraph(nodes: GraphNode[], edges: GraphEdge[]): {
   positioned: PositionedNode[];
   width: number;
   height: number;
   byId: Map<string, PositionedNode>;
 } {
   const nodeIds = new Set(nodes.map((node) => node.id));
+  const validEdges = edges
+    .map((edge, index) => ({ edge, index }))
+    .filter(({ edge }) => nodeIds.has(edge.from) && nodeIds.has(edge.to));
+  const outgoing = new Map<string, Array<{ edge: GraphEdge; index: number }>>();
+  for (const node of nodes) outgoing.set(node.id, []);
+  for (const item of validEdges) outgoing.get(item.edge.from)!.push(item);
+
+  const state = new Map<string, 0 | 1 | 2>();
+  const backEdgeIndices = new Set<number>();
+  const visit = (id: string): void => {
+    state.set(id, 1);
+    for (const { edge, index } of outgoing.get(id) ?? []) {
+      const targetState = state.get(edge.to) ?? 0;
+      if (targetState === 1) backEdgeIndices.add(index);
+      else if (targetState === 0) visit(edge.to);
+    }
+    state.set(id, 2);
+  };
+  const entry = nodes.find((node) => node.entry) ?? nodes[0];
+  if (entry !== undefined) visit(entry.id);
+  for (const node of nodes) {
+    if ((state.get(node.id) ?? 0) === 0) visit(node.id);
+  }
+
   const incoming = new Map<string, string[]>();
   for (const node of nodes) incoming.set(node.id, []);
-  for (const edge of edges) {
-    if (nodeIds.has(edge.from) && nodeIds.has(edge.to)) {
-      incoming.get(edge.to)!.push(edge.from);
-    }
+  for (const { edge, index } of validEdges) {
+    if (!backEdgeIndices.has(index)) incoming.get(edge.to)!.push(edge.from);
   }
   const levels = new Map<string, number>();
   const visiting = new Set<string>();
@@ -64,11 +91,16 @@ function layoutGraph(nodes: GraphNode[], edges: GraphEdge[]): {
   for (const [level, column] of [...columns.entries()].sort((a, b) => a[0] - b[0])) {
     maxColumn = Math.max(maxColumn, level);
     maxRows = Math.max(maxRows, column.length);
+  }
+  // Center shorter columns vertically so single-node ranks align with the
+  // middle of parallel branches instead of sticking to the top row.
+  for (const [level, column] of [...columns.entries()].sort((a, b) => a[0] - b[0])) {
+    const rowOffset = (maxRows - column.length) / 2;
     column.forEach((node, index) => {
       positioned.push({
         node,
         x: 24 + level * (NODE_WIDTH + COLUMN_GAP),
-        y: 24 + index * (NODE_HEIGHT + ROW_GAP),
+        y: 24 + (index + rowOffset) * (NODE_HEIGHT + ROW_GAP),
       });
     });
   }
@@ -107,9 +139,10 @@ export function GraphView({
   selectedNodeId,
   onSelectNode,
 }: GraphViewProps): React.JSX.Element {
-  const [zoom, setZoom] = useState(1);
-  const markerBase = useId().replace(/:/g, '');
   const { positioned, width, height, byId } = layoutGraph(graph.nodes, graph.edges);
+  const fitZoom = width > 1200 ? 0.8 : width > 1080 ? 0.9 : 1;
+  const [zoom, setZoom] = useState(fitZoom);
+  const markerBase = useId().replace(/:/g, '');
   const arrowId = `graph-arrow-${markerBase}`;
   const clampZoom = (value: number): number =>
     Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(value * 10) / 10));
@@ -177,35 +210,56 @@ export function GraphView({
                 <path d="M 0 0 L 10 5 L 0 10 z" className="graph-arrow-head" />
               </marker>
             </defs>
-            {graph.edges.map((edge, index) => {
-              const from = byId.get(edge.from);
-              const to = byId.get(edge.to);
-              if (from === undefined || to === undefined) return null;
-              const x1 = from.x + NODE_WIDTH;
-              const y1 = from.y + NODE_HEIGHT / 2;
-              const x2 = to.x;
-              const y2 = to.y + NODE_HEIGHT / 2;
-              const backward = x2 <= x1;
-              const midX = (x1 + x2) / 2;
-              const path = backward
-                ? `M ${x1} ${y1} C ${x1 + 50} ${y1 + 60}, ${x2 - 50} ${y2 + 60}, ${x2} ${y2}`
-                : `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
-              const labelX = backward ? midX : (x1 + x2) / 2;
-              const labelY = backward ? Math.max(y1, y2) + 46 : (y1 + y2) / 2 - 6;
-              return (
-                <g
-                  key={`${edge.from}-${edge.to}-${String(index)}`}
-                  className={`graph-edge${backward ? ' graph-edge-back' : ''}`}
-                >
-                  <path d={path} className="graph-edge-line" markerEnd={`url(#${arrowId})`} />
-                  {(edge.when !== undefined || edge.label !== undefined) && (
-                    <text x={labelX} y={labelY} textAnchor="middle" className="graph-edge-label">
-                      {edge.label ?? edge.when}
-                    </text>
-                  )}
-                </g>
-              );
-            })}
+            {(() => {
+              const pairCounts = new Map<string, number>();
+              for (const edge of graph.edges) {
+                if (byId.has(edge.from) && byId.has(edge.to)) {
+                  const key = `${edge.from}->${edge.to}`;
+                  pairCounts.set(key, (pairCounts.get(key) ?? 0) + 1);
+                }
+              }
+              const pairSeen = new Map<string, number>();
+              return graph.edges.map((edge, index) => {
+                const from = byId.get(edge.from);
+                const to = byId.get(edge.to);
+                if (from === undefined || to === undefined) return null;
+                const pairKey = `${edge.from}->${edge.to}`;
+                const pairCount = pairCounts.get(pairKey) ?? 1;
+                const pairIndex = pairSeen.get(pairKey) ?? 0;
+                pairSeen.set(pairKey, pairIndex + 1);
+                // Separate parallel edges (e.g. two conditional gate→fix edges)
+                // so their curves and labels do not overlap.
+                const offset =
+                  pairCount > 1 ? (pairIndex - (pairCount - 1) / 2) * 24 : 0;
+                const x1 = from.x + NODE_WIDTH;
+                const y1 = from.y + NODE_HEIGHT / 2;
+                const x2 = to.x;
+                const y2 = to.y + NODE_HEIGHT / 2;
+                const backward = x2 <= x1;
+                const midX = (x1 + x2) / 2;
+                const path = backward
+                  ? `M ${x1} ${y1} C ${x1 + 50} ${y1 + 60 + offset}, ${x2 - 50} ${y2 + 60 + offset}, ${x2} ${y2}`
+                  : `M ${x1} ${y1} C ${midX} ${y1 + offset}, ${midX} ${y2 + offset}, ${x2} ${y2}`;
+                const labelX = backward ? midX : (x1 + x2) / 2;
+                const labelY = backward
+                  ? Math.max(y1, y2) + 46 + offset
+                  : (y1 + y2) / 2 - 6 + offset;
+                return (
+                  <g
+                    key={`${edge.from}-${edge.to}-${String(index)}`}
+                    className={`graph-edge${backward ? ' graph-edge-back' : ''}`}
+                    data-edge={`${edge.from}->${edge.to}`}
+                  >
+                    <path d={path} className="graph-edge-line" markerEnd={`url(#${arrowId})`} />
+                    {(edge.when !== undefined || edge.label !== undefined) && (
+                      <text x={labelX} y={labelY} textAnchor="middle" className="graph-edge-label">
+                        {edge.label ?? edge.when}
+                      </text>
+                    )}
+                  </g>
+                );
+              });
+            })()}
             {positioned.map(({ node, x, y }) => {
               const selected = selectedNodeId === node.id;
               const interactive = onSelectNode !== undefined;
