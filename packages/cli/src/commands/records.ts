@@ -398,6 +398,7 @@ export async function runShowCommand(argv: readonly string[], runtime: CliRuntim
     io.writeOut(`工作流：${record.specId}（${record.specHash}）\n`);
     if (record.sessionId !== undefined) io.writeOut(`会话：${record.sessionId}\n`);
     if (record.parentRunId !== undefined) io.writeOut(`父运行：${record.parentRunId}\n`);
+    if (record.previousRunId !== undefined) io.writeOut(`上一轮：${record.previousRunId}\n`);
     io.writeOut(`开始：${record.startedAt}\n`);
     if (record.finishedAt !== undefined) io.writeOut(`完成：${record.finishedAt}\n`);
     if (record.modelRef !== undefined) io.writeOut(`模型：${record.modelRef}\n`);
